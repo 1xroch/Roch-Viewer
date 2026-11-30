@@ -174,9 +174,12 @@ pub const AM5_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
     // rather than lengthening the third.
     ("Summary", (700.0, 750.0)),
     // Two halves: the OS edition on the left and the graphics names on the
-    // right need 764px across, which 788 holds. The power limits in the
-    // right column make the content 630px tall; 747 is the least.
-    ("System Info", (788.0, 750.0)),
+    // right. With an RTX 5070 Ti's names in the graphics rows (they were
+    // dashes until NVIDIA was read here) they need 795px across, which 830
+    // holds; a longer card name widens the window further (fit_detail). The
+    // power limits in the right column make the content 630px tall; 747 is
+    // the least.
+    ("System Info", (830.0, 750.0)),
     // The DDR5 page, with organization, PMIC, SPD hub and raw card, and
     // tCCD_L_WR, tWTR_L and tWTR_S in the profile table: 699px of content.
     // 700 wide like the Summary. LGA1700 DDR5 draws the same page and takes
@@ -218,6 +221,13 @@ pub fn tab_window_sizes(platform: Platform) -> Vec<(&'static str, (f32, f32))> {
 /// break it where the Summary does, rather than running it out to one line.
 pub fn notice_wrap_width(platform: Platform) -> f32 {
     window_size_for_tab(platform, "Summary", None).0 - 40.0
+}
+
+/// What a window `preset` wide lacks to be `needed` wide, with 2px to spare
+/// as the Summary's fit keeps; nothing when it already has the room.
+pub fn detail_extra_for(preset: f32, needed: f32) -> f32 {
+    let lack = needed - preset;
+    if lack > 0.5 { lack + 2.0 } else { 0.0 }
 }
 
 pub fn window_size_for_tab(platform: Platform, tab: &str, screen_height: Option<f32>) -> (f32, f32) {
@@ -373,6 +383,9 @@ pub struct TimingApp {
     fit_summary: bool,
     /// What the Summary needs beyond its preset size.
     summary_extra: Vec2,
+    /// What each other tab needs across beyond its preset width; see
+    /// `fit_detail`.
+    detail_extra: BTreeMap<String, f32>,
 }
 
 /// What a click asked for, carried out after the frame's layout so the
@@ -528,6 +541,7 @@ impl TimingApp {
             saved,
             fit_summary: summary_layout.is_some(),
             summary_extra: Vec2::ZERO,
+            detail_extra: BTreeMap::new(),
             summary_layout,
         }
     }
@@ -692,6 +706,8 @@ impl TimingApp {
         if self.current_tab() == "Summary" {
             w += self.summary_extra.x;
             h += self.summary_extra.y;
+        } else {
+            w += self.detail_extra.get(self.current_tab()).copied().unwrap_or(0.0);
         }
         if let Some(screen) = screen {
             w = w.min(screen.x);
@@ -703,6 +719,24 @@ impl TimingApp {
         if self.frames_shown > window_tools::FRAMES_TO_MAP {
             let zoom = ctx.zoom_factor();
             window_tools::resize_through_compositor(w * zoom, h * zoom);
+        }
+    }
+
+    /// Widen a tab whose columns outgrow its preset width: their right-hand
+    /// values ran past the window's edge, cut off, as AM5's System Info did
+    /// at 788 wide once its graphics rows carried an NVIDIA card's names.
+    /// `window` is the width the columns need the window to be. Measured
+    /// against the preset rather than the window as it stands, so the frame
+    /// drawn before a tab's resize lands cannot carry the previous tab's
+    /// size over; and it only grows, so a reading that changes length cannot
+    /// set the window jumping back and forth.
+    fn fit_detail(&mut self, ctx: &egui::Context, tab: &str, window: f32) {
+        let preset = window_size_for_tab(self.backend.platform, tab, None).0 * theme::size_factor().0;
+        let extra = detail_extra_for(preset, window);
+        if extra > self.detail_extra.get(tab).copied().unwrap_or(0.0) + 0.5 {
+            self.detail_extra.insert(tab.to_string(), extra);
+            self.sized_for = None;
+            ctx.request_repaint();
         }
     }
 
@@ -964,7 +998,9 @@ impl TimingApp {
             }
             summary::show(ui, &context, &self.summary, area);
         } else {
-            tabs::show_detail(ui, &context, &tab, area);
+            let needed = tabs::show_detail(ui, &context, &tab, area);
+            // The window's width less the content's is the same on every tab.
+            self.fit_detail(ui.ctx(), &tab, chrome.title_bar.width() - area.width() + needed);
         }
         if MODULE_SELECTOR_TABS.contains(&tab.as_str()) {
             self.module_selector(ui, chrome);
@@ -1123,6 +1159,16 @@ mod tests {
         assert_eq!(window_size_for_tab(Platform::Lga1700Ddr5, "Training", None), (975.0, 950.0));
         // An unknown tab takes the platform's Summary size.
         assert_eq!(window_size_for_tab(Platform::Am5, "Jedec", None), (700.0, 750.0));
+    }
+
+    #[test]
+    fn a_tab_wider_than_its_preset_asks_for_what_it_lacks() {
+        // AM5's System Info at 788 with an RTX 5070 Ti's names: its columns
+        // needed an 823px window, and the values past 788 were cut off.
+        assert_eq!(detail_extra_for(788.0, 823.0), 37.0);
+        // A tab that fits asks for nothing, and half a pixel is rounding.
+        assert_eq!(detail_extra_for(830.0, 823.0), 0.0);
+        assert_eq!(detail_extra_for(830.0, 830.4), 0.0);
     }
 
     #[test]

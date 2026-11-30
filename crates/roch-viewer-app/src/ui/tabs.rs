@@ -342,7 +342,6 @@ pub struct ColumnGeometry {
     /// Where its values end.
     pub value_edge: f32,
     /// What the column's text needs across, from `left` to its frame's edge.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub frame_width: f32,
     lines: Vec<Line>,
 }
@@ -374,9 +373,9 @@ pub struct DetailGeometry {
     bold: FontId,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl DetailGeometry {
     /// The height the tab's tallest column needs, insets included.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn needed_height(&self) -> f32 {
         let lines = self.columns.iter().map(ColumnGeometry::line_count).max().unwrap_or(0);
         2.0 * PANEL_PADY + self.pitch * lines as f32
@@ -419,8 +418,9 @@ pub fn detail_geometry(ui: &Ui, ctx: &TabContext, tab: &str, area: Rect) -> Deta
     DetailGeometry { columns, pitch, font, bold }
 }
 
-/// Draw one detail tab into `area`, the space below the tab strip.
-pub fn show_detail(ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect) {
+/// Draw one detail tab into `area`, the space below the tab strip. Returns
+/// the width its columns need, which can be more than `area` has.
+pub fn show_detail(ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect) -> f32 {
     let geometry = detail_geometry(ui, ctx, tab, area);
     let painter = ui.painter_at(area);
     let palette = ctx.palette;
@@ -449,6 +449,7 @@ pub fn show_detail(ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect) {
             }
         }
     }
+    geometry.needed_width()
 }
 
 #[cfg(test)]
