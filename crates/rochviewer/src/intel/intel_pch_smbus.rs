@@ -732,24 +732,40 @@ impl PchSmbusReader {
         Some(self.io.kernel_smbus(adapter, address, transfer).map_err(hw_error))
     }
 
+    /// One transfer on the raw transport: wait for an idle host, clear its
+    /// flags, run `transfer`, and leave the controller clean for the next
+    /// owner of the mutex.
+    ///
+    /// The release is written on every way out, not only after a transfer
+    /// that ran. The status reads in `wait_not_busy` already claim INUSE_STS,
+    /// so a host that never went idle, or a port write that failed, returned
+    /// with the semaphore still held -- the leak 1.1.2 had after every
+    /// transfer, on the error paths. Linux's i2c-i801 releases it on all of
+    /// its exits the same way.
+    fn raw_transfer<T>(&self, transfer: impl FnOnce(u16, u16) -> Result<T, SmbusError>) -> Result<T, SmbusError> {
+        let base = self.base;
+        let port_status = base + REG_HOST_STATUS;
+        let result = self
+            .wait_not_busy(port_status)
+            .and_then(|_| self.outb(port_status, STATUS_CLEAR_MASK))
+            .and_then(|()| transfer(base, port_status));
+        self.outb(port_status, STATUS_RELEASE_MASK)?;
+        result
+    }
+
     /// Write one byte. Caller must already hold the lock and the mutex.
     fn write_byte_locked(&self, address: u8, register: u8, value: u8) -> Result<(), SmbusError> {
         if let Some(result) = self.through_kernel(address, KernelSmbus::WriteByte { register, value }) {
             return result.map(|_| ());
         }
-        let base = self.base;
-        let port_status = base + REG_HOST_STATUS;
-        self.wait_not_busy(port_status)?;
-        self.outb(port_status, STATUS_CLEAR_MASK)?;
-        // The only transfer on this transport that clears the direction bit.
-        self.outb(base + REG_HOST_ADDRESS, (((address as u16) << 1) & 0xFE) as u8)?;
-        self.outb(base + REG_HOST_COMMAND, register)?;
-        self.outb(base + REG_HOST_DATA0, value)?;
-        self.outb(base + REG_HOST_CONTROL, PROTOCOL_BYTE_DATA | CONTROL_START)?;
-        let result = self.wait_complete(port_status).map(|_| ());
-        // Leave the controller clean for the next owner of the mutex.
-        self.outb(port_status, STATUS_RELEASE_MASK)?;
-        result
+        self.raw_transfer(|base, port_status| {
+            // The only transfer on this transport that clears the direction bit.
+            self.outb(base + REG_HOST_ADDRESS, (((address as u16) << 1) & 0xFE) as u8)?;
+            self.outb(base + REG_HOST_COMMAND, register)?;
+            self.outb(base + REG_HOST_DATA0, value)?;
+            self.outb(base + REG_HOST_CONTROL, PROTOCOL_BYTE_DATA | CONTROL_START)?;
+            self.wait_complete(port_status).map(|_| ())
+        })
     }
 
     /// Point an SPD hub's EEPROM window at one of its eight pages.
@@ -793,35 +809,26 @@ impl PchSmbusReader {
         if let Some(result) = self.through_kernel(address, KernelSmbus::SendByte { value: 0 }) {
             return result.map(|_| ());
         }
-        let base = self.base;
-        let port_status = base + REG_HOST_STATUS;
-        self.wait_not_busy(port_status)?;
-        self.outb(port_status, STATUS_CLEAR_MASK)?;
-        self.outb(base + REG_HOST_ADDRESS, (((address as u16) << 1) & 0xFE) as u8)?;
-        self.outb(base + REG_HOST_COMMAND, 0x00)?;
-        self.outb(base + REG_HOST_CONTROL, PROTOCOL_BYTE | CONTROL_START)?;
-        let result = self.wait_complete(port_status).map(|_| ());
-        self.outb(port_status, STATUS_RELEASE_MASK)?;
-        result
+        self.raw_transfer(|base, port_status| {
+            self.outb(base + REG_HOST_ADDRESS, (((address as u16) << 1) & 0xFE) as u8)?;
+            self.outb(base + REG_HOST_COMMAND, 0x00)?;
+            self.outb(base + REG_HOST_CONTROL, PROTOCOL_BYTE | CONTROL_START)?;
+            self.wait_complete(port_status).map(|_| ())
+        })
     }
 
     /// Select a page. Caller must already hold the lock and the mutex.
     fn select_page_locked(&self, address: u8, page: u8) -> Result<(), SmbusError> {
-        let base = self.base;
-        let port_status = base + REG_HOST_STATUS;
-        self.wait_not_busy(port_status)?;
-        self.outb(port_status, STATUS_CLEAR_MASK)?;
-        // Direction bit set: on this path it is also what carries the write
-        // past SPD Write Disable.
-        self.outb(base + REG_HOST_ADDRESS, ((((address as u16) << 1) | 1) & 0xFF) as u8)?;
-        self.outb(base + REG_HOST_COMMAND, SPD_HUB_PAGE_REGISTER)?;
-        self.outb(base + REG_HOST_DATA0, page & SPD_HUB_PAGE_MASK)?;
-        self.outb(base + REG_HOST_DATA1, 0x00)?;
-        self.outb(base + REG_HOST_CONTROL, PROTOCOL_PROC_CALL | CONTROL_START)?;
-        let result = self.wait_complete(port_status).map(|_| ());
-        // Leave the controller clean for the next owner of the mutex.
-        self.outb(port_status, STATUS_RELEASE_MASK)?;
-        result
+        self.raw_transfer(|base, port_status| {
+            // Direction bit set: on this path it is also what carries the write
+            // past SPD Write Disable.
+            self.outb(base + REG_HOST_ADDRESS, ((((address as u16) << 1) | 1) & 0xFF) as u8)?;
+            self.outb(base + REG_HOST_COMMAND, SPD_HUB_PAGE_REGISTER)?;
+            self.outb(base + REG_HOST_DATA0, page & SPD_HUB_PAGE_MASK)?;
+            self.outb(base + REG_HOST_DATA1, 0x00)?;
+            self.outb(base + REG_HOST_CONTROL, PROTOCOL_PROC_CALL | CONTROL_START)?;
+            self.wait_complete(port_status).map(|_| ())
+        })
     }
 
     /// Read one byte. Caller must already hold the lock and the mutex.
@@ -829,18 +836,13 @@ impl PchSmbusReader {
         if let Some(result) = self.through_kernel(address, KernelSmbus::ReadByte { register }) {
             return result.map(|value| value as u8);
         }
-        let base = self.base;
-        let port_status = base + REG_HOST_STATUS;
-        self.wait_not_busy(port_status)?;
-        self.outb(port_status, STATUS_CLEAR_MASK)?;
-        // Direction bit is set to 1 (read) for every transfer on this path.
-        self.outb(base + REG_HOST_ADDRESS, ((((address as u16) << 1) | 1) & 0xFF) as u8)?;
-        self.outb(base + REG_HOST_COMMAND, register)?;
-        self.outb(base + REG_HOST_CONTROL, PROTOCOL_BYTE_DATA | CONTROL_START)?;
-        let result = self.wait_complete(port_status).and_then(|_| self.inb(base + REG_HOST_DATA0));
-        // Leave the controller clean for the next owner of the mutex.
-        self.outb(port_status, STATUS_RELEASE_MASK)?;
-        result
+        self.raw_transfer(|base, port_status| {
+            // Direction bit is set to 1 (read) for every transfer on this path.
+            self.outb(base + REG_HOST_ADDRESS, ((((address as u16) << 1) | 1) & 0xFF) as u8)?;
+            self.outb(base + REG_HOST_COMMAND, register)?;
+            self.outb(base + REG_HOST_CONTROL, PROTOCOL_BYTE_DATA | CONTROL_START)?;
+            self.wait_complete(port_status).and_then(|_| self.inb(base + REG_HOST_DATA0))
+        })
     }
 
     /// Read one word. Caller must already hold the lock and the mutex.
@@ -848,20 +850,14 @@ impl PchSmbusReader {
         if let Some(result) = self.through_kernel(address, KernelSmbus::ReadWord { register }) {
             return result.map(|word| ((word & 0xFF) as u8, (word >> 8) as u8));
         }
-        let base = self.base;
-        let port_status = base + REG_HOST_STATUS;
-        self.wait_not_busy(port_status)?;
-        self.outb(port_status, STATUS_CLEAR_MASK)?;
-        // Direction bit is set to 1 (read) for every transfer on this path.
-        self.outb(base + REG_HOST_ADDRESS, ((((address as u16) << 1) | 1) & 0xFF) as u8)?;
-        self.outb(base + REG_HOST_COMMAND, register)?;
-        self.outb(base + REG_HOST_CONTROL, PROTOCOL_WORD_DATA | CONTROL_START)?;
-        let result = self
-            .wait_complete(port_status)
-            .and_then(|_| Ok((self.inb(base + REG_HOST_DATA0)?, self.inb(base + REG_HOST_DATA1)?)));
-        // Leave the controller clean for the next owner of the mutex.
-        self.outb(port_status, STATUS_RELEASE_MASK)?;
-        result
+        self.raw_transfer(|base, port_status| {
+            // Direction bit is set to 1 (read) for every transfer on this path.
+            self.outb(base + REG_HOST_ADDRESS, ((((address as u16) << 1) | 1) & 0xFF) as u8)?;
+            self.outb(base + REG_HOST_COMMAND, register)?;
+            self.outb(base + REG_HOST_CONTROL, PROTOCOL_WORD_DATA | CONTROL_START)?;
+            self.wait_complete(port_status)
+                .and_then(|_| Ok((self.inb(base + REG_HOST_DATA0)?, self.inb(base + REG_HOST_DATA1)?)))
+        })
     }
 
     /// The sensor addresses that answered, in slot order.
@@ -1537,6 +1533,25 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(reader.read_word_bytes(0x19, 0x05), Err(SmbusError::Timeout(_))));
+    }
+
+    #[test]
+    fn a_host_that_never_goes_idle_still_gets_the_semaphore_back() {
+        // The busy wait reads status, and reading status claims INUSE_STS:
+        // returning on its timeout without the release left the bus claimed
+        // for every tool that honours the semaphore.
+        let io = fake_io(Some(vec![0x01; 4000]), (0, 0));
+        let ticks = Mutex::new(VecDeque::from([0.0]));
+        let reader = PchSmbusReader::with_options(SmbusOptions {
+            mutex: Some(Box::new(NullMutex)),
+            base: Some(BASE),
+            monotonic: Some(Box::new(move || ticks.lock().unwrap().pop_front().unwrap_or(1.0))),
+            sleep: Some(Box::new(|_| {})),
+            ..SmbusOptions::default()
+        })
+        .unwrap();
+        assert!(matches!(reader.read_byte(0x48, 0x21, 0x00), Err(SmbusError::Timeout(_))));
+        assert_eq!(writes(&io), vec![(BASE + REG_HOST_STATUS, STATUS_RELEASE_MASK)]);
     }
 
     #[test]

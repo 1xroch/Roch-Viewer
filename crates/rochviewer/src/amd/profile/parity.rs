@@ -169,6 +169,7 @@ fn gpu_card() -> RadeonGpu {
         driver_date: Some("2026-01-15".into()),
         memory_vendor: None,
         memory_bytes: None,
+        location: None,
     }
 }
 

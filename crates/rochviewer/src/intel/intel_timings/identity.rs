@@ -599,16 +599,28 @@ pub fn gpu_field(field: &str) -> Option<String> {
     radeon_field(&ids, field)
 }
 
-/// The same field from a Radeon, under the keys the Intel rows ask for.
-fn radeon_field(ids: &[String], field: &str) -> Option<String> {
-    let card = match RADEON_CACHE.get() {
+/// The installed Radeon, read once.
+fn radeon_card(ids: &[String]) -> Option<Arc<crate::gpu::radeon::RadeonGpu>> {
+    match RADEON_CACHE.get() {
         Some(card) => card,
         None => {
             let card = crate::gpu::radeon::read_gpu(Some(ids)).ok().flatten().map(Arc::new);
             RADEON_CACHE.set(card.clone());
             card
         }
-    }?;
+    }
+}
+
+/// Where the Radeon the Graphics rows describe sits, so its live readings
+/// come from that card and not from whichever adapter ADL answers for first.
+pub fn radeon_location() -> Option<crate::system_identity::PciLocation> {
+    let ids: Vec<String> = real_display_adapters().iter().map(|adapter| adapter.str_or_empty("PNPDeviceID")).collect();
+    radeon_card(&ids)?.location
+}
+
+/// The same field from a Radeon, under the keys the Intel rows ask for.
+fn radeon_field(ids: &[String], field: &str) -> Option<String> {
+    let card = radeon_card(ids)?;
     match field {
         // The shader count is written the way the AMD tab writes it, and the
         // revision as the bare hex byte the card reports, which is the

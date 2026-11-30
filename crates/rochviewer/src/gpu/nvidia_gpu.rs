@@ -231,6 +231,12 @@ fn own_pnp_device_ids() -> Result<Vec<String>, String> {
 /// The ids are taken from the caller where it has them. Opening a WMI
 /// connection of our own costs about 90 ms, and the one caller in this
 /// project has already queried and cached that class for the card's name.
+///
+/// The NVIDIA adapter is the one wanted, wherever it sits in the list. WMI
+/// lists adapters in no promised order, and an integrated GPU with its driver
+/// installed -- a Ryzen's Radeon Graphics, an Intel UHD -- listed before the
+/// GeForce made the vendor check below refuse the whole card. Without an
+/// NVIDIA adapter the first one stands, and is refused there as before.
 fn adapter_identity(pnp_device_ids: Option<&[String]>) -> Option<AdapterIdentity> {
     let own;
     let ids = match pnp_device_ids {
@@ -240,7 +246,8 @@ fn adapter_identity(pnp_device_ids: Option<&[String]>) -> Option<AdapterIdentity
             &own
         }
     };
-    ids.iter().find_map(|id| parse_pnp_identity(&PNP_IDENTITY, id))
+    let identities: Vec<AdapterIdentity> = ids.iter().filter_map(|id| parse_pnp_identity(&PNP_IDENTITY, id)).collect();
+    identities.iter().find(|identity| identity.vendor_id == NVIDIA_VENDOR_ID).or(identities.first()).copied()
 }
 
 #[cfg(test)]
@@ -1132,6 +1139,21 @@ mod tests {
         assert_eq!(found.subsystem_vendor_id, 0x1458);
         assert_eq!(found.subsystem_device_id, 0x40C6);
         assert_eq!(found.revision, 0xA1);
+    }
+
+    #[test]
+    fn an_integrated_gpu_listed_first_does_not_hide_the_geforce() {
+        // A Ryzen's Radeon Graphics with its driver installed, ahead of the
+        // card in WMI's order: the vendor check refused the whole card.
+        let found = adapter_identity(Some(&[
+            r"PCI\VEN_1002&DEV_13C0&SUBSYS_D0001458&REV_E6\4&16012499&0&0041".to_string(),
+            r"PCI\VEN_10DE&DEV_2C05&SUBSYS_89F61043&REV_A1\9DC3FF60522DB04800".to_string(),
+        ]))
+        .unwrap();
+        assert_eq!((found.vendor_id, found.device_id, found.subsystem_vendor_id), (0x10DE, 0x2C05, 0x1043));
+        // Without one, the first adapter stands, and is refused as before.
+        let other = adapter_identity(Some(&[r"PCI\VEN_1002&DEV_7550&SUBSYS_2426148C&REV_C0\6&1".to_string()]));
+        assert_eq!(other.map(|found| found.vendor_id), Some(0x1002));
     }
 
     #[test]

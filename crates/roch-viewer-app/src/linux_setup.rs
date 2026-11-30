@@ -150,7 +150,7 @@ fn install_helper(group: u32) -> Result<(), String> {
         return Err(error);
     }
     std::fs::write(MODULES_LOAD_FILE, MODULES_LOAD_TEXT).map_err(|error| format!("{MODULES_LOAD_FILE}: {error}"))?;
-    let _ = std::process::Command::new("modprobe").args(["-q", "i2c-dev"]).status();
+    rochviewer::hardware::linux::modprobe("i2c-dev");
     Ok(())
 }
 
@@ -205,15 +205,27 @@ fn status() -> i32 {
     }
     // Saying what would happen rather than trying it: a question about the setup
     // must not put a password prompt on the screen.
-    println!(
-        "Access: {}",
-        match rochviewer::hardware::linux::direct::Direct::open() {
-            Ok(_) => "this process has it directly.".to_string(),
-            Err(_) if helper.exists() => "through the helper, without asking.".to_string(),
-            Err(_) => "the viewer will ask for it when it opens, through pkexec.".to_string(),
-        }
-    );
+    let direct = rochviewer::hardware::linux::direct::Direct::open().is_ok();
+    println!("Access: {}", access_line(direct, helper.exists(), has_capabilities(helper)));
     0
+}
+
+/// What `--status` says about how the viewer will get its access.
+///
+/// A helper that is there but has lost its capabilities -- copied, or
+/// rewritten by a package update, both of which drop them -- starts and then
+/// refuses, and the viewer takes that refusal as the answer rather than
+/// asking through pkexec. The line above said "WITHOUT its capabilities"
+/// while this one said the helper would serve without asking.
+fn access_line(direct: bool, helper_exists: bool, helper_has_capabilities: bool) -> &'static str {
+    match (direct, helper_exists, helper_has_capabilities) {
+        (true, _, _) => "this process has it directly.",
+        (false, true, true) => "through the helper, without asking.",
+        (false, true, false) => {
+            "none: the installed helper has lost its capabilities and will refuse. Run the setup again."
+        }
+        (false, false, _) => "the viewer will ask for it when it opens, through pkexec.",
+    }
 }
 
 fn undo() -> i32 {
@@ -237,6 +249,14 @@ fn undo() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_does_not_promise_access_a_bare_helper_cannot_give() {
+        assert_eq!(access_line(false, true, true), "through the helper, without asking.");
+        assert!(access_line(false, true, false).starts_with("none"));
+        assert!(access_line(false, false, false).contains("pkexec"));
+        assert_eq!(access_line(true, true, false), "this process has it directly.");
+    }
 
     #[test]
     fn the_capabilities_are_written_as_the_kernel_stores_them() {

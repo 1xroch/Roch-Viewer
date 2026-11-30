@@ -220,6 +220,31 @@ fn non_empty(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| !v.is_empty())
 }
 
+/// The inventory module a telemetry entry reads, or `None`.
+///
+/// By slot first: the hub's address names it, 0x50 for A1 up to 0x53 for B2.
+/// The modules were keyed by channel alone, and two modules in one channel
+/// are one key, so on a four-DIMM board the second of each pair replaced the
+/// first and both panels named the same module. Failing a slot -- firmware
+/// that names its sockets some other way -- a channel holding one module
+/// still names it, which is every two-DIMM board.
+pub fn module_for<'a>(entry: &DimmTelemetry, modules: &'a [TelemetryModule]) -> Option<&'a TelemetryModule> {
+    let slot = rochviewer::memory::ddr5_pmic::spd_hub_slot(entry.hub_address);
+    let by_slot = slot.and_then(|slot| {
+        modules.iter().find(|module| non_empty(&module.slot).is_some_and(|named| named.eq_ignore_ascii_case(&slot)))
+    });
+    if by_slot.is_some() {
+        return by_slot;
+    }
+    let mut in_channel = modules.iter().filter(|module| {
+        module.channel.as_deref().is_some_and(|channel| channel.eq_ignore_ascii_case(entry.channel))
+    });
+    match (in_channel.next(), in_channel.next()) {
+        (Some(only), None) => Some(only),
+        _ => None,
+    }
+}
+
 /// The heading over one DIMM's table: which module, and which PMIC.
 pub fn panel_title(index: usize, entry: &DimmTelemetry, module: Option<&TelemetryModule>) -> String {
     let slot = module
@@ -433,7 +458,7 @@ pub type ModulesRead = Arc<dyn Fn() -> Vec<TelemetryModule> + Send + Sync>;
 struct TickResult {
     readings: Vec<(StatKey, String)>,
     entries: Vec<DimmTelemetry>,
-    modules: HashMap<String, TelemetryModule>,
+    modules: Vec<TelemetryModule>,
     failure: Option<String>,
 }
 
@@ -456,14 +481,7 @@ fn worker(
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let readings = read_sensors(&groups);
             let entries = read_telemetry();
-            let modules = if !entries.is_empty() && request.need_modules {
-                read_modules()
-                    .into_iter()
-                    .map(|m| (m.channel.clone().unwrap_or_default().to_lowercase(), m))
-                    .collect()
-            } else {
-                HashMap::new()
-            };
+            let modules = if !entries.is_empty() && request.need_modules { read_modules() } else { Vec::new() };
             (readings, entries, modules)
         }));
         match read {
@@ -669,9 +687,9 @@ impl DimmTelemetryWindow {
         }
     }
 
-    fn build_panels(&mut self, entries: &[DimmTelemetry], modules: &HashMap<String, TelemetryModule>) {
+    fn build_panels(&mut self, entries: &[DimmTelemetry], modules: &[TelemetryModule]) {
         for (index, entry) in entries.iter().enumerate() {
-            let module = modules.get(entry.channel);
+            let module = module_for(entry, modules);
             let (left, right) = panel_identity(entry, module);
             self.panels.push(Panel { title: panel_title(index, entry, module), left, right });
             for (key, ..) in PARAMETERS {
@@ -1190,6 +1208,34 @@ mod tests {
 
     // -- panels -------------------------------------------------------------
 
+    #[test]
+    fn four_modules_are_four_panels_of_their_own() {
+        // Two modules to a channel. Keyed by channel, the second replaced the
+        // first, and DIMM 0's panel named DIMM 1's module.
+        let module = |slot: &str| TelemetryModule {
+            channel: Some(slot[..1].to_string()),
+            slot: Some(slot.to_string()),
+            part_number: Some(format!("PART-{slot}")),
+            ..TelemetryModule::default()
+        };
+        let modules = vec![module("A1"), module("A2"), module("B1"), module("B2")];
+        let entry = |channel: &'static str, hub_address: u8| DimmTelemetry { hub_address, ..dimm(channel) };
+        let parts: Vec<Option<String>> = [entry("a", 0x50), entry("a", 0x51), entry("b", 0x52), entry("b", 0x53)]
+            .iter()
+            .map(|entry| module_for(entry, &modules).and_then(|module| module.part_number.clone()))
+            .collect();
+        assert_eq!(parts, ["PART-A1", "PART-A2", "PART-B1", "PART-B2"].map(|part| Some(part.to_string())));
+        // A channel with one module names it whatever the firmware calls the slot.
+        let lone = vec![TelemetryModule { channel: Some("A".into()), slot: Some("DIMM_X".into()), ..TelemetryModule::default() }];
+        assert!(module_for(&entry("a", 0x51), &lone).is_some());
+        // Two in a channel and no slot to tell them apart: neither is claimed.
+        let unnamed = vec![
+            TelemetryModule { channel: Some("A".into()), ..TelemetryModule::default() },
+            TelemetryModule { channel: Some("A".into()), ..TelemetryModule::default() },
+        ];
+        assert!(module_for(&entry("a", 0x51), &unnamed).is_none());
+    }
+
     fn panel_entry() -> DimmTelemetry {
         DimmTelemetry { pmic_address: 0x49, vendor: Some("Richtek".into()), revision: Some("2.1".into()), ..dimm("a") }
     }
@@ -1492,7 +1538,7 @@ mod tests {
         window.apply_tick(TickResult {
             readings: vec![(StatKey::sensor("Clocks", "Bus Clock"), "100.00 MHz".into())],
             entries: vec![entry],
-            modules: HashMap::from([("a".to_string(), module)]),
+            modules: vec![module],
             failure: None,
         });
         assert!(!window.poll_state.reading);

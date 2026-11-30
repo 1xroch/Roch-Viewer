@@ -662,6 +662,22 @@ pub const ITE_RAILS: IteRailMap = &[
     ("vccio", ("IT87952E", 0x24, 1.0)),
 ];
 
+/// The boards [`ITE_RAILS`] was confirmed on, by model tag.
+///
+/// The map is board-specific, as the note above it says, and it was applied
+/// to any board an IT8696E or IT87952E answered on: the other Gigabyte boards
+/// of the generation carry the same pair, and a VIN wired differently there
+/// would have shown a real voltage under another rail's name. Off this list
+/// the rails are left out, the way the Nuvoton boards without a map of their
+/// own fall back rather than borrow one. The temperature map is not gated:
+/// it was re-checked on the X870 TACHYON as well, see the AM5 profile.
+pub const ITE_BOARD_RAILS: &[(&str, IteRailMap)] = &[("Z890 AORUS TACHYON ICE", ITE_RAILS)];
+
+/// The ITE rail map for this board, or none.
+pub fn ite_rails() -> IteRailMap {
+    board_map(ITE_BOARD_RAILS).unwrap_or(&[])
+}
+
 /// HWiNFO's IT8696E block lists System1, PCH, CPU, PCIEX16 and VRM MOS, which
 /// is the order the registers appear in. PCIEX16 has no row on the Sensors tab
 /// and is read past rather than displayed.
@@ -811,7 +827,7 @@ fn ite_profile() -> Option<BoardSensorProfile> {
     Some(BoardSensorProfile::Ite {
         reader: Arc::new(reader),
         temperatures: ITE_TEMPERATURES,
-        rails: ITE_RAILS,
+        rails: ite_rails(),
     })
 }
 
@@ -1386,6 +1402,32 @@ mod tests {
     ];
     const MS_7E01_TEMPERATURES: &[(&str, (u16, f64))] =
         &[("t0", (0x1080, 16.5)), ("t1", (0x2000, 32.0))];
+
+    // -- The ITE rail map stays on the board it was confirmed on ----------
+
+    #[test]
+    fn the_ite_rails_are_only_the_z890_tachyons() {
+        FakeWmi::new()
+            .class(
+                "Win32_BaseBoard",
+                vec![WmiObject::new()
+                    .with("Manufacturer", "Gigabyte Technology Co., Ltd.")
+                    .with("Product", "Z890 AORUS TACHYON ICE")],
+            )
+            .install();
+        assert_eq!(ite_rails(), ITE_RAILS);
+        // Another board with the same ITE pair, and the X870 TACHYON, whose
+        // supplies the AM5 profile reads through its own map.
+        for product in ["Z890 AORUS MASTER", "X870 AORUS TACHYON ICE"] {
+            FakeWmi::new()
+                .class(
+                    "Win32_BaseBoard",
+                    vec![WmiObject::new().with("Manufacturer", "Gigabyte Technology Co., Ltd.").with("Product", product)],
+                )
+                .install();
+            assert!(ite_rails().is_empty(), "{product}");
+        }
+    }
 
     // -- Ms7e01RailsTest ---------------------------------------------------
 

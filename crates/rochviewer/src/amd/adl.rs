@@ -221,21 +221,83 @@ fn load_adl() -> Option<AdlApi> {
     }
 }
 
+/// One ADL session at a time, so every block in [`ALLOCATIONS`] belongs to
+/// the session that frees it.
+static SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// What `allocate` has handed ADL in the open session, as (address, size).
+static ALLOCATIONS: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+const ALLOCATION_ALIGN: usize = 16;
+
+#[cfg(test)]
+thread_local! {
+    /// How many blocks this thread's sessions have given back.
+    static FREED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// ADL allocates through the caller, so it gets a buffer it can keep.
 ///
-/// Zero-filled, as ctypes' create_string_buffer was, and deliberately never
-/// freed: ADL may hold on to it for the life of the context. (The Python's
-/// buffer was released as soon as the callback returned, which left ADL a
-/// dangling pointer; keeping it is what the callback was meant to do.)
+/// Zero-filled, as ctypes' create_string_buffer was, and kept until the
+/// context it was handed out under is destroyed: ADL may hold on to it for
+/// the life of the context. (The Python's buffer was released as soon as the
+/// callback returned, which left ADL a dangling pointer.) Each block is
+/// recorded so [`with_adapter`] can give it back once the context is gone:
+/// a context is opened for every reading, and before, every block handed
+/// out was kept for the life of the process, once a tick.
 unsafe extern "C" fn allocate(size: i32) -> *mut c_void {
     let Ok(size) = usize::try_from(size) else {
         return std::ptr::null_mut();
     };
-    let Ok(layout) = std::alloc::Layout::from_size_align(size.max(1), 16) else {
+    let Ok(layout) = std::alloc::Layout::from_size_align(size.max(1), ALLOCATION_ALIGN) else {
         return std::ptr::null_mut();
     };
     // SAFETY: the layout has a non-zero size.
-    unsafe { std::alloc::alloc_zeroed(layout).cast() }
+    let block = unsafe { std::alloc::alloc_zeroed(layout) };
+    if !block.is_null() {
+        ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((block as usize, layout.size()));
+    }
+    block.cast()
+}
+
+/// Give back every block the session handed ADL. Only once its context is
+/// destroyed, or was never created: nothing of ADL's can still point at them.
+fn free_allocations() {
+    let blocks = std::mem::take(&mut *ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner()));
+    #[cfg(test)]
+    FREED.with(|freed| freed.set(freed.get() + blocks.len()));
+    for (address, size) in blocks {
+        if let Ok(layout) = std::alloc::Layout::from_size_align(size, ALLOCATION_ALIGN) {
+            // SAFETY: `allocate` returned this block with exactly this layout,
+            // and it is taken out of the list before it is freed, so once.
+            unsafe { std::alloc::dealloc(address as *mut u8, layout) };
+        }
+    }
+}
+
+/// An open ADL context, destroyed when dropped -- on a panic in a reader too.
+struct Session {
+    api: AdlApi,
+    context: Context,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        match self.api.main_control_destroy {
+            Some(destroy) => {
+                // SAFETY: the context was created by this session and is
+                // destroyed once.
+                unsafe {
+                    destroy(self.context);
+                }
+                free_allocations();
+            }
+            // A context that cannot be destroyed may still use its blocks, so
+            // they are forgotten rather than freed; no ADL ships without the
+            // export.
+            None => ALLOCATIONS.lock().unwrap_or_else(|e| e.into_inner()).clear(),
+        }
+    }
 }
 
 /// Name a VRAM vendor code, or print the code when it is not named.
@@ -271,22 +333,18 @@ fn with_adapter<T>(
     let api = load_adl()?;
 
     let create = api.main_control_create?;
+    let _one_at_a_time = SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let mut context: Context = std::ptr::null_mut();
     // SAFETY: ADL2_Main_Control_Create takes the allocation callback, the
     // enumerate-connected-adapters flag and an out context handle.
     if unsafe { create(allocate, 1, &mut context) } != ADL_OK {
+        // No context: nothing of ADL's can be holding what it allocated.
+        free_allocations();
         return None;
     }
+    let session = Session { api, context };
 
-    let result = find_adapters(&api, context, location).into_iter().find_map(|index| work(&api, context, index));
-
-    if let Some(destroy) = api.main_control_destroy {
-        // SAFETY: the context was created above and is destroyed once.
-        unsafe {
-            destroy(context);
-        }
-    }
-    result
+    find_adapters(&session.api, context, location).into_iter().find_map(|index| work(&session.api, context, index))
 }
 
 /// The ADL adapter index of every existing adapter at `location` (or
@@ -346,7 +404,10 @@ pub fn read_memory(location: Option<PciLocation>) -> AdlMemory {
         // SAFETY: a live context, an index ADL listed, and a zeroed
         // ADLMemoryInfoX4 for it to fill.
         if unsafe { memory_info(context, adapter_index, &mut memory) } != ADL_OK {
-            return Some(AdlMemory::default());
+            // `None`, so the next index is asked: an empty answer here ended
+            // the search at the first entry, and on the X870 bench entries 0
+            // and 1 refuse what 2 to 6 answer (see `with_adapter`).
+            return None;
         }
         let mut found = AdlMemory::default();
         let kind = fixed_text(&memory.str_memory_type);
@@ -653,6 +714,55 @@ mod tests {
         }
         // SAFETY: passed straight through from the caller.
         unsafe { fake_pmlog(context, index, data) }
+    }
+
+    unsafe extern "C" fn fake_memory_refusing_the_first(context: Context, index: i32, memory: *mut MemoryInfoX4) -> i32 {
+        if index == 7 {
+            ASKED.with(|asked| asked.borrow_mut().push(index));
+            return -8; // ADL_ERR_NOT_SUPPORTED
+        }
+        // SAFETY: passed straight through from the caller.
+        unsafe { fake_memory(context, index, memory) }
+    }
+
+    #[test]
+    fn an_output_that_refuses_the_memory_query_is_passed_over() {
+        // The same walk as the sensors': a refusal answered an empty reading,
+        // which ended the search at the output that refused.
+        fake_driver();
+        TEST_ADL.with(|slot| {
+            let mut api = slot.take().unwrap();
+            api.memory_info_x4_get = Some(fake_memory_refusing_the_first);
+            slot.set(Some(api));
+        });
+        ASKED.with(|asked| asked.borrow_mut().clear());
+        assert_eq!(read_memory(None).memory_type.as_deref(), Some("GDDR6"));
+        assert_eq!(ASKED.with(|asked| asked.borrow().clone()), vec![7, 8]);
+    }
+
+    #[test]
+    fn what_adl_was_handed_is_given_back_with_its_context() {
+        // The stand-in create asks for one block, as a driver may. It used to
+        // be kept for the life of the process, once per reading.
+        fake_driver();
+        FREED.with(|freed| freed.set(0));
+        read_sensors(None);
+        read_memory(None);
+        assert_eq!(FREED.with(std::cell::Cell::get), 2);
+        assert_eq!(DESTROYED.with(Cell::get), 2);
+        // A create that takes a block and then fails gives the block back too.
+        TEST_ADL.with(|slot| {
+            slot.set(Some(AdlApi { main_control_create: Some(refuse_create_after_allocating), ..AdlApi::default() }))
+        });
+        FREED.with(|freed| freed.set(0));
+        assert_eq!(read_memory(None), AdlMemory::default());
+        assert_eq!(FREED.with(std::cell::Cell::get), 1);
+    }
+
+    unsafe extern "C" fn refuse_create_after_allocating(malloc: MallocCallback, _: i32, _: *mut Context) -> i32 {
+        // SAFETY: the callback is ours; ADL would use it the same way.
+        assert!(!unsafe { malloc(32) }.is_null());
+        1
     }
 
     #[test]

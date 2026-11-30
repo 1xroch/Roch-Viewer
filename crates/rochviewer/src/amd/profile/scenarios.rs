@@ -110,6 +110,7 @@ fn gpu_card(json: &Json) -> Option<RadeonGpu> {
         driver_date: text("driver_date"),
         memory_vendor: text("memory_vendor"),
         memory_bytes: None,
+        location: None,
     })
 }
 

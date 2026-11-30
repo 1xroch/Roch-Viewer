@@ -29,8 +29,8 @@ use crate::numfmt;
 #[cfg(windows)]
 use crate::system_identity::registry::RegKey;
 use crate::system_identity::{
-    AdapterIdentity, PcieLink, RegValue, adapter_identity, board_vendor, find_display_path, pcie_link, parse_int,
-    trim_spaces, resizable_bar_megabytes,
+    AdapterIdentity, PcieLink, RegValue, adapter_identities, adapter_identity, board_vendor, find_display_path_for,
+    pcie_link, parse_int, trim_spaces, resizable_bar_megabytes,
 };
 use crate::wmi_util;
 
@@ -118,6 +118,9 @@ pub struct RadeonGpu {
     pub driver_date: Option<String>,
     pub memory_vendor: Option<String>,
     pub memory_bytes: Option<i64>,
+    /// Where the card sits, (bus, device, function), when the walk found it:
+    /// what its sensors are read from, so they come from this card too.
+    pub location: Option<crate::system_identity::PciLocation>,
 }
 
 impl RadeonGpu {
@@ -211,7 +214,15 @@ fn read_registry_adapter(identity: &AdapterIdentity) -> Result<BTreeMap<String, 
             return Ok(values);
         };
         let read = |leaf: &str| std::fs::read_to_string(device.join(leaf)).ok().map(|text| text.trim().to_string());
-        if let Some(adapter) = wmi_util::query("Win32_VideoController")?.first() {
+        // This card's own entry: the first one listed is the boot display,
+        // which beside an integrated GPU need not be this card.
+        let adapters = wmi_util::query("Win32_VideoController")?;
+        let named = adapters.iter().find(|adapter| {
+            let id = adapter.str_or_empty("PNPDeviceID");
+            adapter_identity(Some(std::slice::from_ref(&id)))
+                .is_some_and(|found| (found.vendor_id, found.device_id) == (identity.vendor_id, identity.device_id))
+        });
+        if let Some(adapter) = named.or_else(|| adapters.first()) {
             values.insert("HardwareInformation.AdapterString".to_string(), RegValue::Text(adapter.str_or_empty("Name")));
         }
         if let Some(vbios) = read("vbios_version").filter(|text| !text.is_empty()) {
@@ -339,12 +350,9 @@ pub fn driver_date_text(raw: Option<&str>) -> Option<String> {
 /// not a number. The profile's getter caught that and showed a dash without
 /// caching anything.
 pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, String> {
-    let Some(identity) = adapter_identity(pnp_device_ids) else {
+    let Some(identity) = radeon_identity(&adapter_identities(pnp_device_ids)) else {
         return Ok(None);
     };
-    if identity.vendor_id != AMD_VENDOR_ID {
-        return Ok(None);
-    }
 
     let mut found = RadeonGpu {
         device_id: identity.device_id,
@@ -391,8 +399,12 @@ pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, 
         found.technology.get_or_insert_with(|| (*technology).into());
     }
 
-    let path = find_display_path(AMD_VENDOR_ID, 0, 0);
+    // The card the PNP id named, not the first AMD display function the walk
+    // reaches: beside a Ryzen's integrated graphics those are two cards, and
+    // the BAR, the link and ADL's memory below would describe the other one.
+    let path = find_display_path_for(AMD_VENDOR_ID, Some(identity.device_id), 0, 0);
     let location = path.as_ref().and_then(|path| path.last().copied());
+    found.location = location;
     if let Some(bar) = resizable_bar_text(resizable_bar_megabytes(location)) {
         found.resizable_bar = Some(bar);
     }
@@ -400,7 +412,7 @@ pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, 
         found.pcie_link = Some(link);
     }
 
-    let (driver_version, driver_date) = driver_details();
+    let (driver_version, driver_date) = driver_details(&identity);
     if driver_version.is_some() {
         found.driver_version = driver_version;
     }
@@ -432,22 +444,48 @@ pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, 
     Ok(Some(found))
 }
 
-/// The installed driver's version and release date, from WMI.
-fn driver_details() -> (Option<String>, Option<String>) {
+/// Ryzen integrated GPUs by device ID: Raven and Picasso, Renoir, Lucienne,
+/// Cezanne, Rembrandt, Raphael, Phoenix, Strix Point and Granite Ridge.
+///
+/// Only a preference between two AMD adapters, never a reason to show
+/// nothing: a Ryzen with its graphics driver installed lists its iGPU as an
+/// AMD adapter beside the Radeon, often first, and the block then described
+/// the iGPU. An ID missing here leaves that machine as it was.
+pub const INTEGRATED_DEVICE_IDS: &[u16] =
+    &[0x15DD, 0x15D8, 0x1636, 0x164C, 0x1638, 0x1681, 0x164E, 0x15BF, 0x15C8, 0x150E, 0x13C0];
+
+/// The AMD adapter to describe, from every adapter's identity: a discrete
+/// card ahead of an integrated one, and otherwise the first AMD adapter.
+///
+/// Another vendor's adapter listed first no longer hides it either, as it
+/// did when only the first adapter was looked at: an Intel board's UHD
+/// Graphics ahead of a Radeon left every row of the block blank.
+pub fn radeon_identity(identities: &[AdapterIdentity]) -> Option<AdapterIdentity> {
+    let amd = || identities.iter().filter(|identity| identity.vendor_id == AMD_VENDOR_ID);
+    amd().find(|identity| !INTEGRATED_DEVICE_IDS.contains(&identity.device_id)).or_else(|| amd().next()).copied()
+}
+
+/// The installed driver's version and release date, from the WMI entry of the
+/// adapter `identity` names; the first real adapter's when none matches.
+fn driver_details(identity: &AdapterIdentity) -> (Option<String>, Option<String>) {
     let Ok(adapters) = wmi_util::query("Win32_VideoController") else {
         return (None, None);
     };
-    for adapter in &adapters {
-        if adapter.str_or_empty("Name").contains("Basic Display") {
-            continue;
-        }
-        let version = adapter.str_or_empty("DriverVersion");
-        let version = trim_spaces(&version);
-        let version = if version.is_empty() { None } else { Some(version.to_string()) };
-        let date = driver_date_text(adapter.text("DriverDate").as_deref());
-        return (version, date);
-    }
-    (None, None)
+    let real: Vec<&wmi_util::WmiObject> =
+        adapters.iter().filter(|adapter| !adapter.str_or_empty("Name").contains("Basic Display")).collect();
+    let named = real.iter().copied().find(|adapter| {
+        let id = adapter.str_or_empty("PNPDeviceID");
+        adapter_identity(Some(std::slice::from_ref(&id)))
+            .is_some_and(|found| (found.vendor_id, found.device_id) == (identity.vendor_id, identity.device_id))
+    });
+    let Some(adapter) = named.or_else(|| real.first().copied()) else {
+        return (None, None);
+    };
+    let version = adapter.str_or_empty("DriverVersion");
+    let version = trim_spaces(&version);
+    let version = if version.is_empty() { None } else { Some(version.to_string()) };
+    let date = driver_date_text(adapter.text("DriverDate").as_deref());
+    (version, date)
 }
 
 /// ROP and TM unit counts as one row, the way GPU-Z pairs them.
@@ -534,6 +572,24 @@ mod tests {
     }
 
     #[test]
+    fn the_radeon_is_picked_over_an_igpu_and_past_another_vendor() {
+        let parse = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+            adapter_identities(Some(&ids))
+        };
+        let igpu = r"PCI\VEN_1002&DEV_13C0&SUBSYS_D0001458&REV_E6\4&1";
+        let radeon = r"PCI\VEN_1002&DEV_7550&SUBSYS_2426148C&REV_C0\6&1";
+        let uhd = r"PCI\VEN_8086&DEV_A780&SUBSYS_7D891462&REV_04\3&1";
+        // A Ryzen's graphics listed first, then the card.
+        assert_eq!(radeon_identity(&parse(&[igpu, radeon])).map(|found| found.device_id), Some(0x7550));
+        // An Intel UHD listed first used to hide the Radeon altogether.
+        assert_eq!(radeon_identity(&parse(&[uhd, radeon])).map(|found| found.device_id), Some(0x7550));
+        // The iGPU alone is still a Radeon to describe.
+        assert_eq!(radeon_identity(&parse(&[igpu])).map(|found| found.device_id), Some(0x13C0));
+        assert_eq!(radeon_identity(&parse(&[uhd])), None);
+    }
+
+    #[test]
     fn another_vendors_card_is_no_radeon() {
         let ids = vec![r"PCI\VEN_10DE&DEV_2786&SUBSYS_40C61458&REV_A1\4&0".to_string()];
         assert_eq!(read_gpu(Some(&ids)), Ok(None));
@@ -554,6 +610,27 @@ mod tests {
         assert_eq!(rops_tmus_text(Some(&found)).as_deref(), Some("128 / 256"));
         assert_eq!(rops_tmus_text(Some(&RadeonGpu::default())), None);
         assert_eq!(rops_tmus_text(None), None);
+    }
+
+    #[test]
+    fn the_card_carries_its_own_location_for_its_sensors() {
+        // A Ryzen's graphics is reached first in the walk; the Radeon is on bus
+        // 3. Its sensors are read at the location the card carries, which must
+        // be the Radeon's: asking ADL with none took whichever adapter answered.
+        use std::collections::BTreeMap;
+        let display = |device_id: u32| BTreeMap::from([(0x00, (device_id << 16) | 0x1002), (0x08, 0x0300_0000)]);
+        let bridge = BTreeMap::from([(0x00, 0x14DB_1022), (0x08, 0x0604_0000), (0x0C, 1 << 16), (0x18, 3 << 8)]);
+        let functions = BTreeMap::from([((0u8, 1u8, 0u8), display(0x13C0)), ((0, 2, 1), bridge), ((3, 0, 0), display(0x7550))]);
+        crate::system_identity::set_thread_config_space(Some(Box::new(move |device, function, offset, bus| {
+            functions.get(&(bus, device, function)).and_then(|f| f.get(&offset)).copied()
+        })));
+        let ids = vec![
+            r"PCI\VEN_1002&DEV_13C0&SUBSYS_D0001458&REV_E6\4&1".to_string(),
+            r"PCI\VEN_1002&DEV_7550&SUBSYS_2426148C&REV_C0\6&0".to_string(),
+        ];
+        let found = read_gpu(Some(&ids)).unwrap().unwrap();
+        crate::system_identity::set_thread_config_space(None);
+        assert_eq!((found.device_id, found.location), (0x7550, Some((3, 0, 0))));
     }
 
     #[test]

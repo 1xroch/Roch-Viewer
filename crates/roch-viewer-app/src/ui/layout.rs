@@ -605,8 +605,10 @@ pub const SPD_DDR5_PROFILE_FIELDS: &[(&str, &str)] = &[
 /// What this machine's SPD page shows, and so what Advanced lists for it.
 /// AM5 is DDR5-only, so it takes the DDR5 page too: it had been getting the
 /// DDR4-shaped one, which leaves out the organization, the PMIC and SPD hub,
-/// and every profile timing past tRC.
-pub const DDR5_SPD_PLATFORMS: &[Platform] = &[Platform::Lga1700Ddr5, Platform::Am5];
+/// and every profile timing past tRC. LGA1851 is DDR5-only as well, and had
+/// the same DDR4-shaped page for the same reason: its single Voltage row is
+/// a DDR4 field, and VDDQ and VPP had nowhere to go.
+pub const DDR5_SPD_PLATFORMS: &[Platform] = &[Platform::Lga1700Ddr5, Platform::Am5, Platform::Lga1851];
 
 pub fn spd_tab_fields(platform: Platform) -> &'static [(&'static str, &'static str)] {
     if DDR5_SPD_PLATFORMS.contains(&platform) { SPD_DDR5_FIELDS } else { SPD_FIELDS }
@@ -1635,7 +1637,9 @@ pub(crate) mod tests {
         assert_eq!(spd_tab_fields(Platform::Am5), SPD_DDR5_FIELDS);
         assert_eq!(spd_tab_fields(Platform::Lga1700Ddr5), SPD_DDR5_FIELDS);
         assert_eq!(spd_tab_fields(Platform::Lga1700Ddr4), SPD_FIELDS);
-        assert_eq!(spd_tab_profile_fields(Platform::Lga1851), SPD_PROFILE_FIELDS);
+        assert_eq!(spd_tab_fields(Platform::Lga1851), SPD_DDR5_FIELDS);
+        assert_eq!(spd_tab_profile_fields(Platform::Lga1851), SPD_DDR5_PROFILE_FIELDS);
+        assert_eq!(spd_tab_profile_fields(Platform::Lga1700Ddr4), SPD_PROFILE_FIELDS);
         // DDR5 drops the single Voltage row for its three rails.
         assert!(!SPD_DDR5_PROFILE_FIELDS.iter().any(|(label, _)| *label == "Voltage"));
         assert_eq!(&SPD_DDR5_PROFILE_FIELDS[..6], &SPD_PROFILE_FIELDS[..6]);

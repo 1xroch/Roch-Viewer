@@ -209,10 +209,19 @@ unsafe extern "system" fn keep_layered(
     message: u32,
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
-    _id: usize,
+    id: usize,
     _data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{STYLESTRUCT, WM_STYLECHANGING};
+    use windows::Win32::UI::WindowsAndMessaging::{STYLESTRUCT, WM_NCDESTROY, WM_STYLECHANGING};
+    if message == WM_NCDESTROY {
+        // The subclass has to come off before the window is gone, and this
+        // is the last message a window receives; comctl32's documentation for
+        // SetWindowSubclass asks for exactly this. A pop-out that is closed
+        // and opened again is a new window, subclassed afresh.
+        // SAFETY: removes this procedure's own subclass from the window it is
+        // installed on, on the window's thread.
+        let _ = unsafe { windows::Win32::UI::Shell::RemoveWindowSubclass(window, Some(keep_layered), id) };
+    }
     if message == WM_STYLECHANGING && wparam.0 as i32 == GWL_EXSTYLE.0 && lparam.0 != 0 && target_opacity() < 255 {
         // SAFETY: WM_STYLECHANGING's lparam is the STYLESTRUCT being applied.
         let change = unsafe { &mut *(lparam.0 as *mut STYLESTRUCT) };

@@ -36,6 +36,11 @@ pub const AGESA_MARKERS: [&[u8]; 2] = [b"AGESA!V9", b"AGESA!BB"];
 pub const DEFAULT_SCAN_START: u64 = 0x0900_0000;
 pub const DEFAULT_SCAN_END: u64 = 0x0A00_0000;
 pub const DEFAULT_CHUNK_SIZE: usize = 256 * 1024;
+/// How far each chunk is read past its end, so a marker and version string
+/// that straddle the boundary are whole in one of them. The marker, the
+/// separators after it and a "ComboAm5PI 1.2.0.3e Patch A" fit many times
+/// over.
+pub const CHUNK_OVERLAP: usize = 256;
 
 const ALLOWED: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz .-";
 
@@ -166,7 +171,11 @@ pub fn find_agesa_version(
     let mut addr = start;
     while addr < end {
         let size = (chunk_size as u64).min(end - addr) as usize;
-        if let Some(blob) = read_chunk(addr, size)
+        // Read a little past the chunk: cut at its boundary, "AGESA!V9" with
+        // the version a few bytes on read as neither in this chunk nor in
+        // the next, and the scan fell back to a stray unmarked name.
+        let read = ((chunk_size + CHUNK_OVERLAP) as u64).min(end - addr) as usize;
+        if let Some(blob) = read_chunk(addr, read)
             && !blob.is_empty()
         {
             let version = parse_marked_version(&blob);
@@ -245,6 +254,21 @@ mod tests {
             Some(chunk)
         };
         assert_eq!(find_agesa_version(unmarked, 0x0900_0000, 0x0900_0400, 0x100), "ComboAm5PI 1.0.0.7b");
+    }
+
+    #[test]
+    fn a_marker_cut_by_a_chunk_boundary_is_still_found() {
+        // The marked string runs across the boundary at 0x100; a stray
+        // unmarked name sits earlier, which is what the scan used to return.
+        let mut memory = vec![0u8; 0x400];
+        memory[0x10..0x10 + 20].copy_from_slice(b"\x00ComboAm5PI 1.0.0.7b");
+        let marked = b"AGESA!V9\x00ComboAm5PI 1.2.0.3e Patch A\x00";
+        memory[0xFA..0xFA + marked.len()].copy_from_slice(marked);
+        let reader = |addr: u64, size: usize| {
+            let at = addr as usize - 0x0900_0000;
+            Some(memory[at..(at + size).min(memory.len())].to_vec())
+        };
+        assert_eq!(find_agesa_version(reader, 0x0900_0000, 0x0900_0400, 0x100), "ComboAm5PI 1.2.0.3e Patch A");
     }
 
     #[test]

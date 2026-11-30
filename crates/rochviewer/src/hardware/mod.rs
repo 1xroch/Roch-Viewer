@@ -22,6 +22,7 @@ pub mod inpout;
 pub mod linux;
 pub mod lowlevel_io;
 pub mod pci_mcfg;
+pub mod port_policy;
 pub mod read;
 
 use std::cell::RefCell;

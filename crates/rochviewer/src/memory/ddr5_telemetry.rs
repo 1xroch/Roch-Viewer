@@ -638,7 +638,7 @@ pub fn read_dimm_telemetry(
     addresses: Option<&[u8]>,
     pmic_addresses: Option<&[u8]>,
 ) -> Vec<DimmTelemetry> {
-    use super::ddr5_pmic::{read_dimm_temperatures, spd_hub_channel};
+    use super::ddr5_pmic::{read_hub_temperature, spd_hub_channel};
 
     let run = || -> Result<Vec<DimmTelemetry>, SmbusError> {
         let mut reader_factory = reader_factory;
@@ -668,9 +668,6 @@ pub fn read_dimm_telemetry(
             return Ok(Vec::new());
         }
 
-        let shared = reader.clone();
-        let temperatures =
-            read_dimm_temperatures(Some(&move || Ok(shared.clone())), Some(controllers), Some(addresses));
         let mut modules = Vec::new();
         for &controller in controllers {
             for &hub in addresses {
@@ -686,12 +683,21 @@ pub fn read_dimm_telemetry(
                 };
                 let identity = read_pmic_identity(reader.as_ref(), pmic, controller)?;
                 let telemetry = read_pmic_telemetry(reader.as_ref(), pmic, controller, sleep)?;
+                // This module's own hub. The per-channel reading the AM5 rows
+                // use keeps the first hub of a channel, so with four modules
+                // the second of each pair was given its neighbour's
+                // temperature.
+                let hub_temp_c = match read_hub_temperature(reader.as_ref(), hub, controller) {
+                    Ok(celsius) => celsius,
+                    Err(error) if error.is_transfer() => None,
+                    Err(error) => return Err(error),
+                };
                 modules.push(DimmTelemetry {
                     channel,
                     hub_address: hub,
                     pmic_address: pmic,
                     controller,
-                    hub_temp_c: temperatures.get(channel).copied(),
+                    hub_temp_c,
                     vendor: identity.vendor,
                     revision: identity.revision,
                     telemetry,
@@ -951,6 +957,8 @@ mod tests {
         refuse_writes: bool,
         answering: Option<Vec<u8>>,
         probed: Mutex<Vec<(u8, u8)>>,
+        /// Each SPD hub's own sensor, by address.
+        hub_temperatures: BTreeMap<u8, f64>,
     }
 
     impl FakeReader {
@@ -965,6 +973,7 @@ mod tests {
                 refuse_writes: false,
                 answering: None,
                 probed: Mutex::new(Vec::new()),
+                hub_temperatures: BTreeMap::new(),
             }
         }
     }
@@ -986,7 +995,14 @@ mod tests {
             Ok(())
         }
 
-        fn read_byte(&self, _address: u8, register: u8, _controller: u8) -> Result<u8, SmbusError> {
+        fn read_byte(&self, address: u8, register: u8, _controller: u8) -> Result<u8, SmbusError> {
+            use crate::memory::ddr5_pmic::{SPD_TEMPERATURE_REGISTER, SPD_TEMPERATURE_STEP_C};
+            if let Some(celsius) = self.hub_temperatures.get(&address) {
+                // MR49 and MR50: the reading in quarter degrees, from bit 2.
+                let raw = (((celsius / SPD_TEMPERATURE_STEP_C).round() as i64) & 0x7FF) << 2;
+                let offset = register as i64 - SPD_TEMPERATURE_REGISTER as i64;
+                return Ok(((raw >> (8 * offset)) & 0xFF) as u8);
+            }
             if register == TELEMETRY_VALUE_REGISTER {
                 if let Some(samples) = &self.samples {
                     let mut samples = samples.lock().unwrap();
@@ -1159,6 +1175,29 @@ mod tests {
         assert_eq!(entries[0].channel, "a");
         assert_eq!(entries[0].hub_address, 0x50);
         assert_eq!(entries[0].pmic_address, 0x48);
+    }
+
+    #[test]
+    fn each_module_reports_its_own_hub_temperature() {
+        // Four modules, two to a channel. The per-channel reading keeps the
+        // first hub of each channel, and handed it to the second module too.
+        let mut reader = FakeReader::new(bench(), BTreeMap::new());
+        reader.answering = Some(vec![0x50, 0x51, 0x52, 0x53, 0x48, 0x49, 0x4A, 0x4B]);
+        reader.hub_temperatures = BTreeMap::from([(0x50, 30.0), (0x51, 41.5), (0x52, 33.25), (0x53, 44.0)]);
+        let reader = Arc::new(reader);
+        let entries = read_dimm_telemetry(
+            Some(&move || Ok(reader.clone() as Arc<dyn SmbusReader>)),
+            Some(&|_| {}),
+            Some(&[0x00]),
+            Some(&HUBS),
+            Some(&PMICS),
+        );
+        let temperatures: Vec<(u8, &str, Option<f64>)> =
+            entries.iter().map(|entry| (entry.hub_address, entry.channel, entry.hub_temp_c)).collect();
+        assert_eq!(
+            temperatures,
+            vec![(0x50, "a", Some(30.0)), (0x51, "a", Some(41.5)), (0x52, "b", Some(33.25)), (0x53, "b", Some(44.0))]
+        );
     }
 
     // --- PmicPairingTest

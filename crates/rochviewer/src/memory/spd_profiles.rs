@@ -182,9 +182,17 @@ fn signed_byte(value: i64) -> i64 {
     if value & 0x80 != 0 { value - 0x100 } else { value }
 }
 
-/// `upper` is an SPD offset, as in the Python (default 0).
-fn time_ps(values: &SpdBytes, coarse_offset: u32, fine_offset: Option<u32>, upper: u32) -> i64 {
-    let coarse = (byte(values, upper) << 8) | byte(values, coarse_offset);
+/// One DDR4 timing in picoseconds: a medium-timebase byte and its signed
+/// fine correction.
+///
+/// Every timing read through here is a single MTB byte in DDR4's layout; the
+/// ones with an upper nibble (tRAS, tRC) are decoded where they are read. The
+/// Python took an `upper` offset as well and defaulted it to 0, which made it
+/// SPD byte 0 -- 0x23 on every DDR4 module, the bytes-used field -- so a dump
+/// that included it decoded tCK as nearly 1.1 us. The live reader starts at
+/// byte 2, which is the only reason that never showed.
+fn time_ps(values: &SpdBytes, coarse_offset: u32, fine_offset: Option<u32>) -> i64 {
+    let coarse = byte(values, coarse_offset);
     let fine = fine_offset.map_or(0, |offset| signed_byte(byte(values, offset)));
     coarse * MTB_PS + fine * FTB_PS
 }
@@ -274,10 +282,10 @@ pub fn decode_ddr4_base(values: &SpdBytes) -> Result<Option<SpdRecord>, DecodeEr
         0
     };
 
-    let tck_ps = time_ps(values, 18, Some(125), 0);
-    let taa_ps = time_ps(values, 24, Some(123), 0);
-    let trcd_ps = time_ps(values, 25, Some(122), 0);
-    let trp_ps = time_ps(values, 26, Some(121), 0);
+    let tck_ps = time_ps(values, 18, Some(125));
+    let taa_ps = time_ps(values, 24, Some(123));
+    let trcd_ps = time_ps(values, 25, Some(122));
+    let trp_ps = time_ps(values, 26, Some(121));
     let upper = byte(values, 27);
     let tras_ps = (((upper & 0x0F) << 8) | byte(values, 28)) * MTB_PS;
     let mut trc_ps = (((upper >> 4) << 8) | byte(values, 29)) * MTB_PS;
@@ -332,10 +340,10 @@ pub fn decode_ddr4_xmp(values: &SpdBytes) -> Result<XmpDecode, DecodeError> {
             continue;
         }
         let fine = if index == 0 { 431 } else { 478 };
-        let tck_ps = time_ps(values, base + 3, Some(fine), 0);
-        let taa_ps = time_ps(values, base + 8, Some(fine - 1), 0);
-        let trcd_ps = time_ps(values, base + 9, Some(fine - 2), 0);
-        let trp_ps = time_ps(values, base + 10, Some(fine - 3), 0);
+        let tck_ps = time_ps(values, base + 3, Some(fine));
+        let taa_ps = time_ps(values, base + 8, Some(fine - 1));
+        let trcd_ps = time_ps(values, base + 9, Some(fine - 2));
+        let trp_ps = time_ps(values, base + 10, Some(fine - 3));
         let upper = byte(values, base + 11);
         let tras_ps = (((upper & 0x0F) << 8) | byte(values, base + 12)) * MTB_PS;
         let mut trc_ps = (((upper >> 4) << 8) | byte(values, base + 13)) * MTB_PS;
@@ -1021,6 +1029,20 @@ pub(crate) mod tests {
         assert_eq!(decoded.text("rank").as_deref(), Some("2R"));
         assert_eq!(decoded.text("max_bandwidth").as_deref(), Some("DDR4-2133 (1066 MHz)"));
         assert_eq!(decoded.profiles.iter().map(|p| show(&p["cl"])).collect::<Vec<_>>(), vec!["14", "15", "16"]);
+    }
+
+    #[test]
+    fn a_full_dump_decodes_as_the_live_read_does() {
+        // Byte 0, bytes used, is 0x23 on every DDR4 module. The live reader
+        // starts at byte 2; a whole 512-byte dump does not, and byte 0 was
+        // taken as the upper half of every timing, tCK among them.
+        let mut full = sample_spd();
+        full.insert(0, 0x23);
+        full.insert(1, 0x11);
+        assert_eq!(decode_ddr4_base(&full), decode_ddr4_base(&sample_spd()));
+        assert_eq!(decode_ddr4_xmp(&full), decode_ddr4_xmp(&sample_spd()));
+        let decoded = decode_ddr4_base(&full).unwrap().unwrap();
+        assert_eq!(decoded.text("max_bandwidth").as_deref(), Some("DDR4-2133 (1066 MHz)"));
     }
 
     #[test]

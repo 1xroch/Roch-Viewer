@@ -1569,6 +1569,41 @@ fn the_next_tick_tries_again() {
 }
 
 #[test]
+fn a_burst_of_failures_is_not_taken_for_an_absent_transport() {
+    // Three refusals inside a millisecond -- another tool on the SMU mailbox
+    // as the snapshot asked three times -- used to give the source up for
+    // the session. It is retried once a gap until the failures have lasted.
+    let (calls, mut source) =
+        retry_source(vec![Readings::new(), Readings::new(), Readings::new(), readings(&[("a", 1.0)])], 0.0);
+    for _ in 0..10 {
+        source.get();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "the quick attempts, then a wait");
+    // A gap later, inside the give-up window: the next attempt reads.
+    let earlier = |at: Option<Instant>| at.and_then(|at| at.checked_sub(Duration::from_secs(1)));
+    source.failed_at = earlier(source.failed_at);
+    source.first_failed_at = earlier(source.first_failed_at);
+    assert_eq!(source.get(), readings(&[("a", 1.0)]));
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(source.failures, 0);
+}
+
+#[test]
+fn failures_that_last_still_give_the_source_up() {
+    let (calls, mut source) = retry_source(vec![Readings::new(); 3], 0.0);
+    for _ in 0..3 {
+        source.get();
+    }
+    let long_ago = |at: Option<Instant>| at.and_then(|at| at.checked_sub(Duration::from_secs(60)));
+    source.failed_at = long_ago(source.failed_at);
+    source.first_failed_at = long_ago(source.first_failed_at);
+    for _ in 0..10 {
+        source.get();
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "an absent transport is not asked again");
+}
+
+#[test]
 fn no_gap_retries_at_once() {
     let (_calls, mut source) =
         retry_source(vec![Readings::new(), Readings::new(), readings(&[("a", 1.0)])], 0.0);

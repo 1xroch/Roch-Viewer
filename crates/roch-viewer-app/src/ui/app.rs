@@ -156,8 +156,12 @@ pub const LGA1700_DDR5_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
 ///
 /// Summary needs 787px of height for its three bordered blocks, 12 more than
 /// the 775 it had, which cut the foot of the panels on this platform alone.
+///
+/// SPD draws the DDR5 page here as on the other DDR5 platforms, 699px of
+/// content: their 816 of height, at the base width.
 pub const LGA1851_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
     ("Summary", (775.0, 790.0)),
+    ("SPD", (750.0, 816.0)),
     ("Training", (1060.0, 840.0)),
     ("IMC", (750.0, 660.0)),
 ];

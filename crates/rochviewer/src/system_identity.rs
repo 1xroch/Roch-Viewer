@@ -219,16 +219,39 @@ pub fn adapter_identity(pnp_device_ids: Option<&[String]>) -> Option<AdapterIden
     let ids = match pnp_device_ids {
         Some(ids) => ids,
         None => {
-            own = wmi_util::query("Win32_VideoController")
-                .ok()?
-                .iter()
-                .filter(|adapter| !adapter.str_or_empty("Name").contains("Basic Display"))
-                .map(|adapter| adapter.str_or_empty("PNPDeviceID"))
-                .collect::<Vec<_>>();
+            own = display_adapter_ids()?;
             &own
         }
     };
     ids.iter().find_map(|id| parse_pnp_identity(&PNP_IDENTITY, id))
+}
+
+/// Every display adapter's identity, in the order the ids are given; `None`
+/// for the ids asks WMI, as [`adapter_identity`] does.
+pub fn adapter_identities(pnp_device_ids: Option<&[String]>) -> Vec<AdapterIdentity> {
+    let own;
+    let ids = match pnp_device_ids {
+        Some(ids) => ids,
+        None => {
+            let Some(found) = display_adapter_ids() else { return Vec::new() };
+            own = found;
+            &own
+        }
+    };
+    ids.iter().filter_map(|id| parse_pnp_identity(&PNP_IDENTITY, id)).collect()
+}
+
+/// The display adapters' PNP device ids from WMI, skipping Windows' fallback
+/// driver, or `None` when WMI did not answer.
+fn display_adapter_ids() -> Option<Vec<String>> {
+    Some(
+        wmi_util::query("Win32_VideoController")
+            .ok()?
+            .iter()
+            .filter(|adapter| !adapter.str_or_empty("Name").contains("Basic Display"))
+            .map(|adapter| adapter.str_or_empty("PNPDeviceID"))
+            .collect(),
+    )
 }
 
 /// Decode one PNP device id with `pattern`, or `None` when it is not a PCI id.
@@ -324,6 +347,22 @@ pub fn find_display_function(vendor_id: u16, bus: u8, depth: u32) -> Option<PciL
 ///
 /// Start the walk at `bus` 0, `depth` 0.
 pub fn find_display_path(vendor_id: u16, bus: u8, depth: u32) -> Option<Vec<PciLocation>> {
+    find_display_path_for(vendor_id, None, bus, depth)
+}
+
+/// [`find_display_path`] to one card: the vendor's display function with
+/// `device_id` when one is given.
+///
+/// A machine with a Ryzen's integrated graphics and a Radeon has two AMD
+/// display functions, and the first the walk reached need not be the card
+/// the PNP id named. Its link and BAR were then reported beside the other
+/// card's name and silicon.
+pub fn find_display_path_for(
+    vendor_id: u16,
+    device_id: Option<u16>,
+    bus: u8,
+    depth: u32,
+) -> Option<Vec<PciLocation>> {
     if depth > 6 {
         return None;
     }
@@ -334,7 +373,10 @@ pub fn find_display_path(vendor_id: u16, bus: u8, depth: u32) -> Option<Vec<PciL
                 _ => continue,
             };
             let classcode = pci_config_dword(device, function, 0x08, bus).unwrap_or(0) >> 16;
-            if (classcode >> 8) == PCI_CLASS_DISPLAY && (identity & 0xFFFF) == vendor_id as u32 {
+            if (classcode >> 8) == PCI_CLASS_DISPLAY
+                && (identity & 0xFFFF) == vendor_id as u32
+                && device_id.is_none_or(|wanted| (identity >> 16) as u16 == wanted)
+            {
                 return Some(vec![(bus, device, function)]);
             }
             let header = (pci_config_dword(device, function, 0x0C, bus).unwrap_or(0) >> 16) & 0x7F;
@@ -344,7 +386,7 @@ pub fn find_display_path(vendor_id: u16, bus: u8, depth: u32) -> Option<Vec<PciL
             let secondary = ((pci_config_dword(device, function, 0x18, bus).unwrap_or(0) >> 8)
                 & 0xFF) as u8;
             if secondary != 0 && secondary != bus {
-                if let Some(found) = find_display_path(vendor_id, secondary, depth + 1) {
+                if let Some(found) = find_display_path_for(vendor_id, device_id, secondary, depth + 1) {
                     let mut path = vec![(bus, device, function)];
                     path.extend(found);
                     return Some(path);
@@ -439,6 +481,12 @@ pub fn resizable_bar_megabytes(location: Option<PciLocation>) -> Option<u64> {
         }
         if (header & 0xFFFF) == RESIZABLE_BAR_CAPABILITY {
             let control = pci_config_dword(device, function, offset + 0x08, bus)?;
+            // All ones is a read that did not land -- a card that has gone
+            // away, a window that did not answer -- not a BAR. Decoded, it
+            // claimed 2^63 MB.
+            if control == 0xFFFF_FFFF {
+                return None;
+            }
             return Some(1u64 << ((control >> 8) & 0x3F));
         }
         offset = (header >> 20) & 0xFFF;
@@ -1090,6 +1138,34 @@ mod tests {
         let link = pcie_link(Some(path.unwrap_or(&[ROOT, UPSTREAM, GPU])));
         set_thread_config_space(None);
         link
+    }
+
+    #[test]
+    fn an_unanswered_rebar_control_read_is_not_a_bar_size() {
+        // The capability is found, then its control register reads all ones:
+        // decoded, that claimed a 2^63 MB BAR.
+        let capability = BTreeMap::from([(0x100, RESIZABLE_BAR_CAPABILITY | (1 << 16)), (0x108, 0xFFFF_FFFF)]);
+        config_space(BTreeMap::from([(GPU, capability.clone())]));
+        assert_eq!(resizable_bar_megabytes(Some(GPU)), None);
+        // A real control register still decodes: size code 14 is 16 GB.
+        let mut working = capability;
+        working.insert(0x108, 14 << 8);
+        config_space(BTreeMap::from([(GPU, working)]));
+        assert_eq!(resizable_bar_megabytes(Some(GPU)), Some(16384));
+        set_thread_config_space(None);
+    }
+
+    #[test]
+    fn the_walk_can_be_held_to_one_card() {
+        // A Ryzen's integrated graphics reached ahead of a Radeon on bus 3:
+        // asked for the Radeon, the walk must not stop at the iGPU.
+        let display = |device_id: u32| BTreeMap::from([(0x00, (device_id << 16) | 0x1002), (0x08, 0x0300_0000)]);
+        let bridge = BTreeMap::from([(0x00, 0x14DB_1022), (0x08, 0x0604_0000), (0x0C, 1 << 16), (0x18, 3 << 8)]);
+        config_space(BTreeMap::from([((0, 1, 0), display(0x13C0)), ((0, 2, 1), bridge), ((3, 0, 0), display(0x7550))]));
+        assert_eq!(find_display_path(0x1002, 0, 0), Some(vec![(0, 1, 0)]), "any AMD display function: the first");
+        assert_eq!(find_display_path_for(0x1002, Some(0x7550), 0, 0), Some(vec![(0, 2, 1), (3, 0, 0)]));
+        assert_eq!(find_display_path_for(0x1002, Some(0x744C), 0, 0), None);
+        set_thread_config_space(None);
     }
 
     #[test]

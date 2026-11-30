@@ -417,14 +417,15 @@ pub const SPD_DDR5_PROFILE_FIELDS: &[(&str, &str)] = &[
     ("VPP", "vpp"),
 ];
 
-/// What this machine's SPD page shows, and so what Advanced lists for it.
-/// AM5 is DDR5-only, so it takes the DDR5 page too: it had been getting the
-/// DDR4-shaped one, which leaves out the organization, the PMIC and SPD hub,
-/// and every profile timing past tRC.
+/// What this machine's SPD page shows, and so what Advanced lists for it:
+/// the main window's list, [`super::layout::DDR5_SPD_PLATFORMS`], so the two
+/// cannot disagree about which platforms are DDR5. They had: LGA1851 was
+/// missing from both.
 pub fn spd_tab_fields(platform: Platform) -> (SpdFieldList, SpdFieldList) {
-    match platform {
-        Platform::Lga1700Ddr5 | Platform::Am5 => (SPD_DDR5_FIELDS, SPD_DDR5_PROFILE_FIELDS),
-        _ => (SPD_FIELDS, SPD_PROFILE_FIELDS),
+    if super::layout::DDR5_SPD_PLATFORMS.contains(&platform) {
+        (SPD_DDR5_FIELDS, SPD_DDR5_PROFILE_FIELDS)
+    } else {
+        (SPD_FIELDS, SPD_PROFILE_FIELDS)
     }
 }
 
@@ -1739,6 +1740,8 @@ mod tests {
     fn ddr5_platforms_list_the_ddr5_page() {
         assert_eq!(spd_tab_fields(Platform::Am5).0.len(), SPD_DDR5_FIELDS.len());
         assert_eq!(spd_tab_fields(Platform::Lga1700Ddr5).1.len(), SPD_DDR5_PROFILE_FIELDS.len());
+        assert_eq!(spd_tab_fields(Platform::Lga1851).1.len(), SPD_DDR5_PROFILE_FIELDS.len());
+        assert_eq!(spd_tab_fields(Platform::Lga1700Ddr4).1.len(), SPD_PROFILE_FIELDS.len());
         assert_eq!(spd_tab_fields(Platform::Lga1700Ddr4).0.len(), SPD_FIELDS.len());
     }
 
@@ -1813,10 +1816,12 @@ mod tests {
 
     #[test]
     fn split_channel_and_dimm_labels() {
-        // test_tachyon_readings.py
+        // test_tachyon_readings.py, with AGESA's DIMM number counted from
+        // zero: the bench's modules are the second of each channel, hubs
+        // 0x51 and 0x53, which Roch Monitor and Roch CPU name A2 and B2.
         use rochviewer::memory::dimm_inventory::parse_slot;
-        assert_eq!(parse_slot("DIMM 1", "P0 CHANNEL A").as_deref(), Some("A1"));
-        assert_eq!(parse_slot("DIMM 1", "P0 CHANNEL B").as_deref(), Some("B1"));
+        assert_eq!(parse_slot("DIMM 1", "P0 CHANNEL A").as_deref(), Some("A2"));
+        assert_eq!(parse_slot("DIMM 1", "P0 CHANNEL B").as_deref(), Some("B2"));
         assert_eq!(parse_slot("DIMM 1", "Unknown"), None);
     }
 

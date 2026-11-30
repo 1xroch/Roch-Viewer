@@ -98,6 +98,31 @@ pub fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Where distributions install modprobe, in the order they are tried.
+pub const MODPROBE_PATHS: [&str; 4] = ["/usr/sbin/modprobe", "/sbin/modprobe", "/usr/bin/modprobe", "/bin/modprobe"];
+
+/// `modprobe -q <module>`, run as root by its full path, quietly.
+///
+/// Never found through PATH. This runs as root -- under sudo, or as root
+/// directly -- and PATH is whatever the caller's environment left it: a
+/// `modprobe` earlier in it than the system's would run as root. The fixed
+/// paths are root's own directories, which nobody else can write to, and
+/// usr-merged distributions answer at all of them. The environment is not
+/// passed on either: modprobe takes extra options from MODPROBE_OPTIONS,
+/// and one of those names the configuration whose install commands it runs.
+pub fn modprobe(module: &str) {
+    let Some(program) = MODPROBE_PATHS.iter().find(|path| std::path::Path::new(path).is_file()) else {
+        return;
+    };
+    let _ = std::process::Command::new(program)
+        .args(["-q", module])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 /// Whether `/dev/i2c-<n>` exists, for an adapter number.
 pub fn i2c_device_present(adapter: u32) -> bool {
     std::path::Path::new(&format!("/dev/i2c-{adapter}")).exists()

@@ -107,6 +107,16 @@ impl InpOut {
         let read_port_ulong = symbol!(b"DlPortReadPortUlong\0", ReadPortUlong);
         let write_port_ulong = symbol!(b"DlPortWritePortUlong\0", WritePortUlong);
         let is_open = symbol!(b"IsInpOutDriverOpen\0", IsInpOutDriverOpen);
+        // The DLL starts its kernel driver as it loads, and still loads when
+        // the driver will not start -- which is what Windows 11 does with
+        // Memory Integrity on, refusing it as a vulnerable driver. Every port
+        // read then answers zero and every row is blank, with no notice to
+        // say why. Asked once: the DLL opens the driver at load and never
+        // again.
+        // SAFETY: no arguments; returns whether the kernel driver is open.
+        if unsafe { is_open() } == 0 {
+            return Err(HwError(driver_not_open_message(&path.display().to_string())));
+        }
         Ok(InpOut {
             _library: library,
             map_phys_to_lin,
@@ -120,6 +130,17 @@ impl InpOut {
             is_open,
         })
     }
+}
+
+/// What the notice says when the DLL loaded and its kernel driver did not.
+///
+/// The notice shows what comes before the first ". ", so that much has to
+/// stand on its own.
+fn driver_not_open_message(path: &str) -> String {
+    format!(
+        "{path} loaded but its kernel driver did not start, so Windows may be blocking it \
+         (Core isolation > Memory Integrity refuses it). The readings need that driver."
+    )
 }
 
 /// The text `str(exc)` gave for the OSError ctypes raised when LoadLibraryExW
@@ -277,5 +298,15 @@ mod tests {
             r"Could not find module 'C:\x\inpoutx64.dll' (or one of its dependencies). Try using the full path with constructor syntax."
         );
         assert!(ctypes_load_error(193, "x").starts_with("[WinError 193] "));
+    }
+
+    #[test]
+    fn a_driver_that_did_not_start_is_named_in_the_notices_headline() {
+        // The DLL loads whether or not its driver starts; the notice shows
+        // the message up to its first ". ", which has to say why.
+        let message = driver_not_open_message(r"C:\x\inpoutx64.dll");
+        let headline = message.split(". ").next().unwrap();
+        assert!(headline.starts_with(r"C:\x\inpoutx64.dll loaded"), "{headline}");
+        assert!(headline.contains("did not start") && headline.contains("Memory Integrity"), "{headline}");
     }
 }

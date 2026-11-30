@@ -97,6 +97,13 @@ pub fn default_allocation(segment: u16, bus: u8) -> Result<McfgAllocation, Strin
     select_allocation(&parse_mcfg(&table)?, segment, bus)
 }
 
+/// Where one configuration register sits in the firmware's ECAM window.
+///
+/// The MCFG base address is bus 0's, whichever bus the entry starts at: the
+/// PCI Firmware Specification defines it that way, and Linux maps an entry
+/// starting at bus N from `base + (N << 20)`. Subtracting the start bus put
+/// every function of such an entry N buses low. Desktop firmware starts at
+/// bus 0, which is why nothing here showed it.
 pub fn ecam_address(entry: &McfgAllocation, bus: u8, device: u8, function: u8, register: u16) -> Result<u64, String> {
     if !(entry.start_bus <= bus && bus <= entry.end_bus) {
         return Err("bus is outside the MCFG allocation".into());
@@ -108,7 +115,7 @@ pub fn ecam_address(entry: &McfgAllocation, bus: u8, device: u8, function: u8, r
         return Err("invalid PCI configuration register".into());
     }
     Ok(entry.base_address
-        + (((bus - entry.start_bus) as u64) << 20)
+        + ((bus as u64) << 20)
         + ((device as u64) << 15)
         + ((function as u64) << 12)
         + register as u64)
@@ -225,6 +232,14 @@ mod tests {
         assert!(ecam_address(&entry, 0, 32, 0, 0).is_err());
         assert!(ecam_address(&entry, 0, 0, 8, 0).is_err());
         assert!(ecam_address(&entry, 0, 0, 0, 0x1000).is_err());
+    }
+
+    #[test]
+    fn the_base_is_bus_zeros_whatever_bus_the_entry_starts_at() {
+        let entry = McfgAllocation { base_address: 0xE000_0000, segment: 1, start_bus: 0x10, end_bus: 0x1F };
+        assert_eq!(ecam_address(&entry, 0x10, 0, 0, 0).unwrap(), 0xE100_0000);
+        assert_eq!(ecam_address(&entry, 0x1F, 0x1F, 7, 0xFFC).unwrap(), 0xE1FF_FFFC);
+        assert!(ecam_address(&entry, 0x0F, 0, 0, 0).is_err());
     }
 
     #[test]

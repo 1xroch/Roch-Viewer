@@ -302,6 +302,15 @@ pub fn spd_hub_channel(address: u8) -> Option<&'static str> {
     }
 }
 
+/// The slot an SPD hub address belongs to, as the board names it: "A1" for
+/// 0x50, "A2" for 0x51, "B1" for 0x52 and "B2" for 0x53. `None` past the four
+/// slots [`spd_hub_channel`] names.
+pub fn spd_hub_slot(address: u8) -> Option<String> {
+    let channel = spd_hub_channel(address)?;
+    let within = (address as i32 - SPD_HUB_BASE_ADDRESS as i32).rem_euclid(2) + 1;
+    Some(format!("{}{within}", channel.to_uppercase()))
+}
+
 // Which SPD hubs answered last, so repeat reads skip the scan.
 #[derive(Clone, Default)]
 struct SpdLocations {
@@ -397,19 +406,12 @@ pub fn read_dimm_temperatures(
                 // board that is the module's SPD EEPROM.
                 continue;
             }
-            let read = || -> Result<(u8, u8), SmbusError> {
-                Ok((
-                    reader.read_byte(address, SPD_TEMPERATURE_REGISTER, controller)?,
-                    reader.read_byte(address, SPD_TEMPERATURE_REGISTER + 1, controller)?,
-                ))
-            };
-            let (low, high) = match read() {
-                Ok(pair) => pair,
+            let celsius = match read_hub_temperature(reader.as_ref(), address, controller) {
+                Ok(celsius) => celsius,
                 Err(error) if error.is_transfer() => continue,
                 Err(error) => return Err(error),
             };
-            let celsius = decode_spd_temperature(low, high);
-            if (DIMM_TEMPERATURE_MIN_C..=DIMM_TEMPERATURE_MAX_C).contains(&celsius) {
+            if let Some(celsius) = celsius {
                 temperatures.insert(channel, celsius);
                 found.push((controller, address));
             }
@@ -428,6 +430,15 @@ pub fn read_dimm_temperatures(
             DimmTemperatures::new()
         }
     }
+}
+
+/// One SPD hub's own sensor in degrees Celsius, `None` when it decodes
+/// outside what a DIMM can read. Transfer errors are the caller's to judge.
+pub fn read_hub_temperature(reader: &dyn SmbusReader, address: u8, controller: u8) -> Result<Option<f64>, SmbusError> {
+    let low = reader.read_byte(address, SPD_TEMPERATURE_REGISTER, controller)?;
+    let high = reader.read_byte(address, SPD_TEMPERATURE_REGISTER + 1, controller)?;
+    let celsius = decode_spd_temperature(low, high);
+    Ok((DIMM_TEMPERATURE_MIN_C..=DIMM_TEMPERATURE_MAX_C).contains(&celsius).then_some(celsius))
 }
 
 /// Warmest populated DIMM, or `None` when no hub answers.
@@ -588,6 +599,12 @@ mod tests {
     fn read(hubs: &Arc<FakeHubs>) -> DimmTemperatures {
         let hubs = hubs.clone();
         read_dimm_temperatures(Some(&move || Ok(hubs.clone() as Arc<dyn SmbusReader>)), None, None)
+    }
+
+    #[test]
+    fn hub_address_names_the_slot() {
+        let slots: Vec<Option<String>> = (0x50..=0x54).map(spd_hub_slot).collect();
+        assert_eq!(slots, [Some("A1"), Some("A2"), Some("B1"), Some("B2"), None].map(|s| s.map(String::from)));
     }
 
     #[test]

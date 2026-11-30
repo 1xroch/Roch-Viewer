@@ -149,13 +149,25 @@ fn release(obj: Object) {
     }
 }
 
-/// Open ADLX, find the first card and the metrics services, always close.
+/// One ADLX session at a time. ADLXInitialize and ADLXTerminate act on the
+/// process's one IADLXSystem, so two readers on two threads -- a System Info
+/// row and a Sensors tick -- could otherwise terminate it under each other
+/// and call through what the other had released.
+static SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Open ADLX, hand `work` each card's metrics support in ADLX's order until
+/// one answers, always close.
+///
+/// Every card rather than the first: beside a Ryzen's integrated graphics the
+/// first in the list can be the iGPU, which has no board power range, and the
+/// Radeon's row read a dash.
 ///
 /// Everything acquired is released afterwards, and ADLX is terminated there
 /// too. ADLX counts its objects and complains about orphans, and a failed
 /// read that leaked would otherwise do it once a tick.
-fn with_gpu<T>(work: impl FnOnce(Object) -> Option<T>) -> Option<T> {
+fn with_gpu<T>(mut work: impl FnMut(Object) -> Option<T>) -> Option<T> {
     let api = load_adlx()?;
+    let _one_at_a_time = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let mut version = 0u64;
     let query_full_version = api.query_full_version?;
@@ -172,16 +184,14 @@ fn with_gpu<T>(work: impl FnOnce(Object) -> Option<T>) -> Option<T> {
     }
 
     let mut gpu_list: Object = std::ptr::null_mut();
-    let mut gpu: Object = std::ptr::null_mut();
     let mut perf: Object = std::ptr::null_mut();
-    let mut support: Object = std::ptr::null_mut();
-    let result = (|| {
+    let mut result = || {
         // SAFETY (each call below): `system` is the IADLXSystem ADLX handed
         // out, and each later object is one a call on it returned, checked
         // by its status and checked non-null before a method is called
         // through it; the slots are those of the SDK headers, and every out
         // parameter is a live local.
-        unsafe {
+        let (first, count, at, supported) = unsafe {
             let get_gpus: GetObjectFn = method(system, SYSTEM_GET_GPUS);
             // A null object behind ADLX_OK is a failed read, not something
             // to call through: the Python's ctypes raised "NULL pointer
@@ -190,28 +200,43 @@ fn with_gpu<T>(work: impl FnOnce(Object) -> Option<T>) -> Option<T> {
                 return None;
             }
             let size: ListCountFn = method(gpu_list, LIST_SIZE);
-            if size(gpu_list) == 0 {
+            let count = size(gpu_list);
+            if count == 0 {
                 return None;
             }
             let begin: ListCountFn = method(gpu_list, LIST_BEGIN);
-            let first = begin(gpu_list);
-            let at: ListAtFn = method(gpu_list, LIST_AT_GPULIST);
-            if at(gpu_list, first, &mut gpu) != ADLX_OK {
-                return None;
-            }
             let get_perf: GetObjectFn = method(system, SYSTEM_GET_PERF_SERVICES);
             if get_perf(system, &mut perf) != ADLX_OK || perf.is_null() {
                 return None;
             }
+            let at: ListAtFn = method(gpu_list, LIST_AT_GPULIST);
             let supported: SupportedMetricsFn = method(perf, PERF_GET_SUPPORTED_GPU_METRICS);
-            if supported(perf, gpu, &mut support) != ADLX_OK || support.is_null() {
-                return None;
+            (begin(gpu_list), count, at, supported)
+        };
+        for index in first..first.saturating_add(count) {
+            let mut gpu: Object = std::ptr::null_mut();
+            let mut support: Object = std::ptr::null_mut();
+            // SAFETY: as above. The GPU is checked non-null as well before it
+            // is passed on: ADLX_OK with a null object is a failed read here
+            // just as it is for the list and the services.
+            let answered = unsafe {
+                at(gpu_list, index, &mut gpu) == ADLX_OK
+                    && !gpu.is_null()
+                    && supported(perf, gpu, &mut support) == ADLX_OK
+                    && !support.is_null()
+            };
+            let found = if answered { work(support) } else { None };
+            release(support);
+            release(gpu);
+            if found.is_some() {
+                return found;
             }
         }
-        work(support)
-    })();
+        None
+    };
+    let result = result();
 
-    for handle in [support, perf, gpu, gpu_list] {
+    for handle in [perf, gpu_list] {
         release(handle);
     }
     if let Some(terminate) = api.terminate {
@@ -519,8 +544,15 @@ mod tests {
         0
     }
 
+    thread_local! {
+        /// How many cards the fake lists, and whether the first one's
+        /// metrics refuse the board power range, as an iGPU's do.
+        static CARDS: Cell<u32> = const { Cell::new(1) };
+        static FIRST_REFUSES: Cell<bool> = const { Cell::new(false) };
+    }
+
     unsafe extern "C" fn fake_size(_: Object) -> u32 {
-        1
+        CARDS.with(Cell::get)
     }
 
     unsafe extern "C" fn fake_begin(_: Object) -> u32 {
@@ -528,20 +560,28 @@ mod tests {
     }
 
     unsafe extern "C" fn fake_at(_: Object, index: u32, out: *mut Object) -> i32 {
-        assert_eq!(index, 0);
+        assert!(index < CARDS.with(Cell::get));
         // SAFETY: as above.
-        unsafe { *out = named_object("gpu") };
+        unsafe { *out = if index == 0 { handed_out("gpu") } else { named_object("gpu2") } };
         0
     }
 
     unsafe extern "C" fn fake_supported(_: Object, gpu: Object, out: *mut Object) -> i32 {
-        assert_eq!(gpu, named_object("gpu"));
+        let support = if gpu == named_object("gpu") {
+            handed_out("support")
+        } else {
+            assert_eq!(gpu, named_object("gpu2"));
+            named_object("support2")
+        };
         // SAFETY: as above.
-        unsafe { *out = handed_out("support") };
+        unsafe { *out = support };
         0
     }
 
-    unsafe extern "C" fn fake_range(_: Object, low: *mut i32, high: *mut i32) -> i32 {
+    unsafe extern "C" fn fake_range(support: Object, low: *mut i32, high: *mut i32) -> i32 {
+        if FIRST_REFUSES.with(Cell::get) && support == named_object("support") {
+            return 1;
+        }
         // SAFETY: the caller's live out parameters.
         unsafe {
             *low = 30;
@@ -588,12 +628,17 @@ mod tests {
             ],
         );
         object("gpu", &[(RELEASE, release)]);
+        object("gpu2", &[(RELEASE, release)]);
         object(
             "perf",
             &[(RELEASE, release), (PERF_GET_SUPPORTED_GPU_METRICS, fake_supported as SupportedMetricsFn as usize)],
         );
         object(
             "support",
+            &[(RELEASE, release), (SUPPORT_TOTAL_BOARD_POWER_RANGE, fake_range as RangeFn as usize)],
+        );
+        object(
+            "support2",
             &[(RELEASE, release), (SUPPORT_TOTAL_BOARD_POWER_RANGE, fake_range as RangeFn as usize)],
         );
         SYSTEM.with(|s| s.set(system as usize));
@@ -610,11 +655,29 @@ mod tests {
     fn the_limit_is_read_through_the_header_slots_and_everything_is_released() {
         install_fake_adlx();
         assert_eq!(board_power_limit(), Some(363));
+        // Each card's objects as it is finished with, then the services.
         assert_eq!(
             RELEASED.with(|released| released.borrow().clone()),
-            ["support", "perf", "gpu", "gpu_list"]
+            ["support", "gpu", "perf", "gpu_list"]
         );
         assert!(TERMINATED.with(Cell::get));
+    }
+
+    #[test]
+    fn a_card_without_the_range_is_passed_over_for_the_next() {
+        // A Ryzen's integrated graphics listed ahead of the Radeon: asking
+        // only the first card read nothing.
+        RELEASED.with(|released| released.borrow_mut().clear());
+        CARDS.with(|cards| cards.set(2));
+        FIRST_REFUSES.with(|refuses| refuses.set(true));
+        install_fake_adlx();
+        assert_eq!(board_power_limit(), Some(363));
+        assert_eq!(
+            RELEASED.with(|released| released.borrow().clone()),
+            ["support", "gpu", "support2", "gpu2", "perf", "gpu_list"]
+        );
+        CARDS.with(|cards| cards.set(1));
+        FIRST_REFUSES.with(|refuses| refuses.set(false));
     }
 
     #[test]
@@ -622,7 +685,7 @@ mod tests {
         // The Python's ctypes raised "NULL pointer access" calling through a
         // null interface, and _with_gpu turned that into None. Calling
         // through it here would read address zero.
-        for name in ["gpu_list", "perf", "support"] {
+        for name in ["gpu_list", "perf", "gpu", "support"] {
             RELEASED.with(|released| released.borrow_mut().clear());
             TERMINATED.with(|t| t.set(false));
             NULL_OBJECT.with(|null| null.set(name));

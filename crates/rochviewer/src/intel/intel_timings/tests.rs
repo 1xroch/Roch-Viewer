@@ -2825,8 +2825,18 @@ fn ddr4_the_range_selector_is_not_read_off_the_ccd_bits() {
 
 #[test]
 fn ddr4_the_range_bit_still_selects_the_low_range() {
+    ConstHardware::install(Some(0x105C));
+    // Bit 6 set, JESD79-4's VrefDQ Training Range: 45.0% + 28 * 0.65%.
+    assert_eq!(decode_ddr4_dq_vref(), "63.20%");
+}
+
+#[test]
+fn ddr4_the_training_enable_bit_is_not_the_range() {
+    // Bit 7 is VrefDQ Training Enable: it must not move the reading, and
+    // bit 6 decides the range with or without it.
     ConstHardware::install(Some(0x109C));
-    // Bit 7 set: 45.0% + 28 * 0.65%.
+    assert_eq!(decode_ddr4_dq_vref(), "78.20%");
+    ConstHardware::install(Some(0x10DC));
     assert_eq!(decode_ddr4_dq_vref(), "63.20%");
 }
 

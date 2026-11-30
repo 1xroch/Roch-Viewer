@@ -898,15 +898,19 @@ pub(crate) fn ccd_timing_with(name: &str, base: Option<u64>, confirmed: &[(&str,
 /// Read the DDR4 MR6 VREFDQ shadow and return its programmed percentage.
 ///
 /// Raptor Lake DDR4 exposes MR6 in the channel MR shadow at MCHBAR + 0xE5AC.
-/// The trained value is bits [5:0] and the range selector is bit 7.
+/// The trained value is bits [5:0] and the range selector is bit 6.
 ///
 /// Bit 12 was read as the range selector for a while, which put this row at
 /// 63.20% instead of 78.20%. Bit 12 is the top of tCCD_L: bits [12:10] read
 /// 4 here, and 4 decodes to tCCD_L 8, which is exactly what the BIOS shows.
 /// A range bit at 12 would have left tCCD_L at [11:10] = 0, meaning 4, and
-/// the BIOS says 8 -- so bit 12 belongs to tCCD_L and the range selector is
-/// the JEDEC one. Both bit 6 and bit 7 read 0 here, so the value is the same
-/// whichever of the two conventions MR6 is written under.
+/// the BIOS says 8 -- so bit 12 belongs to tCCD_L and the shadow carries MR6
+/// at JEDEC's own bit positions.
+///
+/// In those, JESD79-4's MR6 table puts the VrefDQ Training Range at A6 and
+/// VrefDQ Training Enable at A7. Bit 7 had been read as the range, which a
+/// module trained into Range 2 (45% base) showed 15.0% high. Both bits read
+/// 0 on the bench, which is why its reading did not move either way.
 pub fn decode_ddr4_dq_vref() -> String {
     for channel_base in [MCHBAR, MCHBAR2] {
         let Some(raw) = read_physical_memory_int(channel_base + 0xE5AC, 4) else {
@@ -916,7 +920,7 @@ pub fn decode_ddr4_dq_vref() -> String {
             continue;
         }
         let value_code = raw & 0x3F;
-        let range_two = (raw >> 7) & 0x1;
+        let range_two = (raw >> 6) & 0x1;
         if value_code > 50 {
             continue;
         }

@@ -66,11 +66,18 @@ fn number(digits: &str) -> Option<u64> {
 pub fn parse_slot(device_locator: &str, bank_label: &str) -> Option<String> {
     let text = device_locator;
     // Gigabyte AM5 separates the channel and socket into BankLabel and
-    // DeviceLocator. Preserve the firmware's DIMM number, not query order.
+    // DeviceLocator, AGESA's "P0 CHANNEL A" and "DIMM 1". The firmware's
+    // DIMM number is kept rather than query order, but it counts from zero,
+    // as AGESA's Type 17 records do: on the X870 AORUS TACHYON ICE the two
+    // modules are "DIMM 1" of channels A and B, the second of each channel's
+    // two declared devices (tags "Physical Memory 1" and "3" of 0-3), and
+    // their SPD hubs answer at 0x51 and 0x53, the second slot's addresses.
+    // Read as written they were A1 and B1, where Roch Monitor and Roch CPU,
+    // going by the hub, both say A2 and B2.
     let bank_channel = BANK_CHANNEL.captures(trim_spaces(bank_label));
     let bank_dimm = BANK_DIMM.captures(trim_spaces(text));
     if let (Some(channel), Some(dimm)) = (bank_channel, bank_dimm) {
-        return Some(format!("{}{}", channel[1].to_uppercase(), number(&dimm[1])?));
+        return Some(format!("{}{}", channel[1].to_uppercase(), number(&dimm[1])? + 1));
     }
     if let Some(found) = SLOT_LETTER_NUMBER.captures(text) {
         return Some(format!("{}{}", found[1].to_uppercase(), number(&found[2])?));
@@ -867,8 +874,9 @@ mod tests {
 
     #[test]
     fn the_gigabyte_bank_label_names_the_channel() {
-        assert_eq!(parse_slot("DIMM 1", "P0 CHANNEL A").as_deref(), Some("A1"));
-        assert_eq!(parse_slot("DIMM 2", "P0 CHANNEL B").as_deref(), Some("B2"));
+        // AGESA counts the DIMM from zero: "DIMM 1" is a channel's second slot.
+        assert_eq!(parse_slot("DIMM 1", "P0 CHANNEL A").as_deref(), Some("A2"));
+        assert_eq!(parse_slot("DIMM 0", "P0 CHANNEL B").as_deref(), Some("B1"));
     }
 
     // --- SlotDecodeTest
@@ -1060,10 +1068,11 @@ mod tests {
     fn whitespace_is_pythons_in_slot_names_and_ic_labels() {
         // Python 1.1.0: `\s` and str.strip() take a no-break space and the
         // 0x1C-0x1F separators as whitespace. parse_slot("DIMM 0",
-        // "P0 CHANNEL A") is "A0", and so is the same bank label with a
-        // trailing 0x1C; split_ic("x\x1c") is ("x", EM_DASH).
-        assert_eq!(parse_slot("DIMM 0", "P0 CHANNEL\u{a0}A").as_deref(), Some("A0"));
-        assert_eq!(parse_slot("DIMM 1", "P0 CHANNEL A\x1c").as_deref(), Some("A1"));
+        // "P0 CHANNEL A") is "A1" -- AGESA counts the DIMM from zero --
+        // and so is the same bank label with a trailing 0x1C; split_ic("x\x1c")
+        // is ("x", EM_DASH).
+        assert_eq!(parse_slot("DIMM 0", "P0 CHANNEL\u{a0}A").as_deref(), Some("A1"));
+        assert_eq!(parse_slot("DIMM 1", "P0 CHANNEL A\x1c").as_deref(), Some("A2"));
         assert_eq!(parse_slot("DIMM\u{a0}A1", "").as_deref(), Some("A1"));
         assert_eq!(split_ic(Some("x\x1c")), ("x".to_string(), EM_DASH.to_string()));
     }

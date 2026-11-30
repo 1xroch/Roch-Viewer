@@ -10,10 +10,35 @@ use super::protocol::{self, Request};
 use super::{HELPER_ARG, INSTALLED_HELPER};
 
 struct Channel {
-    /// Kept so the helper is reaped with the viewer rather than left a zombie.
-    _child: Child,
+    /// Reaped when the channel goes: see [`reap`].
+    child: Option<Child>,
     input: ChildStdin,
     output: ChildStdout,
+}
+
+impl Drop for Channel {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            reap(child);
+        }
+    }
+}
+
+/// Collect a helper's exit status so it does not stay a zombie.
+///
+/// Dropping a `Child` does not wait for it, so a helper that stopped -- one
+/// that lost step and was dropped, or one that never got as far as being
+/// ready -- stayed in the process table for as long as the viewer ran.
+/// Waited on from a thread of its own: the helper ends when its stdin closes,
+/// which for a channel happens only after this returns, and one started
+/// through pkexec runs as root, so it cannot be killed from here instead.
+fn reap(mut child: Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("reap-helper".into()).spawn(move || {
+        let _ = child.wait();
+    });
 }
 
 /// A running helper.
@@ -78,6 +103,8 @@ fn attempt(mut command: Command, label: &str) -> Attempt {
     }
     let mut version = [0u8; 4];
     if output.read_exact(&mut version).is_err() {
+        drop((input, output));
+        reap(child);
         return Attempt::NotHere(format!("{label} stopped before it was ready"));
     }
     let version = u32::from_le_bytes(version);
@@ -91,12 +118,18 @@ fn attempt(mut command: Command, label: &str) -> Attempt {
         ));
     }
     match protocol::read_frame(&mut output) {
-        Ok((1, _)) => Attempt::Started(Proxy { channel: Mutex::new(Some(Channel { _child: child, input, output })) }),
+        Ok((1, _)) => {
+            Attempt::Started(Proxy { channel: Mutex::new(Some(Channel { child: Some(child), input, output })) })
+        }
         Ok((_, reason)) => {
             let _ = child.wait();
             Attempt::Refused(String::from_utf8_lossy(&reason).into_owned())
         }
-        Err(error) => Attempt::NotHere(format!("{label} stopped before it was ready: {error}")),
+        Err(error) => {
+            drop((input, output));
+            reap(child);
+            Attempt::NotHere(format!("{label} stopped before it was ready: {error}"))
+        }
     }
 }
 
@@ -205,6 +238,19 @@ mod tests {
 
     const HELLO: &str = r"printf 'ROCHHW\r\n\001\000\000\000'";
     const READY: &str = r"printf '\001\000\000\000\000'";
+
+    #[test]
+    fn a_helper_that_stopped_is_not_left_a_zombie() {
+        // A zombie keeps its /proc entry until its parent collects it.
+        let child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        reap(child);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Path::new(&format!("/proc/{pid}")).exists() {
+            assert!(std::time::Instant::now() < deadline, "the helper was left a zombie");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn one_call_goes_there_and_back() {

@@ -15,6 +15,12 @@
 //! * The legacy ports below 0x200 are refused except the Super I/O and EC index
 //!   pairs, and 0xCF8-0xCFF always are. 0xCF9 is the reset control register: one
 //!   byte there restarts the machine.
+//! * A port is written only where a transport writes, and only with what it
+//!   writes there: an SMBus host controller starts nothing the allowlists below
+//!   refuse, and the ACPI power-management block is not reachable at all. See
+//!   [`crate::hardware::port_policy`].
+//! * One process at a time has this access, the helper or a viewer run as root:
+//!   see [`REGISTER_LOCK_PATH`].
 //! * An SMBus transfer goes through the same allowlists the raw transports use.
 //! * Only firmware tables can be read as files.
 //!
@@ -41,12 +47,10 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::sync::Mutex;
 
 use super::super::pci_mcfg::{McfgAllocation, parse_mcfg};
+pub use super::super::port_policy::smbus_is_allowed;
+use super::super::port_policy::{HostKind, PortWrites, RawPorts, SmbusHost, io_bar};
 use super::super::{Hardware, HwError, HwResult, KernelSmbus};
 use crate::hardware::lowlevel_io::{CF8_PORT, CFC_PORT, PCI_CONFIG_ENABLE, SMN_DATA_REG, SMN_INDEX_REG};
-use crate::intel::intel_pch_smbus::{
-    DDR4_SPD_PAGE_SELECT_ADDRESSES, DDR5_ADDRESSES, SPD_HUB_ADDRESSES, SPD_HUB_PAGE_MASK, SPD_HUB_PAGE_REGISTER,
-    THERMAL_SENSOR_ADDRESSES, WRITE_ALLOWLIST,
-};
 
 const PAGE_SIZE: u64 = 4096;
 const IOMEM_PATH: &str = "/proc/iomem";
@@ -126,15 +130,11 @@ fn load_i2c_support() {
     if !super::is_root() || std::path::Path::new("/sys/class/i2c-dev").exists() {
         return;
     }
-    let _ = std::process::Command::new("modprobe")
-        .args(["-q", "i2c-dev"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    super::modprobe("i2c-dev");
 }
 
-/// Whether a port may be touched at all.
+/// Whether a port may be touched at all: read, or written if
+/// [`PortWrites`] also agrees.
 ///
 /// 0xCF8-0xCFF are served without touching the ports (see the module docs), and
 /// nothing below 0x200 is needed but the Super I/O index pairs and the EC. What
@@ -147,23 +147,36 @@ pub fn port_is_allowed(port: u16) -> bool {
     port >= 0x200 || matches!(port, 0x2E | 0x2F | 0x4E | 0x4F | 0x62 | 0x66)
 }
 
-/// Whether an SMBus transfer is one the raw transports would also make.
-pub fn smbus_is_allowed(address: u8, transfer: KernelSmbus) -> bool {
-    match transfer {
-        KernelSmbus::ReadByte { .. } => DDR5_ADDRESSES.contains(&address),
-        KernelSmbus::ReadWord { .. } => THERMAL_SENSOR_ADDRESSES.contains(&address),
-        // The PMIC's ADC selector, and an SPD hub's page selector and only as a
-        // page number: never its EEPROM window, where a stray write would corrupt a
-        // module's SPD. AMD selects pages this way; Intel has SPD Write Disable to
-        // get past, which is why it does not, and the armed bit refuses this anyway.
-        KernelSmbus::WriteByte { register, value } => {
-            WRITE_ALLOWLIST.contains(&(address, register))
-                || (SPD_HUB_ADDRESSES.contains(&address)
-                    && register == SPD_HUB_PAGE_REGISTER
-                    && value & !SPD_HUB_PAGE_MASK == 0)
+/// The SMBus host controllers on this machine, for the port-write rule, and
+/// whether one of them is an AMD FCH's.
+///
+/// Every PCI function of the SMBus class: Intel's by the I/O BAR it decodes,
+/// which is the base the PCH reader finds; AMD's and Hygon's have no BAR, and
+/// the rule places them itself (see [`PortWrites::new`]).
+fn smbus_hosts() -> (Vec<SmbusHost>, bool) {
+    const SMBUS_CLASS: &str = "0x0c0500";
+    let mut hosts = Vec::new();
+    let mut amd_fch = false;
+    let Ok(devices) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return (hosts, amd_fch);
+    };
+    for device in devices.flatten() {
+        let path = device.path();
+        let read = |leaf: &str| std::fs::read_to_string(path.join(leaf)).unwrap_or_default();
+        if read("class").trim() != SMBUS_CLASS {
+            continue;
         }
-        KernelSmbus::SendByte { value } => value == 0 && DDR4_SPD_PAGE_SELECT_ADDRESSES.contains(&address),
+        match read("vendor").trim() {
+            "0x8086" => {
+                if let Some(base) = read("resource").lines().nth(4).and_then(io_bar) {
+                    hosts.push(SmbusHost { base, kind: HostKind::I801 });
+                }
+            }
+            "0x1022" | "0x1d94" => amd_fch = true,
+            _ => {}
+        }
     }
+    (hosts, amd_fch)
 }
 
 /// Whether a path is a firmware table this will read for a client.
@@ -197,16 +210,20 @@ impl PciFunction {
 }
 
 /// Where in configuration space an ECAM address falls, or `None`.
+///
+/// The inverse of [`super::super::pci_mcfg::ecam_address`]: an entry's base is
+/// bus 0's, and its window runs from its start bus to its end bus above that.
 pub fn ecam_location(allocations: &[McfgAllocation], address: u64) -> Option<(PciFunction, u32)> {
     let entry = allocations.iter().find(|entry| {
-        let buses = entry.end_bus as u64 - entry.start_bus as u64 + 1;
-        address >= entry.base_address && address < entry.base_address + (buses << 20)
+        let first = entry.base_address + ((entry.start_bus as u64) << 20);
+        let end = entry.base_address + ((entry.end_bus as u64 + 1) << 20);
+        address >= first && address < end
     })?;
     let offset = address - entry.base_address;
     Some((
         PciFunction {
             segment: entry.segment,
-            bus: (entry.start_bus as u64 + (offset >> 20)) as u8,
+            bus: (offset >> 20) as u8,
             device: ((offset >> 15) & 0x1F) as u8,
             function: ((offset >> 12) & 0x7) as u8,
         },
@@ -244,6 +261,64 @@ fn raise_iopl() -> Result<(), std::io::Error> {
     // SAFETY: a plain syscall that changes nothing but this thread's I/O
     // privilege level, and which fails cleanly without CAP_SYS_RAWIO.
     if unsafe { libc::syscall(libc::SYS_iopl, 3 as libc::c_long) } == 0 { Ok(()) } else { Err(last_error()) }
+}
+
+/// Held, exclusively, by whichever process has register access, for as long
+/// as it has it: the helper, or a viewer run as root.
+///
+/// The port rule keeps a little state about the hardware -- the monitor windows
+/// it has opened, the registers a client has set up -- and checks each request
+/// against it. Two helpers, each with its own, could take turns at the same
+/// registers and make a pair of requests each allowed alone do together what
+/// neither may: anyone who can start the helper can start two. With this held,
+/// a second one refuses rather than waits, and says why.
+///
+/// In /run, where only root can create anything, so nobody can put a symlink
+/// or a file of their own here first. Whoever can start the helper can open
+/// the file the helper made and hold it themselves, which keeps the helper
+/// from starting and nothing more.
+pub const REGISTER_LOCK_PATH: &str = "/run/rochviewer-registers.lock";
+
+/// Take `path`'s exclusive lock, without waiting, or say why not.
+pub fn exclusive_lock(path: &str) -> Result<File, String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("Could not open {path}: {error}"))?;
+    // SAFETY: a descriptor this function owns, and a flag set flock accepts.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = last_error();
+        return Err(if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
+            "Another Roch Viewer already has register access. Close it, and open this one again.".to_string()
+        } else {
+            format!("Could not lock {path}: {error}")
+        });
+    }
+    Ok(file)
+}
+
+/// The ports themselves, for the port rule to make what it allows. Every port
+/// it reaches has passed [`port_is_allowed`]: the rule only ever touches the
+/// configuration pairs, the SMBus controllers and the monitor windows.
+#[cfg(target_arch = "x86_64")]
+struct Ports;
+
+#[cfg(target_arch = "x86_64")]
+impl RawPorts for Ports {
+    fn inb(&mut self, port: u16) -> u8 {
+        debug_assert!(port_is_allowed(port));
+        // SAFETY: the caller raised the privilege level; see above for the port.
+        unsafe { port::inb(port) }
+    }
+    fn outb(&mut self, port: u16, value: u8) {
+        debug_assert!(port_is_allowed(port));
+        // SAFETY: as above.
+        unsafe { port::outb(port, value) }
+    }
 }
 
 fn ensure_iopl() -> HwResult<()> {
@@ -289,6 +364,10 @@ pub struct Direct {
     ecam: Vec<McfgAllocation>,
     system_ram: Vec<(u64, u64)>,
     configuration: Mutex<HashMap<PciFunction, Option<File>>>,
+    /// Which port writes go out: see [`crate::hardware::port_policy`].
+    port_writes: Mutex<PortWrites>,
+    /// [`REGISTER_LOCK_PATH`], held while this exists.
+    _exclusive: File,
     i2c: Mutex<HashMap<u32, File>>,
     i2c_transfer: Mutex<()>,
     /// The CF8 selector a caller believes it wrote. Kept here so the real port,
@@ -309,17 +388,23 @@ impl Direct {
             .map_err(|error| access_refused("/dev/mem", &error))?;
         raise_iopl().map_err(|error| access_refused("the I/O ports", &error))?;
         IOPL_RAISED.with(|raised| raised.set(true));
+        // Only once the access is there: a process without it has nothing to
+        // hold, and could not create the file anyway.
+        let exclusive = exclusive_lock(REGISTER_LOCK_PATH)?;
         // Not fatal. Without it every configuration read answers as absent,
         // and the reason is that the machine has no ECAM to translate.
         let ecam = std::fs::read(MCFG_PATH).ok().and_then(|table| parse_mcfg(&table).ok()).unwrap_or_default();
         let system_ram = std::fs::read_to_string(IOMEM_PATH).map(|text| system_ram_ranges(&text)).unwrap_or_default();
         load_i2c_support();
+        let (hosts, amd_fch) = smbus_hosts();
         Ok(Direct {
             memory,
             pages: Mutex::new(HashMap::new()),
             ecam,
             system_ram,
             configuration: Mutex::new(HashMap::new()),
+            port_writes: Mutex::new(PortWrites::new(hosts, amd_fch)),
+            _exclusive: exclusive,
             i2c: Mutex::new(HashMap::new()),
             i2c_transfer: Mutex::new(()),
             cf8: Mutex::new(0),
@@ -505,8 +590,9 @@ impl Hardware for Direct {
         ensure_iopl()?;
         #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: the privilege level is raised and the port is checked.
-            Ok(unsafe { port::inb(port) })
+            // Through the rule: a read of a chip's base is when it asks the
+            // chip itself where its monitor is.
+            Ok(self.port_writes.lock().unwrap_or_else(|e| e.into_inner()).read(&mut Ports, port))
         }
         #[cfg(not(target_arch = "x86_64"))]
         Err(HwError("There are no I/O ports on this architecture".into()))
@@ -517,9 +603,8 @@ impl Hardware for Direct {
         ensure_iopl()?;
         #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: the privilege level is raised and the port is checked.
-            unsafe { port::outb(port, value) };
-            Ok(())
+            // The rule makes the write, and whatever goes with it, itself.
+            self.port_writes.lock().unwrap_or_else(|e| e.into_inner()).write(&mut Ports, port, value).map_err(HwError)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -561,6 +646,7 @@ impl Hardware for Direct {
             return self.write_configuration(location, register, value);
         }
         check_port(port)?;
+        self.port_writes.lock().unwrap_or_else(|e| e.into_inner()).check_outl(port).map_err(HwError)?;
         ensure_iopl()?;
         #[cfg(target_arch = "x86_64")]
         {
@@ -629,12 +715,7 @@ impl Hardware for Direct {
     fn kernel_ec_byte(&self, register: u8) -> HwResult<u8> {
         if !std::path::Path::new(EC_IO_PATH).exists() && super::is_root() {
             // Lasts until the next boot and is read-only unless asked otherwise.
-            let _ = std::process::Command::new("modprobe")
-                .args(["-q", "ec_sys"])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            super::modprobe("ec_sys");
         }
         let file = File::open(EC_IO_PATH).map_err(|error| HwError(format!("Could not open {EC_IO_PATH}: {error}")))?;
         let mut byte = [0u8];
@@ -687,6 +768,17 @@ fedc0000-fedcffff : pnp 00:04
     }
 
     #[test]
+    fn a_second_holder_of_register_access_is_refused() {
+        let path = std::env::temp_dir().join(format!("rochviewer-lock-test-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let first = exclusive_lock(path).unwrap();
+        assert!(exclusive_lock(path).unwrap_err().starts_with("Another Roch Viewer"));
+        drop(first);
+        assert!(exclusive_lock(path).is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn the_reset_ports_can_never_be_reached() {
         for port in [0xCF9u16, 0x64, 0x92, 0x60, 0x70, 0x20, 0xA0] {
             assert!(!port_is_allowed(port), "{port:#x}");
@@ -727,10 +819,16 @@ fedc0000-fedcffff : pnp 00:04
 
     #[test]
     fn a_partial_allocation_ends_where_its_buses_do() {
+        // The base is bus 0's: an entry for buses 0x10-0x1F starts 0x10 buses
+        // above it, as pci_mcfg::ecam_address computes the addresses asked.
         let entry = McfgAllocation { base_address: 0xE000_0000, segment: 1, start_bus: 0x10, end_bus: 0x1F };
-        let (location, _) = ecam_location(&[entry], 0xE000_0000).unwrap();
+        assert_eq!(ecam_location(&[entry], 0xE000_0000), None);
+        let (location, _) = ecam_location(&[entry], 0xE000_0000 + (0x10 << 20)).unwrap();
         assert_eq!((location.segment, location.bus), (1, 0x10));
-        assert_eq!(ecam_location(&[entry], 0xE000_0000 + (0x10 << 20)), None);
+        assert_eq!(ecam_location(&[entry], 0xE000_0000 + (0x20 << 20)), None);
+        let asked = crate::hardware::pci_mcfg::ecam_address(&entry, 0x1A, 3, 1, 0x44).unwrap();
+        let (location, register) = ecam_location(&[entry], asked).unwrap();
+        assert_eq!((location.bus, location.device, location.function, register), (0x1A, 3, 1, 0x44));
     }
 
     #[test]

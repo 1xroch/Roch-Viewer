@@ -300,14 +300,17 @@ impl SettingsWindow {
         let defaults = if editing_dark { Colors::DEFAULT_DARK } else { Colors::DEFAULT_LIGHT };
         egui::Grid::new("colour-roles").num_columns(4).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
             for (role, label) in COLOR_ROLES {
+                let key = hex_key(editing_dark, role);
                 let colors = prefs.colors_mut(editing_dark);
                 let mut color = colors.get(role);
                 ui.label(*label);
                 if egui::color_picker::color_edit_button_srgba(ui, &mut color, egui::color_picker::Alpha::Opaque).changed() {
                     colors.set(role, color);
-                    self.hex.remove(*role);
+                    // By the key the text box below is cached under. The bare
+                    // role named nothing in this map, so a colour picked on the
+                    // swatch left the box showing the old #RRGGBB.
+                    self.hex.remove(&key);
                 }
-                let key = format!("{}-{role}", if editing_dark { "dark" } else { "light" });
                 let text = self.hex.entry(key.clone()).or_insert_with(|| prefs::hex(color));
                 let response = ui.add_sized([96.0, 22.0], egui::TextEdit::singleline(text).font(egui::TextStyle::Monospace).char_limit(7));
                 if response.changed()
@@ -687,6 +690,12 @@ fn hint(ui: &mut Ui, palette: &Palette, text: &str) {
     ui.label(RichText::new(text).small().color(palette.disabled_text));
 }
 
+/// The key one colour's #RRGGBB text is kept under while it is edited: each
+/// mode keeps its own colours, so each keeps its own text.
+fn hex_key(dark: bool, role: &str) -> String {
+    format!("{}-{role}", if dark { "dark" } else { "light" })
+}
+
 pub fn viewport_builder(position: Option<(f32, f32)>) -> egui::ViewportBuilder {
     let builder = egui::ViewportBuilder::default()
         .with_title("Settings")
@@ -704,4 +713,22 @@ enum Edit {
     Left,
     Right,
     Remove,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_swatch_change_forgets_the_text_it_replaces() {
+        // The swatch cleared its role's text by the bare role name, which is
+        // not a key the text is kept under, so the box kept the old value.
+        let mut hex = HashMap::from([(hex_key(true, "accent"), "#112233".to_string())]);
+        hex.remove(&hex_key(true, "accent"));
+        assert!(hex.is_empty());
+        assert_ne!(hex_key(true, "accent"), hex_key(false, "accent"));
+        for (role, _label) in COLOR_ROLES {
+            assert_ne!(hex_key(true, role), *role, "a role's text key must not be the role");
+        }
+    }
 }

@@ -117,6 +117,19 @@ pub const LIMITS_CATEGORY: &str = "Limits";
 // mutexes, so a single failure must not blank a row for the whole session.
 pub const LAZY_READ_ATTEMPTS: u32 = 3;
 
+// Nor may a burst of them: a source that has never read is given up as absent
+// only once its failures have also lasted this long. See `LiveSource::get`.
+pub const GIVE_UP_SECONDS: f64 = 3.0;
+
+fn give_up_after() -> Duration {
+    Duration::from_secs_f64(GIVE_UP_SECONDS)
+}
+
+/// Between give-up attempts, the least gap a source waits before trying again.
+fn quick_gap() -> Duration {
+    Duration::from_secs_f64(LIVE_CACHE_SECONDS)
+}
+
 // Voltages, currents and power move constantly, so a successful read is only
 // reused briefly. Timings are not covered by this: they cannot change without
 // a reboot, and re-reading them would burn privileged transactions for nothing.
@@ -321,9 +334,10 @@ pub type SourceGate = Box<dyn Fn() -> String + Send + Sync>;
 ///   * a failure keeps the previous value, because these reads compete for the
 ///     PCI/SMBus/ISA mutexes with other monitoring tools and losing a race is
 ///     routine — blanking a row for it is not;
-///   * repeated failures give up after [`LAZY_READ_ATTEMPTS`] so a permanently
-///     absent transport costs one dict lookup per tick instead of a full
-///     bus scan.
+///   * repeated failures give up after [`LAZY_READ_ATTEMPTS`], once they have
+///     also gone on for [`GIVE_UP_SECONDS`], so a permanently absent
+///     transport costs one dict lookup per tick instead of a full bus scan,
+///     and a busy moment at startup does not pass for an absent transport.
 ///
 /// `describe` turns a successful result into the status string; `label`
 /// names the source in the failure strings.
@@ -342,6 +356,8 @@ pub struct LiveSource<T> {
     // spends LAZY_READ_ATTEMPTS before the tick is over.
     retry_gap: Duration,
     failed_at: Option<Instant>,
+    // When the current run of failures began, for the give-up rule.
+    first_failed_at: Option<Instant>,
     pub value: T,
     pub stamp: Option<Instant>,
     pub failures: u32,
@@ -367,11 +383,21 @@ impl<T: Clone + Truthy> LiveSource<T> {
             gate,
             retry_gap: Duration::from_secs_f64(retry_gap),
             failed_at: None,
+            first_failed_at: None,
             value: empty,
             stamp: None,
             failures: 0,
             status: "Not read".into(),
         }
+    }
+
+    /// Count one failed attempt, and when the run of failures it belongs to
+    /// began.
+    fn note_failure(&mut self) {
+        let now = Instant::now();
+        self.failures += 1;
+        self.failed_at = Some(now);
+        self.first_failed_at.get_or_insert(now);
     }
 
     fn fresh(&self) -> bool {
@@ -392,7 +418,19 @@ impl<T: Clone + Truthy> LiveSource<T> {
         // one that merely lost a race; the stamp only tracks freshness.
         let ever_read = self.value.truthy();
         if !ever_read && self.failures >= LAZY_READ_ATTEMPTS {
-            return self.value.clone(); // gave up; stop paying for the attempt
+            // Out of quick attempts. That alone used to be the verdict, and
+            // the attempts can all land inside a millisecond -- the voltage
+            // snapshot asks three times back to back -- so another tool
+            // holding the SMU mailbox or the SMBus mutex for that moment at
+            // startup blanked twenty-odd rows until the program was restarted.
+            // So the failures must also have gone on for GIVE_UP_SECONDS, and
+            // until then the read is tried once a gap rather than every ask:
+            // an absent transport still costs a few attempts, not one a row.
+            let lasting = self.first_failed_at.is_some_and(|first| first.elapsed() >= give_up_after());
+            let tried_lately = self.failed_at.is_some_and(|last| last.elapsed() < self.retry_gap.max(quick_gap()));
+            if lasting || tried_lately {
+                return self.value.clone(); // gave up, or this gap has tried
+            }
         }
         if !self.retry_gap.is_zero()
             && let Some(failed_at) = self.failed_at
@@ -402,15 +440,14 @@ impl<T: Clone + Truthy> LiveSource<T> {
         }
         let reason = self.gate.as_ref().map(|gate| gate()).unwrap_or_default();
         if !reason.is_empty() {
-            self.failures += 1;
+            self.note_failure();
             self.status = reason;
             return self.value.clone();
         }
         let result = match guarded(|| (self.read)()).and_then(|result| result) {
             Ok(result) => result,
             Err(exc) => {
-                self.failures += 1;
-                self.failed_at = Some(Instant::now());
+                self.note_failure();
                 self.status = format!("{} read failed: {exc}", self.label);
                 return self.value.clone();
             }
@@ -421,9 +458,9 @@ impl<T: Clone + Truthy> LiveSource<T> {
             self.stamp = Some(Instant::now());
             self.failures = 0;
             self.failed_at = None;
+            self.first_failed_at = None;
         } else {
-            self.failures += 1;
-            self.failed_at = Some(Instant::now());
+            self.note_failure();
             self.status = if ever_read {
                 format!("{} stale (bus busy)", self.label)
             } else {
@@ -1234,9 +1271,22 @@ fn read_gpu() -> Result<Option<crate::gpu::radeon::RadeonGpu>, String> {
         |hook| hook(), crate::gpu::radeon::read_gpu(None))
 }
 
-fn read_gpu_sensors() -> BTreeMap<&'static str, String> {
+/// AMD's libraries' readings for the card at `location`; `None` asks every
+/// adapter in ADL's order and takes the first that answers.
+fn read_gpu_sensors(location: Option<crate::system_identity::PciLocation>) -> BTreeMap<&'static str, String> {
     seam!("gpu_sensors", Box<dyn Fn() -> BTreeMap<&'static str, String>>, |hook| hook(),
-        crate::amd::adl::read_sensors(None))
+        crate::amd::adl::read_sensors(location))
+}
+
+/// An NVIDIA card's fields under `nvidia_gpu`'s keys, or empty without one.
+fn read_nvidia_gpu() -> BTreeMap<&'static str, String> {
+    seam!("nvidia_gpu", Box<dyn Fn() -> BTreeMap<&'static str, String>>, |hook| hook(), nvidia_card())
+}
+
+/// NVML's live readings for an NVIDIA card, or empty without one.
+fn read_nvidia_sensors() -> BTreeMap<&'static str, String> {
+    seam!("nvidia_sensors", Box<dyn Fn() -> BTreeMap<&'static str, String>>, |hook| hook(),
+        crate::gpu::nvidia_gpu::read_gpu_sensors())
 }
 
 fn board_power_limit_text() -> String {
@@ -1968,36 +2018,120 @@ fn southbridge() -> String {
     format!("AMD {name} rev. {revision:02X}")
 }
 
-/// The installed card, read once: `Some(None)` when there is none.
-pub(crate) static GPU_CACHE: Memo<Option<Arc<crate::gpu::radeon::RadeonGpu>>> = Memo::new();
+/// The installed card, from whichever vendor's libraries answered for it.
+///
+/// An AM5 board takes an NVIDIA card as readily as a Radeon, and this block
+/// used to ask AMD's libraries alone: with an RTX 5070 Ti in the X870 every
+/// Graphics row, on System Info and on Sensors, was a dash, although NVML and
+/// NVAPI answered every one of them. NVIDIA is asked first and AMD second,
+/// the order the Intel profile asks in, and for the reason it gives the
+/// answer is decided once for the whole block: a machine holding both would
+/// otherwise take some fields from one card and the rest from the other.
+#[derive(Debug)]
+pub(crate) enum GraphicsCard {
+    // Boxed so the enum is not the Radeon's size for an NVIDIA card too.
+    Radeon(Box<crate::gpu::radeon::RadeonGpu>),
+    /// Under `nvidia_gpu`'s keys, with the adapter's name and driver date,
+    /// which NVML and NVAPI do not report, added from Windows' own record.
+    Nvidia(BTreeMap<&'static str, String>),
+}
 
-/// One field of the installed card, read lazily and cached for the run.
+impl GraphicsCard {
+    /// One field by the AM5 row's key, or `None` when the card did not say.
+    fn text(&self, key: &str) -> Option<String> {
+        match self {
+            GraphicsCard::Radeon(card) => match key {
+                "rops_tmus" => crate::gpu::radeon::rops_tmus_text(Some(card.as_ref())),
+                "cores" => card.cores.map(|cores| format!("{cores} Unified")),
+                _ => card.text(key),
+            },
+            GraphicsCard::Nvidia(card) => {
+                // The rows are keyed the way the Radeon reader names its
+                // fields; the NVIDIA reader spells three of them its own way.
+                // There is no "rops_tmus": no entry point reports either
+                // count on this driver, so that row stays a dash.
+                let key = match key {
+                    "revision_text" => "revision",
+                    "vbios" => "vbios_version",
+                    other => other,
+                };
+                let value = card.get(key).filter(|value| !value.is_empty())?;
+                // Written the way this tab writes a Radeon's shader count.
+                Some(if key == "cores" { format!("{value} Unified") } else { value.clone() })
+            }
+        }
+    }
+}
+
+/// The installed card, read once: `Some(None)` when there is none.
+pub(crate) static GPU_CACHE: Memo<Option<Arc<GraphicsCard>>> = Memo::new();
+
+/// The card, NVIDIA's reader first. `Err` is the Radeon read raising, which
+/// the caller shows as a dash without caching.
+fn read_card() -> Result<Option<GraphicsCard>, String> {
+    let nvidia = read_nvidia_gpu();
+    if !nvidia.is_empty() {
+        return Ok(Some(GraphicsCard::Nvidia(nvidia)));
+    }
+    Ok(read_gpu()?.map(|card| GraphicsCard::Radeon(Box::new(card))))
+}
+
+/// What NVIDIA's libraries report about an NVIDIA card, plus the two fields
+/// this tab shows that they do not: the name the driver registered for the
+/// adapter and the driver's date, both from that adapter's WMI entry. Empty
+/// when no NVIDIA card answers.
+fn nvidia_card() -> BTreeMap<&'static str, String> {
+    let adapters: Vec<crate::wmi_util::WmiObject> = crate::wmi_util::static_class("Win32_VideoController")
+        .iter()
+        .filter(|adapter| {
+            let name = adapter.str_or_empty("Name");
+            let name = crate::system_identity::trim_spaces(&name);
+            !name.is_empty() && !name.contains("Basic Display")
+        })
+        .cloned()
+        .collect();
+    let ids: Vec<String> = adapters.iter().map(|adapter| adapter.str_or_empty("PNPDeviceID")).collect();
+    let mut card = crate::gpu::nvidia_gpu::read_gpu(false, Some(&ids));
+    if card.is_empty() {
+        return card;
+    }
+    let nvidia = adapters.iter().find(|adapter| {
+        let id = adapter.str_or_empty("PNPDeviceID");
+        crate::system_identity::adapter_identity(Some(std::slice::from_ref(&id)))
+            .is_some_and(|identity| identity.vendor_id == crate::gpu::nvidia_gpu::NVIDIA_VENDOR_ID)
+    });
+    if let Some(adapter) = nvidia {
+        let name = adapter.str_or_empty("Name");
+        let name = crate::system_identity::trim_spaces(&name);
+        if !name.is_empty() {
+            card.insert("name", name.to_string());
+        }
+        if let Some(date) = crate::gpu::radeon::driver_date_text(adapter.text("DriverDate").as_deref()) {
+            card.insert("driver_date", date);
+        }
+    }
+    card
+}
+
+/// The installed card, read once and cached for the run: `Ok(None)` when
+/// there is none, `Err` when the Radeon read raised, which is not cached.
 ///
 /// The card cannot change while the machine is on, and eight rows asking
 /// separately would open the display class key eight times.
+fn installed_card() -> Result<Option<Arc<GraphicsCard>>, String> {
+    if let Some(card) = GPU_CACHE.get() {
+        return Ok(card);
+    }
+    let card = read_card()?.map(Arc::new);
+    GPU_CACHE.set(card.clone());
+    Ok(card)
+}
+
+/// One field of the installed card, read lazily.
 fn gpu_value(key: &'static str) -> Getter {
-    getter(move || {
-        let card = match GPU_CACHE.get() {
-            Some(card) => card,
-            None => match read_gpu() {
-                Ok(card) => {
-                    let card = card.map(Arc::new);
-                    GPU_CACHE.set(card.clone());
-                    card
-                }
-                Err(_) => return EM_DASH.into(),
-            },
-        };
-        if key == "rops_tmus" {
-            return crate::gpu::radeon::rops_tmus_text(card.as_deref()).unwrap_or_else(|| EM_DASH.into());
-        }
-        if key == "cores" {
-            return match card.as_ref().and_then(|card| card.cores) {
-                None => EM_DASH.into(),
-                Some(cores) => format!("{cores} Unified"),
-            };
-        }
-        card.and_then(|card| card.text(key)).unwrap_or_else(|| EM_DASH.into())
+    getter(move || match installed_card() {
+        Ok(card) => card.and_then(|card| card.text(key)).unwrap_or_else(|| EM_DASH.into()),
+        Err(_) => EM_DASH.into(),
     })
 }
 
@@ -2849,37 +2983,62 @@ fn board_monitor_rows(runtime: &Arc<Am5Runtime>) -> Vec<Row> {
 /// The card's sensors from the last query, and when it was taken.
 pub(crate) static GPU_SENSOR_CACHE: Memo<(Instant, Arc<BTreeMap<&'static str, String>>)> = Memo::new();
 
-/// One of the card's sensors, from a query shared across the tick.
+/// The card's live readings, from the card System Info names.
 ///
-/// ADL returns the whole sensor block in a single call, so all nine rows are
-/// served by one trip through the driver. The cache is cleared each time the
-/// first row is asked, which is what makes "once a tick" true rather than
-/// "once ever".
+/// A Radeon's come from its own PCI location: asking ADL's adapters in turn
+/// took the first that answered, which beside a Ryzen's integrated graphics
+/// can be the iGPU, under identity rows naming the Radeon. With no card read,
+/// NVML is asked first and AMD's libraries second, the order [`read_card`]
+/// uses. NVML labels its readings the way these rows are named wherever the
+/// two report the same thing.
+fn read_card_sensors() -> BTreeMap<&'static str, String> {
+    match installed_card().ok().flatten().as_deref() {
+        Some(GraphicsCard::Nvidia(_)) => read_nvidia_sensors(),
+        Some(GraphicsCard::Radeon(card)) => read_gpu_sensors(card.location),
+        None => {
+            let nvidia = read_nvidia_sensors();
+            if nvidia.is_empty() { read_gpu_sensors(None) } else { nvidia }
+        }
+    }
+}
+
+/// One of the card's sensors from a query shared across the tick, or `None`.
+///
+/// ADL returns the whole sensor block in a single call, and NVML's session
+/// reads its set in one pass, so all the rows are served by one trip through
+/// the driver. The cache is cleared each time the first row is asked, which
+/// is what makes "once a tick" true rather than "once ever".
+fn card_sensor(label: &str) -> Option<String> {
+    let now = Instant::now();
+    let sensors = match GPU_SENSOR_CACHE.get() {
+        Some((taken, sensors)) if now.duration_since(taken) <= Duration::from_secs_f64(0.5) => sensors,
+        _ => {
+            let sensors = Arc::new(read_card_sensors());
+            GPU_SENSOR_CACHE.set((now, sensors.clone()));
+            sensors
+        }
+    };
+    sensors.get(label).cloned()
+}
+
 fn gpu_sensor(label: &'static str) -> Getter {
-    getter(move || {
-        let now = Instant::now();
-        let sensors = match GPU_SENSOR_CACHE.get() {
-            Some((taken, sensors)) if now.duration_since(taken) <= Duration::from_secs_f64(0.5) => sensors,
-            _ => {
-                let sensors = Arc::new(read_gpu_sensors());
-                GPU_SENSOR_CACHE.set((now, sensors.clone()));
-                sensors
-            }
-        };
-        sensors.get(label).cloned().unwrap_or_else(|| EM_DASH.into())
-    })
+    getter(move || card_sensor(label).unwrap_or_else(|| EM_DASH.into()))
 }
 
-/// The ceiling board power is measured against, from ADLX.
-fn board_power_limit() -> String {
-    board_power_limit_text()
-}
-
-/// The card's sensors, read through AMD's own driver libraries.
+/// The ceiling board power is measured against.
 ///
-/// The readings come from atiadlxx; the limit is the one row atiadlxx has no
-/// answer for, so it comes from ADLX. It sits directly under board power
-/// because a power figure means little without the number it is heading for.
+/// NVML states it beside the power reading; atiadlxx has no answer for it,
+/// so on a Radeon it comes from ADLX.
+fn board_power_limit() -> String {
+    card_sensor("GPU Board Power Limit").unwrap_or_else(board_power_limit_text)
+}
+
+/// The card's sensors, read through its vendor's own driver libraries.
+///
+/// On a Radeon the readings come from atiadlxx; the limit is the one row
+/// atiadlxx has no answer for, so it comes from ADLX. On an NVIDIA card NVML
+/// answers both. The limit sits directly under board power because a power
+/// figure means little without the number it is heading for.
 fn graphics_rows() -> Vec<Row> {
     let mut rows: Vec<Row> = PMLOG_SENSORS
         .iter()
@@ -3227,9 +3386,10 @@ pub fn build_timings_with(runtime: &Arc<Am5Runtime>) -> Vec<Row> {
         // Scalar keeps its own name: it is one value either way, so there is
         // no "limit" half to distinguish it from.
         live(info("Scalar", lazy(format_power_row(runtime, "scalar")))),
-        // Graphics is the final System Info block. The card's own name comes
+        // Graphics is the final System Info block. A Radeon's own name comes
         // from the display class key rather than WMI: it is the string the
-        // driver registered, which is what GPU-Z and CPU-Z both show.
+        // driver registered, which is what GPU-Z and CPU-Z both show. An
+        // NVIDIA card's comes from its WMI entry, which carries the same.
         info("GPU", lazy(gpu_value("name"))),
         info("Board Manufacturer", lazy(gpu_value("board_manufacturer"))),
         info("GPU Code Name", lazy(gpu_value("code_name"))),

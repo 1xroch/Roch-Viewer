@@ -154,6 +154,22 @@ pub fn read_smbus_base(io: &dyn Hardware) -> u16 {
     base
 }
 
+/// Refuse an SPD hub page select whose value is not a page number.
+///
+/// MR11 holds more than the page: its bit 3 switches the hub to two-byte
+/// addressing, which the hub keeps until it loses power, so a warm reboot
+/// hands the firmware a hub that no longer answers the way it reads SPD.
+/// Every caller here masks the page already; this check does not depend on
+/// that, as the kernel path's allowlist and the PCH reader's page select
+/// do not either.
+fn check_page_value(address: u8, register: u8, value: u8) -> Result<(), SmbusError> {
+    if SPD_HUB_ADDRESSES.contains(&address) && register == SPD_HUB_PAGE_REGISTER && value & !SPD_HUB_PAGE_MASK != 0
+    {
+        return Err(SmbusError::Refused(format!("0x{value:02X} is not an SPD page number")));
+    }
+    Ok(())
+}
+
 /// The backend's reader factory: `FchSmbusReader()` with every default.
 pub fn new_reader() -> Result<Arc<dyn SmbusReader>, SmbusError> {
     Ok(Arc::new(FchSmbusReader::new()?))
@@ -224,7 +240,13 @@ impl FchSmbusReader {
             // that includes the PMIO window, which its driver shares with others
             // under a lock this cannot take.
             None if kernel_adapters[0].is_some() => FALLBACK_SMBUS_BASE,
-            None => read_smbus_base(io.as_ref()),
+            // Under the SMBus mutex: the PMIO window is an index and a data
+            // port, and another monitor finding the base the same way between
+            // our index write and data read hands us its register's value.
+            None => {
+                let _bus = mutex.acquire()?;
+                read_smbus_base(io.as_ref())
+            }
         };
         Ok(FchSmbusReader {
             io,
@@ -345,6 +367,7 @@ impl FchSmbusReader {
     /// The allowlist is still enforced here, so no internal caller can bypass
     /// it by taking the mutex itself.
     fn write_byte_locked(&self, address: u8, register: u8, value: u8, controller_offset: u8) -> Result<(), SmbusError> {
+        check_page_value(address, register, value)?;
         if let Some(adapter) = self.adapter_for(controller_offset) {
             return self
                 .io
@@ -385,6 +408,7 @@ impl FchSmbusReader {
         if !CONTROLLER_OFFSETS.contains(&controller_offset) {
             return Err(SmbusError::Refused(format!("Unknown SMBus controller offset 0x{controller_offset:02X}")));
         }
+        check_page_value(address, register, value)?;
         let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
         self.write_byte_locked(address, register, value, controller_offset)
@@ -394,6 +418,14 @@ impl FchSmbusReader {
     ///
     /// Restores whichever page the hub was left on, mirroring the SMN
     /// selector-restore discipline used elsewhere in this project.
+    ///
+    /// The whole sequence holds the lock and the bus mutex, as the PCH
+    /// reader's does, and for its reason: which bytes the EEPROM window
+    /// returns depends on the page an earlier transaction selected, so taking
+    /// the mutex per byte let another master -- another monitor, or one of
+    /// this program's own threads reading another module -- repage the hub
+    /// between the select and the read, and the read returned the right
+    /// offsets of the wrong page.
     pub fn read_spd(
         &self,
         address: u8,
@@ -404,7 +436,12 @@ impl FchSmbusReader {
         if !SPD_HUB_ADDRESSES.contains(&address) {
             return Err(SmbusError::Refused(format!("0x{address:02X} is not an SPD hub address")));
         }
-        let original_page = self.read_byte(address, SPD_HUB_PAGE_REGISTER, controller_offset)?;
+        if !CONTROLLER_OFFSETS.contains(&controller_offset) {
+            return Err(SmbusError::Refused(format!("Unknown SMBus controller offset 0x{controller_offset:02X}")));
+        }
+        let _lock = self.hold();
+        let _bus = self.mutex.acquire()?;
+        let original_page = self.read_byte_locked(address, SPD_HUB_PAGE_REGISTER, controller_offset)?;
         let mut values = SpdBytes::new();
         let mut current_page: Option<i64> = None;
         let result = (|| -> Result<(), SmbusError> {
@@ -414,10 +451,10 @@ impl FchSmbusReader {
                     break;
                 }
                 if current_page != Some(page) {
-                    self.write_byte(address, SPD_HUB_PAGE_REGISTER, page as u8, controller_offset)?;
+                    self.write_byte_locked(address, SPD_HUB_PAGE_REGISTER, page as u8, controller_offset)?;
                     current_page = Some(page);
                 }
-                match self.read_byte(address, SPD_EEPROM_WINDOW | within as u8, controller_offset) {
+                match self.read_byte_locked(address, SPD_EEPROM_WINDOW | within as u8, controller_offset) {
                     Ok(value) => {
                         values.insert(position as u32, value);
                     }
@@ -427,7 +464,7 @@ impl FchSmbusReader {
             }
             Ok(())
         })();
-        match self.write_byte(address, SPD_HUB_PAGE_REGISTER, original_page & SPD_HUB_PAGE_MASK, controller_offset) {
+        match self.write_byte_locked(address, SPD_HUB_PAGE_REGISTER, original_page & SPD_HUB_PAGE_MASK, controller_offset) {
             Ok(()) => {}
             Err(error) if error.is_transfer() => self.set_last_error(format!("SPD page restore failed: {error}")),
             Err(error) => return Err(error),
@@ -729,6 +766,68 @@ mod tests {
             .map(|(_, v)| v)
             .collect();
         assert_eq!(page_writes.last(), Some(&0x03), "SPD page was not restored to what it was");
+    }
+
+    /// A bus mutex that counts its acquisitions and whether one is held.
+    #[derive(Clone, Default)]
+    struct CountingMutex(Arc<std::sync::Mutex<(u32, bool)>>);
+
+    struct CountingGuard(Arc<std::sync::Mutex<(u32, bool)>>);
+
+    impl Drop for CountingGuard {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().1 = false;
+        }
+    }
+
+    impl BusMutex for CountingMutex {
+        fn acquire(&self) -> Result<crate::memory::ddr5_telemetry::BusGuard, SmbusError> {
+            let mut state = self.0.lock().unwrap();
+            assert!(!state.1, "the bus mutex was taken while already held");
+            *state = (state.0 + 1, true);
+            Ok(Box::new(CountingGuard(self.0.clone())))
+        }
+    }
+
+    #[test]
+    fn read_spd_holds_the_bus_from_page_select_to_restore() {
+        // Taken per byte, another master could repage the hub between the
+        // select and the read: the PCH reader saw a part number of the wrong
+        // page that way. One acquisition for the whole read.
+        let mutex = CountingMutex::default();
+        fake_io(0x00, BTreeMap::new()).install();
+        let reader = FchSmbusReader::with_options(SmbusOptions {
+            mutex: Some(Box::new(mutex.clone())),
+            base: Some(FALLBACK_SMBUS_BASE),
+            ..SmbusOptions::default()
+        })
+        .unwrap();
+        // Two pages' worth, so a page select happens inside the read.
+        reader.read_spd(0x51, 0x70, 0x20, 0x00).unwrap();
+        assert_eq!(*mutex.0.lock().unwrap(), (1, false));
+    }
+
+    #[test]
+    fn a_page_select_carries_nothing_but_the_page() {
+        // MR11 bit 3 is the hub's two-byte addressing mode, kept until power
+        // is removed; the page selector may never set it.
+        let (reader, io) = default_reader();
+        for value in [0x08, 0x0F, 0x80] {
+            assert!(matches!(reader.write_byte(0x51, SPD_HUB_PAGE_REGISTER, value, 0x00), Err(SmbusError::Refused(_))));
+        }
+        assert_eq!(writes(&io), vec![]);
+        reader.write_byte(0x51, SPD_HUB_PAGE_REGISTER, 0x07, 0x00).unwrap();
+    }
+
+    #[test]
+    fn the_pmio_window_is_read_under_the_bus_mutex() {
+        let mutex = CountingMutex::default();
+        fake_io(0xA5, BTreeMap::from([(PMIO_SMBA_LOW, 0x00), (PMIO_SMBA_HIGH, 0x0B)])).install();
+        let reader =
+            FchSmbusReader::with_options(SmbusOptions { mutex: Some(Box::new(mutex.clone())), ..SmbusOptions::default() })
+                .unwrap();
+        assert_eq!(reader.base, 0x0B00);
+        assert_eq!(*mutex.0.lock().unwrap(), (1, false));
     }
 
     #[test]

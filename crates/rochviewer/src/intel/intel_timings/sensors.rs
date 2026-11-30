@@ -185,9 +185,30 @@ fn graphics_sensors(refresh: bool) -> BTreeMap<String, String> {
         } else {
             readings
         };
+        // And on Windows AMD's own libraries have them, as the AM5 profile
+        // reads them: an Intel board with a Radeon in it left every one of
+        // these rows blank, under identity rows that named the card.
+        #[cfg(windows)]
+        let readings = if readings.is_empty() { radeon_readings() } else { readings };
         *cache = Some(readings);
     }
     cache.clone().unwrap_or_default()
+}
+
+/// A Radeon's readings through atiadlxx, with the board power limit from ADLX
+/// -- the one row atiadlxx has no answer for -- under the labels NVML's use.
+#[cfg(windows)]
+fn radeon_readings() -> BTreeMap<String, String> {
+    // From the card the identity rows name, at its own PCI location.
+    let location = super::identity::radeon_location();
+    let mut readings: BTreeMap<String, String> =
+        crate::amd::adl::read_sensors(location).into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    if !readings.is_empty()
+        && let Some(watts) = crate::amd::adlx::cached_limit(None)
+    {
+        readings.insert("GPU Board Power Limit".to_string(), format!("{watts} W"));
+    }
+    readings
 }
 
 /// One card reading. The first row of the group refreshes the set.
