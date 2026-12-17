@@ -22,7 +22,7 @@
 //! The values are read on a worker rather than in the frame: a register, the
 //! SMU or WMI can each take milliseconds, and the window should never wait.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -144,6 +144,7 @@ pub struct Entry {
     /// What the tab calls the row, shown in place of the name; a search
     /// matches either.
     pub label: String,
+    pub details: String,
     pub paired: bool,
     /// Whether the worker should keep re-reading this entry on every timer
     /// tick once it has been read once. Static timings/training/IMC/RTL rows
@@ -164,6 +165,7 @@ impl Entry {
         Entry {
             tab: tab.into(),
             category: category.into(),
+            details: String::new(),
             label: name.clone(),
             name,
             paired,
@@ -310,7 +312,15 @@ pub fn shown_text(reading: Result<Reading, String>) -> (String, String) {
 /// as on the way in: the haystack is built lowercase, and a filter that
 /// skipped the fold would silently match nothing.
 pub fn matches(filter: &str, haystack: &str) -> bool {
-    filter.to_lowercase().split_whitespace().all(|word| haystack.contains(word))
+    filter.to_lowercase().split_whitespace().all(|word| {
+        // "MCHBAR" itself contains "ChB". Match a channel selector as
+        // a whole word when the row includes register metadata.
+        if matches!(word, "cha" | "chb") && haystack.contains("mchbar +") {
+            haystack.split_whitespace().any(|token| token == word)
+        } else {
+            haystack.contains(word)
+        }
+    })
 }
 
 /// One row high, or two when the value has to wrap to fit.
@@ -343,7 +353,7 @@ type Shown = (String, String);
 
 struct RowInfo {
     group: Group,
-    haystack: String,
+    haystacks: Vec<String>,
 }
 
 /// Every row from the requested tabs, searchable and refreshing live.
@@ -351,6 +361,9 @@ pub struct AdvancedWindow {
     pub open: bool,
     pub palette: Palette,
     entries: Arc<Vec<Entry>>,
+    live_count: usize,
+    pub(super) pending_spd: Option<popouts::SpdSource>,
+    spd_headers: HashMap<Group, [String; 2]>,
     /// The two channel headings, filled in off the UI thread once the
     /// installed modules are known.
     pub(crate) channel_labels: ChannelLabels,
@@ -380,7 +393,25 @@ impl AdvancedWindow {
             .iter()
             .map(|e| RowInfo {
                 group: (e.tab.clone(), e.category.clone()),
-                haystack: format!("{} {} {} {}", e.tab, e.category, e.name, e.label).to_lowercase(),
+                // Keep each channel's offset and bits together. Otherwise
+                // "ChB 0x4070" also matches a row with 0x4070 only on ChA.
+                haystacks: {
+                    let mut common = format!("{} {} {} {}", e.tab, e.category, e.name, e.label);
+                    let mut channels = Vec::new();
+                    for line in e.details.lines() {
+                        if line.starts_with("ChA  ") || line.starts_with("ChB  ") {
+                            channels.push(line);
+                        } else {
+                            common.push(' ');
+                            common.push_str(line);
+                        }
+                    }
+                    if channels.is_empty() {
+                        vec![common.to_lowercase()]
+                    } else {
+                        channels.into_iter().map(|line| format!("{common} {line}").to_lowercase()).collect()
+                    }
+                },
             })
             .collect();
         let paired_groups = entries.iter().filter(|e| e.paired).map(|e| (e.tab.clone(), e.category.clone())).collect();
@@ -389,6 +420,9 @@ impl AdvancedWindow {
             open: true,
             palette,
             entries: Arc::new(entries),
+            live_count: count,
+            pending_spd: None,
+            spd_headers: HashMap::new(),
             channel_labels,
             rows,
             paired_groups,
@@ -435,14 +469,51 @@ impl AdvancedWindow {
     }
 
     fn apply_filter(&mut self) {
-        self.visible = (0..self.rows.len()).filter(|&i| matches(&self.filter, &self.rows[i].haystack)).collect();
+        self.visible = (0..self.rows.len()).filter(|&i| {
+            self.rows[i].haystacks.iter().any(|text| matches(&self.filter, text))
+        }).collect();
         self.count = count_text(self.visible.len(), self.rows.len());
         if let Ok(mut wanted) = self.wanted.lock() {
-            wanted.clone_from(&self.visible);
+            // Snapshot entries are appended after the live reader's range.
+            let end = self.visible.partition_point(|&index| index < self.live_count);
+            wanted.clear();
+            wanted.extend_from_slice(&self.visible[..end]);
         }
         if let Some(wake) = &self.wake {
             let _ = wake.send(());
         }
+    }
+
+    fn finish_spd(&mut self, ctx: &egui::Context) {
+        let Some(source) = &self.pending_spd else { return };
+        if source.status().0 {
+            ctx.request_repaint_after(Duration::from_millis(150));
+            return;
+        }
+        let sections = popouts::z270_spd_sections(source);
+        self.pending_spd = None;
+        {
+            let entries = Arc::make_mut(&mut self.entries);
+            let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+            for (headers, section) in sections {
+                for entry in section {
+                    let group = (entry.tab.clone(), entry.category.clone());
+                    self.spd_headers.entry(group.clone()).or_insert_with(|| headers.clone());
+                    let (a, b) = shown_text(entry.reading());
+                    // Search one socket at a time so a part number on B2
+                    // cannot satisfy a query for that part on A2.
+                    let haystacks = headers.iter().zip([&a, &b])
+                        .filter(|(_, value)| !value.is_empty())
+                        .map(|(slot, value)| format!("SPD {slot} {} {} {value}", entry.category, entry.label).to_lowercase())
+                        .collect::<Vec<_>>();
+                    if haystacks.is_empty() { continue }
+                    self.rows.push(RowInfo { group, haystacks });
+                    values.push(Some((a, b)));
+                    entries.push(entry);
+                }
+            }
+        }
+        self.apply_filter();
     }
 
     fn start_worker(&mut self, ctx: &egui::Context) {
@@ -522,6 +593,7 @@ impl AdvancedWindow {
             self.open = false;
             return;
         }
+        self.finish_spd(&ctx);
         self.start_worker(&ctx);
         if let Some(message) = self.dump_result.lock().ok().and_then(|mut r| r.take()) {
             self.count = message;
@@ -585,6 +657,10 @@ impl AdvancedWindow {
 
         // Beside the search rather than under it: the window is a long list
         // and a control at the bottom would be scrolled away from.
+        if self.pending_spd.is_some() {
+            ui.painter().text(dump_rect.center(), egui::Align2::CENTER_CENTER, "SPD…", style.font.clone(), palette.text);
+            return;
+        }
         let dump = ui.interact(dump_rect, ui.scope_id().with("dump"), Sense::click());
         let fill = if dump.hovered() { palette.tab_unselected_hover } else { palette.bg };
         ui.painter().rect_filled(dump_rect, CornerRadius::ZERO, fill);
@@ -616,7 +692,7 @@ impl AdvancedWindow {
                 }
                 let entry = &self.entries[index];
                 let (left, right) = values[index].clone().unwrap_or_default();
-                draw_row(ui, style, &palette, width, line, &entry.label, entry.paired, &left, &right);
+                draw_row(ui, style, &palette, width, line, entry, &left, &right);
                 line += 1;
             }
         });
@@ -642,8 +718,9 @@ impl AdvancedWindow {
         // The channel names ride on the section heading rather than taking a
         // row of their own, which would break the band and cost a line per
         // section. Only where the section has a row to put under them.
-        if self.paired_groups.contains(group) {
-            let (a, b) = &*self.channel_labels.lock().unwrap_or_else(|e| e.into_inner());
+        if self.paired_groups.contains(group) || self.spd_headers.contains_key(group) {
+            let default = self.channel_labels.lock().unwrap_or_else(|e| e.into_inner());
+            let (a, b) = self.spd_headers.get(group).map_or((&default.0, &default.1), |[a, b]| (a, b));
             let a_right = rect.right() - CHANNEL_WIDTH - 4.0;
             let b_right = rect.right() - 8.0;
             painter.text(pos2(a_right, y), egui::Align2::RIGHT_CENTER, a, style.bold.clone(), palette.text);
@@ -663,7 +740,9 @@ fn wrapped(ui: &Ui, text: &str, font: &FontId, color: Color32, wrap: f32) -> Arc
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_row(ui: &mut Ui, style: &PopoutStyle, palette: &Palette, width: f32, line: usize, label: &str, paired: bool, left: &str, right: &str) {
+fn draw_row(ui: &mut Ui, style: &PopoutStyle, palette: &Palette, width: f32, line: usize, entry: &Entry, left: &str, right: &str) {
+    let paired = entry.paired;
+    let label = entry.label.as_str();
     // A single-channel row spans both channel columns rather than leaving
     // the second empty: the long values are all single-channel -- the
     // motherboard string, the ECS and preamble text -- and they need the
@@ -686,9 +765,12 @@ fn draw_row(ui: &mut Ui, style: &PopoutStyle, palette: &Palette, width: f32, lin
         };
         (a, None, height)
     };
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;
+    }
+    if !entry.details.is_empty() {
+        response.on_hover_text(&entry.details);
     }
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::ZERO, band(palette, line));
@@ -738,6 +820,131 @@ mod tests {
     fn entry(name: &str, value: &str) -> Entry {
         let value = value.to_string();
         Entry::new("Timings", "Primary", name, false, move || Ok(Reading::single(value.clone())))
+    }
+
+    fn spd_window(modules: Vec<rochviewer::memory::spd_profiles::SpdRecord>) -> AdvancedWindow {
+        let mut window = AdvancedWindow::new(vec![entry("tCL", "15")], popouts::channel_labels("A1", "B1"), Palette::new(false));
+        window.pending_spd = Some(popouts::SpdSource::with(modules, HashMap::new()));
+        window.set_search("spd A2 part number");
+        window.finish_spd(&egui::Context::default());
+        window
+    }
+
+    #[test]
+    fn all_four_spd_records_survive_search_and_dump_in_socket_order() {
+        use rochviewer::memory::spd_profiles::{SpdRecord, SpdProfile};
+        let modules = ["B2", "A1", "A2", "B1"].map(|slot| {
+            let mut module = SpdRecord::default();
+            module.set("verified_slot", slot);
+            module.set("part_number", format!("kit-{slot}"));
+            module.profiles.push(SpdProfile::from([("name", "JEDEC 2400".into()), ("cl", 15i64.into())]));
+            module
+        });
+        let mut window = spd_window(modules.to_vec());
+        assert_eq!(window.visible.len(), 1);
+        let i = window.visible[0];
+        assert_eq!(window.spd_headers[&window.rows[i].group], ["A2", "B2"]);
+        assert_eq!(window.entries[i].reading().unwrap(), Reading::pair("kit-A2", "kit-B2"));
+        window.set_search("SPD A2 kit-B2");
+        assert!(window.visible.is_empty());
+        assert!(window.wanted.lock().unwrap().is_empty());
+        window.set_search("");
+        assert_eq!(*window.wanted.lock().unwrap(), [0]);
+        let dump = format_dump(&window.entries);
+        assert!(dump.contains("kit-A1 | kit-B1") && dump.contains("kit-A2 | kit-B2"));
+        assert_eq!(dump.matches("JEDEC 2400").count(), 4);
+        assert!(!dump.contains("Profile 2"));
+        assert_eq!(window.entries.len(), window.values.lock().unwrap().len());
+    }
+
+    #[test]
+    fn unmatched_spd_is_not_placed_in_a_verified_socket() {
+        use rochviewer::memory::spd_profiles::SpdRecord;
+        let mut a = SpdRecord::default();
+        a.set("verified_slot", "A2");
+        a.set("part_number", "known");
+        let mut other = SpdRecord::default();
+        other.set("slot", "B2");
+        other.set("address", 0x52i64);
+        other.set("part_number", "unassigned");
+        let mut window = spd_window(vec![other, a]);
+        let i = window.visible[0];
+        assert_eq!(window.entries[i].reading().unwrap(), Reading::Pair(Some("known".into()), None));
+        window.set_search("spd 0x52 part number");
+        assert_eq!(window.visible.len(), 1);
+        let i = window.visible[0];
+        assert_eq!(window.entries[i].reading().unwrap(), Reading::Pair(Some("unassigned".into()), None));
+    }
+
+    #[test]
+    #[ignore = "needs readable Z270 SPD modules"]
+    fn z270_live_advanced_includes_every_spd_record() {
+        let backend = Arc::new(rochviewer::timings::load_active_backend());
+        if backend.platform != rochviewer::platform_profiles::Platform::Z270Ddr4 { return }
+        let source = popouts::SpdSource::default();
+        let (done, wait) = mpsc::channel();
+        source.load_async(backend, move || { let _ = done.send(()); });
+        wait.recv_timeout(Duration::from_secs(45)).unwrap();
+        let (modules, _) = source.snapshot();
+        assert!(!modules.is_empty());
+        let mut window = spd_window(modules.clone());
+        let dump = format_dump(&window.entries);
+        for module in &modules {
+            let slot = module.text("verified_slot").unwrap();
+            let part = module.text("part_number").unwrap();
+            window.set_search(&format!("spd {slot} part number"));
+            assert_eq!(window.visible.len(), 1);
+            let i = window.visible[0];
+            let labels = &window.spd_headers[&window.rows[i].group];
+            let (left, right) = shown_text(window.entries[i].reading());
+            assert_eq!(if labels[0] == slot { left } else { assert_eq!(labels[1], slot); right }, part);
+            assert!(dump.contains(&part));
+            println!("Advanced SPD {slot} {part} profiles {}", module.profiles.len());
+            for byte in 0..8 {
+                let Some(map) = module.text(&format!("dq_map_{byte}")) else { continue };
+                println!("Live SPD wiring {slot} byte {byte} {map}");
+                assert_eq!(module.text("spd_base_crc").as_deref(), Some("Valid"));
+                assert!(dump.contains(&map));
+                assert_eq!(map.split_whitespace().count(), 2);
+                assert_eq!(map.chars().filter(char::is_ascii_digit).count(), 8);
+            }
+            for index in 0..module.profiles.len() {
+                let name = module.profile_text(index, "name").unwrap();
+                let primary = ["cl_cycles", "trcd_cycles", "trp_cycles", "tras_cycles"]
+                    .map(|key| module.profile_text(index, key));
+                assert!(dump.contains(&name));
+                for text in primary.iter().flatten() { assert!(dump.contains(text)) }
+                println!("SPD grade {slot} {name} {primary:?}");
+                let common = ["common_cas", "common_primary", "common_running"]
+                    .map(|key| module.profile_text(index, key));
+                println!("SPD shared {slot} {name} CAS {:?} {common:?}", module.profile_text(index, "cas_options"));
+                let secondary = ["common_activation", "common_write", "common_cas_delay", "common_refresh", "common_secondary"]
+                    .map(|key| module.profile_text(index, key));
+                let individual = ["trrd_s_nck", "trrd_l_nck", "tfaw_nck", "twr_nck", "twtr_s_nck", "twtr_l_nck",
+                    "tccd_l_nck", "trc", "trfc1_nck", "trfc2_nck", "trfc4_nck"].map(|key| module.profile_text(index, key));
+                println!("SPD minima {slot} {name} {individual:?} shared {secondary:?}");
+                let exits = ["txs", "txs_fast", "txpr", "common_exit"].map(|key| module.profile_text(index, key));
+                println!("SPD exit {slot} {name} {exits:?}");
+                let comparisons = ["txs_cycles", "txsdll_cycles"].map(|key| module.profile_text(index, key));
+                println!("SPD exit checks {slot} {name} {comparisons:?}");
+                for text in comparisons.iter().flatten() { assert!(dump.contains(text)) }
+                if module.profile_text(index, "trfc1_cycles").is_some() && exits[0].is_some() {
+                    assert!(comparisons[0].is_some());
+                }
+                for text in exits.iter().flatten() { assert!(dump.contains(text)) }
+                for text in secondary.iter().flatten() { assert!(dump.contains(text)) }
+                if secondary[4].is_some() {
+                    assert!(module.profile_text(index, "secondary_minima").is_some());
+                }
+                for text in common.iter().flatten() { assert!(dump.contains(text)) }
+                if common[2].is_some() {
+                    assert!(module.profile_text(index, "running_cas_check").is_some());
+                }
+                let recovery = ["twr_bl8_estimate", "twr_bc4_estimate"].map(|key| module.profile_text(index, key));
+                for text in recovery.iter().flatten() { assert!(dump.contains(text)) }
+                println!("SPD recovery {slot} {name} stored {:?} {recovery:?}", module.profile_text(index, "twr"));
+            }
+        }
     }
 
     fn haystack_matches(filter: &str, haystack: &str) -> bool {

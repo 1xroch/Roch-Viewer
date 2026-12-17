@@ -1,8 +1,7 @@
 //! Early platform classification.
 //!
-//! This module intentionally performs no privileged hardware access. The
-//! result is selected before a platform timing backend is built, so AMD
-//! systems can never fall through to Intel MCHBAR reads.
+//! Use OS metadata when it identifies a supported platform. Z270 also has
+//! a hardware fallback that checks both PCI identities before reading MCHBAR.
 
 use std::sync::LazyLock;
 
@@ -14,6 +13,7 @@ use crate::wmi_util::{self, WmiValue};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Platform {
+    Z270Ddr4,
     Lga1700Ddr4,
     Lga1700Ddr5,
     Lga1851,
@@ -27,6 +27,7 @@ impl Platform {
     /// The identifier the Python used, which settings and reports carry.
     pub fn id(self) -> &'static str {
         match self {
+            Platform::Z270Ddr4 => "z270-ddr4",
             Platform::Lga1700Ddr4 => "lga1700-ddr4",
             Platform::Lga1700Ddr5 => "lga1700-ddr5",
             Platform::Lga1851 => "lga1851",
@@ -36,7 +37,7 @@ impl Platform {
     }
 
     pub fn is_intel(self) -> bool {
-        matches!(self, Platform::Lga1700Ddr4 | Platform::Lga1700Ddr5 | Platform::Lga1851)
+        matches!(self, Platform::Z270Ddr4 | Platform::Lga1700Ddr4 | Platform::Lga1700Ddr5 | Platform::Lga1851)
     }
 
     pub fn is_ddr5(self) -> bool {
@@ -55,6 +56,14 @@ static LGA1700_MODEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"core(?:\(tm\))?[{SPACE_CLASS}]+i[3579]-?(\d{{5}})([a-z]*)\b")).unwrap());
 static LGA1851_MODEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"core(?:\(tm\))?[{SPACE_CLASS}]+ultra[{SPACE_CLASS}]+[579][{SPACE_CLASS}]+(\d{{3}})([a-z]*)\b")).unwrap());
+static Z270_DESKTOP_CORE_MODEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"\bcore(?:\(tm\))?[{SPACE_CLASS}]+i[357]-[67]\d{{3}}[ktp]?\b")).unwrap()
+});
+static Z270_PENTIUM_CELERON_MODEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\b(?:celeron|pentium)(?:\(r\))?(?:[{SPACE_CLASS}]+cpu)?[{SPACE_CLASS}]+g(?:3900|3920|3930|3950|4400|4500|4520|4560|4600|4620)t?\b"
+    )).unwrap()
+});
 
 /// `str(text or "").strip().lower()`.
 fn normalise(text: &str) -> String {
@@ -130,7 +139,7 @@ pub fn classify_platform(
     manufacturer: &str,
     cpu_name: &str,
     memory_types: &[i64],
-    _board_product: &str,
+    board_product: &str,
 ) -> Platform {
     let vendor = normalise(manufacturer);
     let is_amd = vendor.contains("authenticamd") || vendor == "amd" || vendor.contains("advanced micro devices");
@@ -146,6 +155,18 @@ pub fn classify_platform(
         return Platform::Unsupported;
     }
     if is_intel {
+        let is_z270 = normalise(board_product)
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part.starts_with("z270"));
+        if is_z270
+            && has(DDR4_SMBIOS_TYPE)
+            && memory_types.iter().all(|&kind| matches!(kind, 0 | DDR4_SMBIOS_TYPE))
+        {
+            let model = normalise(cpu_name);
+            if Z270_DESKTOP_CORE_MODEL.is_match(&model) || Z270_PENTIUM_CELERON_MODEL.is_match(&model) {
+                return Platform::Z270Ddr4;
+            }
+        }
         if has(DDR5_SMBIOS_TYPE) && is_lga1851_desktop_cpu(cpu_name) {
             return Platform::Lga1851;
         }
@@ -172,8 +193,7 @@ fn is_truthy(value: &WmiValue) -> bool {
     }
 }
 
-/// The current platform, using only WMI/SMBIOS metadata.
-pub fn detect_current_platform() -> Platform {
+fn detect_from_os_metadata() -> Platform {
     // The process-wide cached copies: these classes describe installed
     // hardware, and the table builders ask for the same three moments later.
     // An unreachable WMI reads as empty, which classifies as unsupported --
@@ -216,6 +236,16 @@ pub fn detect_current_platform() -> Platform {
         &types,
         &board.map(|b| b.str_or_empty("Product")).unwrap_or_default(),
     )
+}
+
+/// Select a platform from OS metadata or the verified Z270 controller.
+pub fn detect_current_platform() -> Platform {
+    let platform = detect_from_os_metadata();
+    if platform == Platform::Unsupported && crate::intel::z270::detect_ddr4() {
+        Platform::Z270Ddr4
+    } else {
+        platform
+    }
 }
 
 static ACTIVE: Memo<Platform> = Memo::new();
@@ -295,6 +325,28 @@ mod tests {
     }
 
     #[test]
+    fn z270_requires_desktop_skylake_or_kaby_lake_and_ddr4() {
+        let detected = |cpu, types: &[i64], board| classify_platform("GenuineIntel", cpu, types, board);
+        assert_eq!(
+            detected("Intel(R) Core(TM) i5-7600K CPU @ 3.80GHz", &[26, 26], "STRIX Z270E GAMING"),
+            Platform::Z270Ddr4
+        );
+        assert_eq!(detected("Intel Core i7-7700T", &[26], "GA-Z270X-Gaming 5"), Platform::Z270Ddr4);
+        assert_eq!(detected("Intel(R) Core(TM) i7-6700K CPU @ 4.00GHz", &[26], "Z270"), Platform::Z270Ddr4);
+        assert_eq!(detected("Intel(R) Core(TM) i3-6098P CPU @ 3.60GHz", &[26], "Z270"), Platform::Z270Ddr4);
+        assert_eq!(detected("Intel(R) Core(TM) i5-6402P CPU @ 2.80GHz", &[26], "Z270"), Platform::Z270Ddr4);
+        assert_eq!(detected("Intel(R) Pentium(R) CPU G4560 @ 3.50GHz", &[26], "Z270"), Platform::Z270Ddr4);
+        assert_eq!(detected("Intel Celeron G3900T", &[26], "Z270"), Platform::Z270Ddr4);
+        assert_eq!(detected("Intel Core i7-7700K", &[26], "Z170 PRO GAMING"), Platform::Unsupported);
+        assert_eq!(detected("Intel Core i7-7700HQ", &[26], "Z270"), Platform::Unsupported);
+        assert_eq!(detected("Intel Core i7-6700HQ", &[26], "Z270"), Platform::Unsupported);
+        assert_eq!(detected("Intel Pentium Gold G5400", &[26], "Z270"), Platform::Unsupported);
+        assert_eq!(detected("Intel Core i7-8700K", &[26], "Z270"), Platform::Unsupported);
+        assert_eq!(detected("Intel Core i7-7700K", &[24], "Z270"), Platform::Unsupported);
+        assert_eq!(detected("Intel Core i7-7700K", &[26, 34], "Z270"), Platform::Unsupported);
+    }
+
+    #[test]
     fn pre_lga1700_and_mobile_intel_are_unsupported() {
         for (cpu, types, board) in [
             ("Intel Core i7-10700K", 26, "Z490"),
@@ -335,9 +387,58 @@ mod tests {
     }
 
     #[test]
-    fn detection_without_wmi_is_unsupported() {
+    fn detection_without_wmi_or_a_verified_controller_is_unsupported() {
         FakeWmi::new().failing("Win32_Processor").install();
         assert_eq!(detect_current_platform(), Platform::Unsupported);
+    }
+
+    #[test]
+    fn z270_fallback_checks_both_pci_ids_and_all_populated_ddr4_channels() {
+        use crate::system_identity::set_thread_config_space;
+        use crate::testing::FakeHardware;
+
+        const BASE: u32 = 0xfed1_0000;
+        const HOST: u32 = 0x591f_8086;
+        const PCH: u32 = 0xa2c5_8086;
+        let pci = |host, pch, bar| {
+            set_thread_config_space(Some(Box::new(move |dev, func, offset, bus| {
+                match (bus, dev, func, offset) {
+                    (0, 0, 0, 0) => Some(host),
+                    (0, 31, 0, 0) => Some(pch),
+                    (0, 0, 0, 0x48) => Some(bar),
+                    (0, 0, 0, 0x4c) => Some(0),
+                    _ => None,
+                }
+            })));
+        };
+        FakeWmi::new().failing("Win32_Processor").install();
+        let base = u64::from(BASE);
+        let hardware = FakeHardware::new()
+            .with_dword(base + 0x5000, 4 << 12)
+            .with_dword(base + 0x500c, 4)
+            .with_dword(base + 0x5010, 4)
+            .with_dword(base + 0x401c, 0)
+            .with_dword(base + 0x441c, 0)
+            .install();
+
+        for (host, pch, bar) in [(0x3e0f_8086, PCH, BASE | 1), (HOST, 0xa2c4_8086, BASE | 1), (HOST, PCH, BASE)] {
+            pci(host, pch, bar);
+            assert_eq!(detect_current_platform(), Platform::Unsupported);
+            assert!(hardware.phys_reads().is_empty());
+        }
+        pci(HOST, PCH, BASE | 1);
+        assert_eq!(detect_current_platform(), Platform::Z270Ddr4);
+        hardware.set_dword(base + 0x441c, 1);
+        assert_eq!(detect_current_platform(), Platform::Unsupported);
+        hardware.set_dword(base + 0x441c, 0);
+        hardware.set_dword(base + 0x5000, (4 << 12) | 1);
+        assert_eq!(detect_current_platform(), Platform::Unsupported);
+        hardware.set_dword(base + 0x5000, 0);
+        hardware.set_dword(base + 0x5010, 0);
+        assert_eq!(detect_current_platform(), Platform::Z270Ddr4);
+
+        set_thread_config_space(None);
+        crate::hardware::set_thread_hardware(None);
     }
 
     #[test]

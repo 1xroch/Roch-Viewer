@@ -59,7 +59,7 @@ pub fn backend_from_env() -> Option<Backend> {
 }
 
 pub fn platform_from_id(id: &str) -> Platform {
-    [Platform::Lga1700Ddr4, Platform::Lga1700Ddr5, Platform::Lga1851, Platform::Am5]
+    [Platform::Z270Ddr4, Platform::Lga1700Ddr4, Platform::Lga1700Ddr5, Platform::Lga1851, Platform::Am5]
         .into_iter()
         .find(|p| p.id() == id)
         .unwrap_or(Platform::Unsupported)

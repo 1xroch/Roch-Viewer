@@ -206,7 +206,7 @@ pub fn read_row(backend: &Backend, row: &Row, channel: Option<Channel>) -> RowVa
 /// main window never read them, and polling them here every second cost a
 /// processor sample, the event log and the Super I/O for nothing.
 pub fn shown_in_main_window(row: &Row) -> bool {
-    !WINDOWED_TABS.contains(&row.tab.as_str())
+    !WINDOWED_TABS.contains(&row.tab.as_str()) || row.extra_bool("main_window_live")
 }
 
 /// How often values read in a long pass are handed to the window.

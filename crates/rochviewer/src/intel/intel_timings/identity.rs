@@ -45,7 +45,7 @@ pub const INTEL_CODE_NAMES: &[(u32, (&str, &str))] = &[
 
 // PCH LPC/eSPI controller device IDs at 00:1F.0. 0x7A04 is measured on this
 // board, where CPU-Z names it Z790. Unlisted parts print the device ID.
-pub const PCH_DEVICE_NAMES: &[(u16, &str)] = &[(0x7A04, "Z790")];
+pub const PCH_DEVICE_NAMES: &[(u16, &str)] = &[(0x7A04, "Z790"), (0xA2C5, "Z270")];
 
 // SMBIOS Type 17 memory types (SMBIOSMemoryType), which is where the DDR
 // generation is stated. WMI's own MemoryType field reads 0 on this board.
@@ -116,7 +116,7 @@ static LPCIO_NAME: Memo<Option<String>> = Memo::new();
 static MEMORY_TYPE: Memo<Option<String>> = Memo::new();
 static OS_NAME: Memo<Option<String>> = Memo::new();
 static WINDOWS_VERSION_VALUES: Memo<std::collections::BTreeMap<&'static str, RegValue>> = Memo::new();
-static CPU_NAME: Memo<String> = Memo::new();
+static CPU_NAME: Memo<Option<String>> = Memo::new();
 static CORE_TYPES: Memo<Option<String>> = Memo::new();
 static MOTHERBOARD_VERSION: Memo<Option<String>> = Memo::new();
 
@@ -183,9 +183,21 @@ pub fn get_cpu_package() -> Option<String> {
 /// Display CPUID family, model and stepping without a SKU lookup table.
 pub fn get_cpu_signature() -> Option<String> {
     let cpu = first("Win32_Processor")?;
-    let (family, model, stepping) =
-        system_identity::decode_wmi_processor_signature(cpu.text("ProcessorId").as_deref()).ok()?;
-    Some(format!("{family} / 0x{model:02X} / {stepping}"))
+    system_identity::decode_wmi_processor_signature(cpu.text("ProcessorId").as_deref()).ok().map(signature_text)
+}
+
+fn signature_text((family, model, stepping): (u32, u32, u32)) -> String {
+    format!("{family} / 0x{model:02X} / {stepping}")
+}
+
+pub(crate) fn native_cpu_signature() -> Option<String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::__cpuid;
+        (__cpuid(0).eax >= 1).then(|| signature_text(system_identity::decode_processor_signature(__cpuid(1).eax)))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
 }
 
 /// `(device id, revision)` for a PCI function, or `None`.
@@ -269,38 +281,52 @@ pub fn get_memory_type() -> Option<String> {
     })
 }
 
+fn format_cpu_name(mut name: String) -> String {
+    for mark in ["(R)", "(TM)", "Processor"] {
+        name = name.replace(mark, "");
+    }
+    // The original viewer's whitespace handling includes the ASCII separators.
+    name.split(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn native_cpu_name() -> Option<String> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::__cpuid;
+        if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+            return None;
+        }
+        let bytes: Vec<u8> = (0x8000_0002..=0x8000_0004)
+            .flat_map(|leaf| {
+                let word = __cpuid(leaf);
+                [word.eax, word.ebx, word.ecx, word.edx]
+            })
+            .flat_map(u32::to_le_bytes)
+            .take_while(|&byte| byte != 0)
+            .collect();
+        String::from_utf8(bytes).ok().map(format_cpu_name).filter(|name| !name.is_empty())
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
 // Identity, not telemetry. None of the four functions below can return a
 // different answer while the machine is running, and each costs a WMI query of
 // roughly a second. Uncached, is_arrow_lake_platform alone was called 26 times
 // while the table was being built, each time re-asking Windows for the CPU
 // name, which is most of what made starting the viewer take half a minute.
 pub fn get_cpu_name() -> String {
-    CPU_NAME.get_or_init(|| {
-        let name = first("Win32_Processor").and_then(|cpu| cpu.text("Name"));
-        match name {
-            Some(cpu_name) => {
-                // "Intel(R) Core(TM) i5-14600KF" is the registered form; the
-                // marks carry no information the reader wants and every other
-                // tool drops them. Collapsed afterwards so their removal
-                // leaves no double space.
-                let mut cpu_name = cpu_name;
-                for mark in ["(R)", "(TM)", "Processor"] {
-                    cpu_name = cpu_name.replace(mark, "");
-                }
-                // str.split() also splits on \x1c-\x1f, which Rust's
-                // whitespace does not include.
-                cpu_name
-                    .split(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
-                    .filter(|part| !part.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            }
-            None => {
-                eprintln!("Error retrieving CPU name: list index out of range");
-                "Error".into()
-            }
-        }
+    cpu_name_from_wmi().unwrap_or_else(|| {
+        eprintln!("Error retrieving CPU name: list index out of range");
+        "Error".into()
     })
+}
+
+pub(crate) fn cpu_name_from_wmi() -> Option<String> {
+    CPU_NAME.get_or_init(|| first("Win32_Processor").and_then(|cpu| cpu.text("Name")).map(format_cpu_name))
 }
 
 /// The installed memory, as the modules themselves report it.
@@ -359,12 +385,17 @@ pub fn get_cpu_cores_threads() -> String {
         eprintln!("Error retrieving CPU cores/threads: list index out of range");
         return "Unknown".into();
     };
-    let cores = cpu.get("NumberOfCores").filter(|v| truthy(v)).and_then(WmiValue::to_text);
-    let threads = cpu.get("NumberOfLogicalProcessors").filter(|v| truthy(v)).and_then(WmiValue::to_text);
-    match (cores, threads) {
-        (Some(cores), Some(threads)) => format!("{cores} / {threads}"),
-        _ => "Unknown".into(),
-    }
+    cpu_core_thread_counts(&cpu).unwrap_or_else(|| "Unknown".into())
+}
+
+pub(crate) fn cpu_cores_threads_from_wmi() -> Option<String> {
+    cpu_core_thread_counts(&first("Win32_Processor")?)
+}
+
+fn cpu_core_thread_counts(cpu: &WmiObject) -> Option<String> {
+    let cores = cpu.get("NumberOfCores").filter(|v| truthy(v)).and_then(WmiValue::to_text)?;
+    let threads = cpu.get("NumberOfLogicalProcessors").filter(|v| truthy(v)).and_then(WmiValue::to_text)?;
+    Some(format!("{cores} / {threads}"))
 }
 
 // GetLogicalProcessorInformationEx: one record per physical core, whose
@@ -467,6 +498,14 @@ pub fn core_types_text(cores: &[(u8, bool)]) -> Option<String> {
 /// The enabled P- and E-cores, from Windows' own processor records.
 pub fn get_core_types() -> Option<String> {
     CORE_TYPES.get_or_init(|| core_types_text(&processor_cores()))
+}
+
+/// Enabled physical cores and how many have a second logical processor.
+/// Only used on the two-way SMT desktop Skylake/Kaby Lake path.
+pub(crate) fn native_core_counts() -> Option<(usize, usize)> {
+    let cores = processor_cores();
+    let smt = cores.iter().filter(|(_, has_smt)| *has_smt).count();
+    (!cores.is_empty()).then_some((cores.len(), smt))
 }
 
 /// Board maker and product on one line -- "ASUSTeK COMPUTER INC. PRIME
@@ -854,6 +893,88 @@ pub fn get_os_edition() -> Option<String> {
 /// Windows feature update and full build, as a separate row.
 pub fn get_os_version() -> Option<String> {
     os_name_and_version().1
+}
+
+/// Windows edition and release information available without WMI.
+#[cfg(windows)]
+pub(crate) fn registry_windows_os() -> Option<(String, Option<String>)> {
+    use windows::Win32::System::SystemInformation::{
+        GetNativeSystemInfo, PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_ARM64,
+        PROCESSOR_ARCHITECTURE_INTEL, SYSTEM_INFO,
+    };
+
+    let mut info = SYSTEM_INFO::default();
+    // SAFETY: The native system information API fills this initialized output buffer.
+    let architecture = unsafe {
+        GetNativeSystemInfo(&mut info);
+        info.Anonymous.Anonymous.wProcessorArchitecture
+    };
+    let architecture = match architecture {
+        PROCESSOR_ARCHITECTURE_AMD64 => Some("x64"),
+        PROCESSOR_ARCHITECTURE_ARM64 => Some("ARM64"),
+        PROCESSOR_ARCHITECTURE_INTEL => Some("x86"),
+        _ => None,
+    };
+    windows_os_from_registry(&windows_version_values(), architecture)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn registry_windows_os() -> Option<(String, Option<String>)> {
+    None
+}
+
+#[cfg(windows)]
+fn windows_os_from_registry(
+    values: &std::collections::BTreeMap<&str, RegValue>, architecture: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let text = |key| match values.get(key)? {
+        RegValue::Text(value) => Some(trim_spaces(value)).filter(|value| !value.is_empty()),
+        _ => None,
+    };
+    let product = text("ProductName")?;
+    let build = text("CurrentBuildNumber").and_then(|text| text.parse::<u32>().ok()).filter(|&build| build > 0);
+    let mut edition = if build.is_some_and(|build| build >= 22_000) && text("InstallationType") == Some("Client") {
+        // Windows 11 can keep the Windows 10 marketing name in this key.
+        system_identity::os_caption_text(&product.replacen("Windows 10", "Windows 11", 1))
+    } else {
+        system_identity::os_caption_text(product)
+    };
+    if let Some(architecture) = architecture {
+        edition.push_str(&format!(" ({architecture})"));
+    }
+    let release = display_version_from(values.get("DisplayVersion").cloned(), || values.get("ReleaseId").cloned());
+    let build = build.map(|build| match update_revision_from(values.get("UBR").cloned()).filter(|&revision| revision >= 0) {
+        Some(revision) => format!("Build {build}.{revision}"),
+        None => format!("Build {build}"),
+    });
+    let version = match (release, build) {
+        (Some(release), Some(build)) => Some(format!("{release} {build}")),
+        (release, build) => release.or(build),
+    };
+    Some((edition, version))
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn registry_build_and_edition_handle_windows_client_and_server() {
+    let mut values = std::collections::BTreeMap::from([
+        ("ProductName", RegValue::Text("Windows 10 Pro".into())),
+        ("InstallationType", RegValue::Text("Client".into())),
+        ("CurrentBuildNumber", RegValue::Text("19045".into())),
+        ("DisplayVersion", RegValue::Text("22H2".into())),
+        ("UBR", RegValue::Int(6466)),
+    ]);
+    assert_eq!(windows_os_from_registry(&values, Some("x64")), Some((
+        "Microsoft Windows 10 Professional (x64)".into(), Some("22H2 Build 19045.6466".into()),
+    )));
+    values.insert("CurrentBuildNumber", RegValue::Text("26100".into()));
+    values.insert("DisplayVersion", RegValue::Text("24H2".into()));
+    assert_eq!(windows_os_from_registry(&values, Some("x64")), Some((
+        "Microsoft Windows 11 Professional (x64)".into(), Some("24H2 Build 26100.6466".into()),
+    )));
+    values.insert("ProductName", RegValue::Text("Windows Server 2025 Standard".into()));
+    values.insert("InstallationType", RegValue::Text("Server".into()));
+    assert_eq!(windows_os_from_registry(&values, None).unwrap().0, "Microsoft Windows Server 2025 Standard");
 }
 
 /// Release date of the installed display driver.

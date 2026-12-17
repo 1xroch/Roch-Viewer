@@ -40,6 +40,11 @@ pub fn load_timing_backend(platform: Platform) -> Backend {
             rows: crate::amd::profile::build_timings(),
             unavailable: EM_DASH,
         },
+        Platform::Z270Ddr4 => Backend {
+            platform,
+            rows: crate::intel::z270::build_timings(),
+            unavailable: NOT_AVAILABLE,
+        },
         Platform::Lga1700Ddr4 | Platform::Lga1700Ddr5 | Platform::Lga1851 => Backend {
             platform,
             rows: crate::intel::intel_timings::build_timings(platform),

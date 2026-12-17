@@ -88,7 +88,7 @@ pub const MIN_WINDOW_HEIGHT: f32 = 650.0;
 /// rather than reachable, so a tab only belongs on this list while its
 /// content clears the viewport. Every main tab fits at its requested height,
 /// including the tall Training table, so none gives up width to a scrollbar
-/// gutter.
+/// gutter at its standard size. Z270 detail tabs scroll if they overflow.
 #[allow(dead_code)]
 pub const UNSCROLLED_TABS: &[&str] = &["Summary", "System Info", "SPD", "Timings", "Training", "IMC", "RTL", "Voltages"];
 
@@ -135,6 +135,11 @@ pub const LGA1700_DDR5_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
     ("IMC", (700.0, 750.0)),
     ("RTL", (700.0, 750.0)),
     ("Voltages", (700.0, 750.0)),
+];
+
+const Z270_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
+    ("SPD", (780.0, 1850.0)),
+    ("RTL", (815.0, 654.0)),
 ];
 
 /// LGA1851, measured on the Z890 bench: the pages whose base size does not
@@ -203,6 +208,7 @@ pub const AM5_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
 /// sizes laid over it.
 pub fn tab_window_sizes(platform: Platform) -> Vec<(&'static str, (f32, f32))> {
     let overlay: &[(&str, (f32, f32))] = match platform {
+        Platform::Z270Ddr4 => Z270_TAB_WINDOW_SIZES,
         Platform::Lga1700Ddr5 => LGA1700_DDR5_TAB_WINDOW_SIZES,
         Platform::Lga1851 => LGA1851_TAB_WINDOW_SIZES,
         Platform::Am5 => AM5_TAB_WINDOW_SIZES,
@@ -502,6 +508,7 @@ impl TimingApp {
         }
         let saved = prefs.to_json();
         let summary_layout = prefs.summary_layouts.get(backend.platform.id()).cloned();
+        let fit_summary = summary_layout.is_some() || backend.platform == Platform::Z270Ddr4;
         TimingApp {
             backend,
             reader,
@@ -543,7 +550,7 @@ impl TimingApp {
             demo: (fixture::demo_steps(), std::time::Instant::now() + std::time::Duration::from_millis(1500)),
             save_due: None,
             saved,
-            fit_summary: summary_layout.is_some(),
+            fit_summary,
             summary_extra: Vec2::ZERO,
             detail_extra: BTreeMap::new(),
             summary_layout,
@@ -779,7 +786,7 @@ impl TimingApp {
         }
         // A row may carry `refresh`, which drops its cached reading; every
         // such row on the tab is refreshed and re-read each time the tab is
-        // opened. Rows without it -- and every Intel row -- are untouched.
+        // opened. Z270 rail comparisons share one refresh action.
         let reread = reread_rows(&self.backend.rows, &tab);
         if !reread.is_empty() {
             self.reader.reread(reread);
@@ -987,7 +994,10 @@ impl TimingApp {
 
     fn tab_body(&mut self, ui: &mut Ui, chrome: &Chrome) {
         let tab = self.current_tab().to_string();
-        let area = chrome.content(&tab);
+        let z270 = self.backend.platform == Platform::Z270Ddr4;
+        let extra_selector = z270 && matches!(tab.as_str(), "IMC" | "RTL" | "Voltages");
+        let mut area = chrome.content(&tab);
+        if extra_selector { area.max.y = chrome.selector().top() - 4.0 }
         if tab == "SPD" {
             spd_tab::show(ui, &mut self.spd, &self.palette, self.backend.platform, area);
             return;
@@ -997,6 +1007,7 @@ impl TimingApp {
             values: &self.reader.values,
             palette: &self.palette,
             selected: self.selected,
+            socket: if z270 { self.choices.socket(self.selected_choice.as_deref()) } else { None },
             channel_labels: &self.channel_labels,
         };
         if tab == "Summary" {
@@ -1021,11 +1032,13 @@ impl TimingApp {
             }
             summary::show(ui, &context, &self.summary, area);
         } else {
-            let needed = tabs::show_detail(ui, &context, &tab, area);
+            let needed = tabs::show_detail(ui, &context, &tab, area, || {
+                self.reader.reread(reread_rows(&self.backend.rows, &tab));
+            });
             // The window's width less the content's is the same on every tab.
             self.fit_detail(ui.ctx(), &tab, chrome.title_bar.width() - area.width() + needed);
         }
-        if MODULE_SELECTOR_TABS.contains(&tab.as_str()) {
+        if extra_selector || MODULE_SELECTOR_TABS.contains(&tab.as_str()) {
             self.module_selector(ui, chrome);
         }
     }
@@ -1180,6 +1193,14 @@ mod tests {
         assert_eq!(window_size_for_tab(Platform::Lga1700Ddr4, "Summary", None), (775.0, 775.0));
         assert_eq!(window_size_for_tab(Platform::Am5, "Timings", None), (750.0, 650.0));
         assert_eq!(window_size_for_tab(Platform::Lga1700Ddr5, "Training", None), (975.0, 950.0));
+        let spd_size = window_size_for_tab(Platform::Z270Ddr4, "SPD", None);
+        assert_eq!(spd_size, (780.0, 1850.0));
+        let spd_body = Chrome::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(spd_size.0, spd_size.1)), false).content("SPD");
+        let info_rows = super::super::layout::spd_tab_fields(Platform::Z270Ddr4).len().div_ceil(2) + 1;
+        let profile_rows = super::super::layout::spd_tab_profile_fields(Platform::Z270Ddr4).len() + 1;
+        let rows_height = (info_rows + profile_rows) as f32 * theme::ROW_HEIGHT;
+        let panels_height = rows_height + 4.0 * draw::PANEL_PADY + draw::PANEL_GAP;
+        assert!(spd_body.height() >= panels_height + SELECTOR_HEIGHT + 6.0);
         // An unknown tab takes the platform's Summary size.
         assert_eq!(window_size_for_tab(Platform::Am5, "Jedec", None), (700.0, 750.0));
     }

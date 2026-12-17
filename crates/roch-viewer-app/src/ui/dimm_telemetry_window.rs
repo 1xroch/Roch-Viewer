@@ -52,10 +52,17 @@ pub const MILLIVOLT_KEYS: &[&str] = &["vdd", "vddq", "vpp", "vin_bulk", "vout_1v
 
 pub const COLUMNS: [&str; 5] = ["Parameter", "Current", "Min", "Max", "Average"];
 
-/// Counts rather than readings. A count since boot only climbs, so its
-/// maximum is its current value and its minimum and average say nothing:
-/// these show the count alone, and the other three cells stay empty.
-pub const COUNTER_ROWS: &[&str] = &["WHEA Errors"];
+/// Counts and categorical readings display only their latest value.
+const CURRENT_ONLY_ROWS: &[&str] = &[
+    "Thermal state",
+    "Rank 0 refresh code",
+    "Rank 1 refresh code",
+    "WHEA Errors",
+    "Performance State",
+    "Clock Event Reasons",
+    "Active Package Thermal Flags",
+    "Recorded Package Thermal Events",
+];
 
 /// Groups that belong below the per-DIMM panels rather than above them. The
 /// sensor tables exist before any DIMM has answered, so a group meant for
@@ -138,9 +145,9 @@ pub fn parse_reading(text: &str) -> (Option<f64>, String, usize) {
         }
     }
     let number: String = chars[start..end].iter().collect();
-    // The unit: what follows the leading run of [-\d.\s/] when the text
+    // The unit: what follows the leading run of [+-\d.\s/] when the text
     // opens with one.
-    let lead = chars.iter().take_while(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '-' | '.' | '/')).count();
+    let lead = chars.iter().take_while(|c| c.is_ascii_digit() || c.is_whitespace() || matches!(c, '+' | '-' | '.' | '/')).count();
     let mut unit = if lead > 0 { chars[lead..].iter().collect::<String>().trim().to_string() } else { String::new() };
     if unit.chars().any(|c| c.is_ascii_digit()) {
         // A second number followed: the unit is what trails the last one.
@@ -331,17 +338,40 @@ pub struct SensorReading {
     pub label: String,
     pub read: SensorRead,
     pub parent: Option<String>,
+    /// When present, derive this comparison from the group's DRAM sample.
+    pub dram_target_mv: Option<i64>,
 }
 
 pub type SensorGroup = (String, Vec<SensorReading>);
+
+fn dram_mv(text: &str) -> Option<i64> {
+    let volts = text.strip_suffix(" V")?.parse::<f64>().ok()?;
+    (0.90..=2.10).contains(&volts).then(|| (volts * 1000.0).round() as i64)
+}
+
+fn read_sensor(reading: &SensorReading) -> String {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (reading.read)()))
+        .unwrap_or_else(|_| "—".to_string())
+}
 
 /// Read every sensor row. Off the UI thread; touches nothing it draws.
 pub fn read_sensors(groups: &[SensorGroup]) -> Vec<(StatKey, String)> {
     let mut readings = Vec::new();
     for (title, group) in groups {
+        // The comparison may precede the rail in the row table. Capture
+        // the rail once, even if the read fails, and keep display order.
+        let dram = if group.iter().any(|r| r.dram_target_mv.is_some()) {
+            group.iter().find(|r| r.label == "DRAM").map(read_sensor)
+        } else {
+            None
+        };
         for reading in group {
-            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (reading.read)()))
-                .unwrap_or_else(|_| "—".to_string());
+            let text = match (reading.dram_target_mv, dram.as_deref()) {
+                (Some(target), Some(rail)) => dram_mv(rail)
+                    .map_or_else(|| "—".into(), |mv| format!("{:+} mV", mv - target)),
+                (None, Some(rail)) if reading.label == "DRAM" => rail.to_owned(),
+                _ => read_sensor(reading),
+            };
             readings.push((StatKey::sensor(title, &reading.label), text));
         }
     }
@@ -549,6 +579,29 @@ struct Panel {
     title: String,
     left: IdentityLines,
     right: IdentityLines,
+    dram_target_mv: Option<i64>,
+}
+
+fn ddr4_panels(modules: &[rochviewer::memory::spd_profiles::SpdRecord]) -> HashMap<String, Panel> {
+    modules.iter().filter_map(|module| {
+        let group = format!("DDR4 {}", module.text("controller_slot")?);
+        let slot = module.text("slot")?;
+        let line = |label: &str, key| {
+            let text = module.text(key).filter(|v| !v.is_empty()).unwrap_or_else(|| "—".into());
+            (label.to_owned(), text)
+        };
+        let panel = Panel {
+            title: format!("{group}  |  {slot}"),
+            dram_target_mv: module.text("firmware_target").and_then(|s| dram_mv(&s)),
+            left: vec![line("DRAM Manuf.", "dram_manufacturer"), line("DRAM Revision", "dram_revision"),
+                line("Ranks", "rank"), line("Organization", "organization"),
+                line("Firmware Target", "firmware_target"), line("Min / Max", "firmware_min_max")],
+            right: vec![line("Part Number", "part_number"), line("Module Manuf.", "module_manufacturer"),
+                line("Module Size", "capacity"), line("Thermal Sensor", "thermal_sensor"),
+                line("Shared Snapshot", "shared_dram_snapshot"), line("Snapshot − Target", "shared_vs_target")],
+        };
+        Some((group, panel))
+    }).collect()
 }
 
 /// One window, one panel per populated DIMM, polling while it is open.
@@ -578,6 +631,8 @@ pub struct DimmTelemetryWindow {
     /// borrows `&StatKey` without cloning keys on every frame.
     cells: HashMap<StatKey, [String; 4]>,
     panels: Vec<Panel>,
+    pub(super) ddr4_source: Option<super::popouts::SpdSource>,
+    ddr4_panels: HashMap<String, Panel>,
     panels_built: bool,
     /// Which parents are currently open. Children keep polling while folded
     /// away, so their minimum and maximum cover the whole run rather than
@@ -615,7 +670,7 @@ impl DimmTelemetryWindow {
         for (title, group) in &sensor_groups {
             for reading in group {
                 let key = StatKey::sensor(title, &reading.label);
-                cells.insert(key.clone(), empty_cells(COUNTER_ROWS.contains(&key.label())));
+                cells.insert(key.clone(), empty_cells(CURRENT_ONLY_ROWS.contains(&key.label())));
                 if reveal_on_read.contains(&key) {
                     pending.insert(key);
                 }
@@ -650,6 +705,8 @@ impl DimmTelemetryWindow {
             stats: HashMap::new(),
             cells,
             panels: Vec::new(),
+            ddr4_source: None,
+            ddr4_panels: HashMap::new(),
             panels_built: false,
             expanded: HashMap::new(),
             auto_open,
@@ -702,7 +759,17 @@ impl DimmTelemetryWindow {
             if self.pending.contains(&key) && !matches!(text.trim(), "" | "\u{2014}" | "N/A") {
                 self.reveal_row(&key);
             }
+            if CURRENT_ONLY_ROWS.contains(&key.label()) {
+                self.cells.insert(key, [text, String::new(), String::new(), String::new()]);
+                continue;
+            }
             let (value, unit, decimals) = parse_reading(&text);
+            // A missed sample carries no unit or precision. Keep the last
+            // formatted statistics until the sensor supplies another value.
+            if value.is_none() {
+                self.cells.entry(key).or_insert_with(|| empty_cells(false))[0] = text;
+                continue;
+            }
             let statistic = self.stats.entry(key.clone()).or_default();
             // A fast-sampled row is already being fed, five times a second.
             // Adding here as well would weight this one sample like five and
@@ -711,18 +778,29 @@ impl DimmTelemetryWindow {
                 statistic.add(value);
             }
             let tracked = [statistic.minimum, statistic.maximum, statistic.average()];
-            let is_counter = COUNTER_ROWS.contains(&key.label());
-            let row = self.cells.entry(key).or_insert_with(|| empty_cells(is_counter));
+            let row = self.cells.entry(key).or_insert_with(|| empty_cells(false));
             row[0] = text;
-            if is_counter {
-                for cell in &mut row[1..] {
-                    cell.clear();
-                }
-                continue;
-            }
             for (cell, value) in row[1..].iter_mut().zip(tracked) {
                 *cell = format_value(value, &unit, decimals);
             }
+        }
+        self.update_ddr4_deltas();
+    }
+
+    // A verified slot has a fixed firmware target. Translate the existing
+    // board history so late SPD identification includes the earlier ticks.
+    fn update_ddr4_deltas(&mut self) {
+        if self.ddr4_panels.is_empty() { return }
+        let rail = StatKey::sensor("Voltages", "DRAM");
+        let Some(history) = self.stats.get(&rail) else { return };
+        let current = self.cell(&rail, 1).and_then(dram_mv);
+        let past = [history.minimum, history.maximum, history.average()];
+        for (title, panel) in &self.ddr4_panels {
+            let Some(target) = panel.dram_target_mv else { continue };
+            let key = StatKey::sensor(title, "Shared rail − target");
+            let delta = |mv: Option<i64>| mv.map_or_else(|| "—".into(), |v| format!("{:+} mV", v - target));
+            let [min, max, avg] = past.map(|volts| delta(volts.map(|v| (v * 1000.0).round() as i64)));
+            self.cells.insert(key, [delta(current), min, max, avg]);
         }
     }
 
@@ -740,7 +818,7 @@ impl DimmTelemetryWindow {
         for (index, entry) in entries.iter().enumerate() {
             let module = module_for(entry, modules);
             let (left, right) = panel_identity(entry, module);
-            self.panels.push(Panel { title: panel_title(index, entry, module), left, right });
+            self.panels.push(Panel { title: panel_title(index, entry, module), left, right, dram_target_mv: None });
             for (key, ..) in PARAMETERS {
                 self.cells.insert(StatKey::Dimm(index, key), empty_cells(false));
             }
@@ -799,7 +877,7 @@ impl DimmTelemetryWindow {
         self.started_at = None;
         self.elapsed = 0.0;
         for (key, row) in &mut self.cells {
-            *row = empty_cells(COUNTER_ROWS.contains(&key.label()));
+            *row = empty_cells(CURRENT_ONLY_ROWS.contains(&key.label()));
         }
     }
 
@@ -871,6 +949,11 @@ impl DimmTelemetryWindow {
     }
 
     fn body(&mut self, ui: &mut Ui, style: &PopoutStyle) {
+        if let Some(source) = &self.ddr4_source && source.status().1 {
+            self.ddr4_panels = ddr4_panels(&source.snapshot().0);
+            self.update_ddr4_deltas();
+            self.ddr4_source = None;
+        }
         style.apply_scrollbar(ui);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -905,11 +988,13 @@ impl DimmTelemetryWindow {
             .collect();
         // A table whose every row is still waiting for a reading is not
         // drawn at all.
-        if !records.is_empty() && records.iter().all(|r| r.pending) {
+        let rail = StatKey::sensor("Voltages", "DRAM");
+        let shared = self.ddr4_panels.contains_key(title) && self.stats.contains_key(&rail);
+        if !shared && !records.is_empty() && records.iter().all(|r| r.pending) {
             return;
         }
         let stripes = restripe(&records, &self.expanded, Some(self.palette.band));
-        let lines: Vec<TableLine> = readings
+        let mut lines: Vec<TableLine> = readings
             .iter()
             .zip(stripes)
             .map(|(reading, stripe)| {
@@ -929,8 +1014,27 @@ impl DimmTelemetryWindow {
                 }
             })
             .collect();
-        let heading = title.to_uppercase();
-        if let Some(toggled) = draw_table(ui, style, &self.palette, width, Some(&heading), &lines, &self.cells) {
+        let heading = if let Some(panel) = self.ddr4_panels.get(title) {
+            if shared {
+                let visible = lines.iter().filter(|line| line.stripe != Stripe::Hidden).count();
+                lines.push(TableLine {
+                    name: "Shared DRAM rail".into(), key: rail, toggle: None,
+                    stripe: Stripe::Shown(band(Some(self.palette.band), visible)),
+                });
+                if panel.dram_target_mv.is_some() {
+                    let name = "Shared rail − target";
+                    lines.push(TableLine {
+                        name: name.into(), key: StatKey::sensor(title, name), toggle: None,
+                        stripe: Stripe::Shown(band(Some(self.palette.band), visible + 1)),
+                    });
+                }
+            }
+            self.draw_identity(ui, style, width, panel);
+            None
+        } else {
+            Some(title.to_uppercase())
+        };
+        if let Some(toggled) = draw_table(ui, style, &self.palette, width, heading.as_deref(), &lines, &self.cells) {
             let open = self.expanded.entry(toggled).or_insert(false);
             *open = !*open;
             ui.ctx().request_repaint();
@@ -938,9 +1042,8 @@ impl DimmTelemetryWindow {
         ui.add_space(TABLE_GAP);
     }
 
-    fn dimm_panel(&mut self, ui: &mut Ui, style: &PopoutStyle, width: f32, index: usize) {
+    fn draw_identity(&self, ui: &mut Ui, style: &PopoutStyle, width: f32, panel: &Panel) {
         let palette = self.palette;
-        let panel = &self.panels[index];
         heading_line(ui, style, &palette, width, &panel.title);
 
         // The identity block: two label/value pairs to a line, the labels in
@@ -970,7 +1073,11 @@ impl DimmTelemetryWindow {
             }
         }
         ui.add_space(4.0);
+    }
 
+    fn dimm_panel(&mut self, ui: &mut Ui, style: &PopoutStyle, width: f32, index: usize) {
+        let palette = self.palette;
+        self.draw_identity(ui, style, width, &self.panels[index]);
         // Banded through the same rule the sensor tables use. Nothing here
         // folds away, so every row is visible and the stripes run in order.
         let records = vec![Record { parent: None, pending: false }; PARAMETERS.len()];
@@ -1084,7 +1191,7 @@ fn draw_table(
     // what is left, or the widest cell when one needs more ("38.7 / 300.0 W").
     let widest = lines
         .iter()
-        .filter(|l| l.stripe != Stripe::Hidden)
+        .filter(|l| l.stripe != Stripe::Hidden && !CURRENT_ONLY_ROWS.contains(&l.key.label()))
         .flat_map(|l| {
             let row = cells.get(&l.key);
             (0..4).map(move |i| row.map_or("—", |r| r[i].as_str()))
@@ -1121,6 +1228,19 @@ fn draw_table(
             }
         }
         let row = cells.get(&line.key);
+        if CURRENT_ONLY_ROWS.contains(&line.key.label()) {
+            let text = row.map(|r| r[0].as_str()).unwrap_or("—");
+            let left = (rect.left() + col0 + CELL_PAD).min(rect.right());
+            let value_rect = Rect::from_min_max(pos2(left, rect.top()), rect.right_bottom());
+            let text_rect = ui.painter().with_clip_rect(value_rect).text(
+                pos2(left, y), egui::Align2::LEFT_CENTER, text, style.font.clone(), palette.value,
+            );
+            if text_rect.right() > value_rect.right() {
+                ui.interact(value_rect, ui.scope_id().with(("current_value", &line.key)), Sense::hover())
+                    .on_hover_text(text);
+            }
+            continue;
+        }
         for c in 1..COLUMNS.len() {
             let text = row.map_or("—", |r| r[c - 1].as_str());
             if !text.is_empty() {
@@ -1171,7 +1291,7 @@ mod tests {
     }
 
     fn reading(label: &str, text: &'static str) -> SensorReading {
-        SensorReading { label: label.into(), read: Arc::new(move || text.to_string()), parent: None }
+        SensorReading { label: label.into(), read: Arc::new(move || text.to_string()), parent: None, dram_target_mv: None }
     }
 
     // -- parse_reading ------------------------------------------------------
@@ -1181,6 +1301,8 @@ mod tests {
         assert_eq!(parse_reading("1.244 V"), (Some(1.244), "V".into(), 3));
         assert_eq!(parse_reading("42.1 °C"), (Some(42.1), "°C".into(), 1));
         assert_eq!(parse_reading("2.00 x"), (Some(2.0), "x".into(), 2));
+        assert_eq!(parse_reading("625.00 pJ/B"), (Some(625.0), "pJ/B".into(), 2));
+        assert_eq!(parse_reading("15.20 MCAS/s"), (Some(15.2), "MCAS/s".into(), 2));
     }
 
     #[test]
@@ -1205,6 +1327,8 @@ mod tests {
     #[test]
     fn a_negative_reading_is_a_number() {
         assert_eq!(parse_reading("-0.5 V"), (Some(-0.5), "V".into(), 1));
+        assert_eq!(parse_reading("+16 mV"), (Some(16.0), "mV".into(), 0));
+        assert_eq!(parse_reading("-16 mV"), (Some(-16.0), "mV".into(), 0));
     }
 
     // -- Statistic ----------------------------------------------------------
@@ -1263,6 +1387,111 @@ mod tests {
     }
 
     // -- panels -------------------------------------------------------------
+
+    #[test]
+    fn ddr4_shared_rail_uses_one_read_and_keeps_history_for_late_slots() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let mut rail = reading("DRAM", "");
+        rail.read = Arc::new(move || ["1.184 V", "1.216 V", "—", "1.200 V"][count.fetch_add(1, Ordering::Relaxed)].into());
+        let mut comparison = reading("Shared DRAM vs Configured", "stale");
+        comparison.dram_target_mv = Some(1200);
+        let groups = vec![("Voltages".to_owned(), vec![comparison, rail])];
+        let mut window = window_with(groups.clone(), HashSet::new());
+        let first = read_sensors(&groups);
+        assert_eq!(first[0].1, "-16 mV");
+        window.apply_sensors(first);
+        window.apply_sensors(read_sensors(&groups));
+        let modules = [("ChA DIMM 1", "A2", "1.200 V"), ("ChB DIMM 1", "B2", "1.350 V")].map(|(group, slot, target)| {
+            let mut module = rochviewer::memory::spd_profiles::SpdRecord::default();
+            module.set("controller_slot", group);
+            module.set("slot", slot);
+            module.set("firmware_target", target);
+            module
+        });
+        window.ddr4_panels = ddr4_panels(&modules);
+        window.update_ddr4_deltas();
+        let [a, b] = ["DDR4 ChA DIMM 1", "DDR4 ChB DIMM 1"].map(|group| StatKey::sensor(group, "Shared rail − target"));
+        let cells = |w: &DimmTelemetryWindow, key: &StatKey| [1, 2, 3, 4].map(|n| w.cell(key, n).unwrap().to_owned());
+        assert_eq!(cells(&window, &a), ["+16 mV", "-16 mV", "+16 mV", "+0 mV"]);
+        assert_eq!(cells(&window, &b), ["-134 mV", "-166 mV", "-134 mV", "-150 mV"]);
+        let missed = read_sensors(&groups);
+        assert_eq!(missed[0].1, "—");
+        window.apply_sensors(missed);
+        assert_eq!(cells(&window, &a), ["—", "-16 mV", "+16 mV", "+0 mV"]);
+        window.reset_statistics();
+        assert_eq!(cells(&window, &b), ["—"; 4]);
+        window.apply_sensors(read_sensors(&groups));
+        assert_eq!(cells(&window, &b), ["-150 mV"; 4]);
+        assert_eq!(reads.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn ddr4_identity_requires_a_verified_controller_slot_and_separates_matching_parts() {
+        let mut a = rochviewer::memory::spd_profiles::SpdRecord::default();
+        a.set("slot", "A2");
+        a.set("part_number", "Same kit");
+        a.set("module_manufacturer", "Module maker");
+        a.set("dram_manufacturer", "Chip maker");
+        a.set("dram_revision", "0x42");
+        assert!(ddr4_panels(&[a.clone()]).is_empty());
+        a.set("controller_slot", "ChA DIMM 1");
+        a.set("firmware_target", "1.200 V");
+        a.set("shared_dram_snapshot", "1.184 V");
+        a.set("shared_vs_target", "-16 mV");
+        let mut b = a.clone();
+        b.set("slot", "B1");
+        b.set("controller_slot", "ChB DIMM 0");
+        let panels = ddr4_panels(&[b, a]);
+        assert_eq!(panels.len(), 2);
+        let panel = &panels["DDR4 ChA DIMM 1"];
+        assert_eq!(panel.title, "DDR4 ChA DIMM 1  |  A2");
+        assert_eq!(panel.left[0].1, "Chip maker");
+        assert_eq!(panel.left[1], ("DRAM Revision".into(), "0x42".into()));
+        assert_eq!(panel.right[1].1, "Module maker");
+        assert_eq!(panel.left[4].1, "1.200 V");
+        assert_eq!(panel.right[4].1, "1.184 V");
+        assert_eq!(panel.right[5].1, "-16 mV");
+        assert_eq!(panel.left.len(), panel.right.len());
+        assert_eq!(panels["DDR4 ChB DIMM 0"].title, "DDR4 ChB DIMM 0  |  B1");
+    }
+
+    #[test]
+    #[ignore = "needs Z270 hardware with readable SPD and verified slots"]
+    fn live_z270_module_identity_uses_the_shared_spd_snapshot() {
+        use super::super::popouts::{SpdSource, sensor_groups, sensor_reveal_keys, backend_row_read};
+        let backend = Arc::new(rochviewer::timings::load_active_backend());
+        if backend.platform != rochviewer::platform_profiles::Platform::Z270Ddr4 { return }
+        let source = SpdSource::default();
+        let (done, wait) = std::sync::mpsc::channel();
+        source.load_async(backend.clone(), move || { let _ = done.send(()); });
+        wait.recv_timeout(Duration::from_secs(45)).unwrap();
+        let groups = sensor_groups(&backend, backend_row_read(&backend));
+        let mut window = window_with(groups, sensor_reveal_keys(&backend.rows));
+        window.ddr4_source = Some(source);
+        let rails: Vec<_> = window.sensor_groups.iter().filter(|(title, _)| title == "Voltages").cloned().collect();
+        for _ in 0..3 {
+            window.apply_sensors(read_sensors(&rails));
+        }
+        let style = PopoutStyle::new(&window.palette);
+        super::super::ui_tests::with_ui(|ui| window.body(ui, &style));
+        assert!(!window.ddr4_panels.is_empty());
+        for (group, panel) in &window.ddr4_panels {
+            assert!(window.sensor_groups.iter().any(|(title, _)| title == group));
+            let rail = StatKey::sensor("Voltages", "DRAM");
+            let delta = StatKey::sensor(group, "Shared rail − target");
+            let target = panel.dram_target_mv.unwrap();
+            assert_eq!(window.statistic(&rail).unwrap().count, 3);
+            for (column, heading) in COLUMNS.iter().enumerate().skip(1) {
+                let sample = window.cell(&rail, column).unwrap();
+                let diff = window.cell(&delta, column).unwrap();
+                println!("Live DDR4 rail {group} {heading} {sample} {diff}");
+                assert_eq!(diff, format!("{:+} mV", dram_mv(sample).unwrap() - target));
+            }
+            println!("Verified DDR4 panel {} {:?} {:?}", panel.title, panel.left, panel.right);
+        }
+    }
 
     #[test]
     fn four_modules_are_four_panels_of_their_own() {
@@ -1367,7 +1596,7 @@ mod tests {
         assert_eq!(right["Part Number"], "—");
     }
 
-    // -- counter rows ---------------------------------------------------------
+    // -- current-only rows ----------------------------------------------------
 
     fn apply(label: &str, texts: &[&str]) -> HashMap<usize, String> {
         let key = StatKey::sensor("Errors", label);
@@ -1380,11 +1609,31 @@ mod tests {
 
     #[test]
     fn whea_shows_its_count_alone() {
-        assert!(COUNTER_ROWS.contains(&"WHEA Errors"));
         let shown = apply("WHEA Errors", &["0", "1"]);
         let expected: HashMap<usize, String> =
             [(1, "1"), (2, ""), (3, ""), (4, "")].into_iter().map(|(c, t)| (c, t.to_string())).collect();
         assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn categorical_gpu_rows_keep_the_live_text_without_statistics() {
+        for (label, readings) in [
+            ("Performance State", ["P8", "P1"]),
+            ("Clock Event Reasons", ["None", "Hardware slowdown, Other (0x800)"]),
+            ("Recorded Package Thermal Events", ["None", "Threshold 1"]),
+        ] {
+            let shown = apply(label, &readings);
+            assert_eq!(shown[&1], readings[1]);
+            assert!((2..5).all(|c| shown[&c].is_empty()));
+        }
+    }
+
+    #[test]
+    fn rank_refresh_estimates_keep_units_and_ignore_missing_samples() {
+        let shown = apply("Rank 0 tREFI estimate", &["7.800 µs", "—", "3.900 µs"]);
+        assert_eq!(shown[&2], "3.900 µs");
+        assert_eq!(shown[&3], "7.800 µs");
+        assert_eq!(shown[&4], "5.850 µs");
     }
 
     #[test]
@@ -1572,7 +1821,7 @@ mod tests {
             ("Clocks".to_string(), vec![reading("Bus Clock", "100 MHz")]),
             (
                 "Voltages".to_string(),
-                vec![SensorReading { label: "VDDCR_VDD".into(), read: Arc::new(|| panic!("OSError")), parent: None }],
+                vec![SensorReading { label: "VDDCR_VDD".into(), read: Arc::new(|| panic!("OSError")), parent: None, dram_target_mv: None }],
             ),
         ];
         assert_eq!(

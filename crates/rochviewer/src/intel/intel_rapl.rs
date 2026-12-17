@@ -49,7 +49,9 @@ pub const RAPL_POWER_UNIT: u64 = 0x5938;
 /// 9.6 W at idle and 10.3 W loaded, against HWiNFO's System Agent 8.9 W plus
 /// Rest-of-Chip 0.4 W. A mis-assigned counter would not hold that difference
 /// across a 4x swing in draw.
-pub const ENERGY_STATUS: &[(&str, u64)] = &[("package", 0x593C), ("cores", 0x5928)];
+pub const PACKAGE_ENERGY: u64 = 0x593C;
+pub const CORE_ENERGY: u64 = 0x5928;
+pub const ENERGY_STATUS: &[(&str, u64)] = &[("package", PACKAGE_ENERGY), ("cores", CORE_ENERGY)];
 
 // A rate outside this band is a failed read or a counter that wrapped more
 // than once, not a package draw. Desktop parts do not sustain a kilowatt.
@@ -61,8 +63,8 @@ pub const POWER_MAX_W: f64 = 1000.0;
 /// stale baseline would give one confident, wrong reading on the way back.
 pub const MAX_SAMPLE_AGE_S: f64 = 30.0;
 
-/// domain -> (raw counter, timestamp) from the previous read.
-static LAST: MemoMap<&'static str, (u32, f64)> = MemoMap::new();
+/// (controller base, domain) -> (raw counter, timestamp) from the previous read.
+static LAST: MemoMap<(u64, &'static str), (u32, f64)> = MemoMap::new();
 
 /// The RAPL units, each as the size of one count.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +84,12 @@ pub fn decode_units(raw: u32) -> RaplUnits {
         energy: 1.0 / (1u64 << ((raw >> 8) & 0x1F)) as f64,
         time: 1.0 / (1u64 << ((raw >> 16) & 0x0F)) as f64,
     }
+}
+
+pub(crate) fn read_units_at(base: u64) -> Option<RaplUnits> {
+    read_dword(base + RAPL_POWER_UNIT)
+        .filter(|&value| value != 0 && value != u32::MAX)
+        .map(decode_units)
 }
 
 /// Watts between two samples of a free-running 32-bit counter.
@@ -113,31 +121,26 @@ fn monotonic() -> f64 {
 /// baseline, not a rate. The row shows nothing for one tick rather than
 /// showing a total dressed up as a power.
 pub fn read_power(domain: &str) -> Option<f64> {
-    read_power_with_clock(domain, monotonic)
+    read_power_at_with_clock(MCHBAR, domain, monotonic)
 }
 
-/// [`read_power`] on a given clock, which is read after the registers.
-fn read_power_with_clock(domain: &str, clock: impl Fn() -> f64) -> Option<f64> {
+/// [`read_power`] at a validated controller base, timed after the register reads.
+fn read_power_at_with_clock(base: u64, domain: &str, clock: impl Fn() -> f64) -> Option<f64> {
     let &(domain, offset) = ENERGY_STATUS.iter().find(|(name, _)| *name == domain)?;
-    let units = read_dword(MCHBAR + RAPL_POWER_UNIT);
-    let current = read_dword(MCHBAR + offset);
-    let (Some(units), Some(current)) = (units, current) else {
-        return None;
-    };
-    if units == 0x0000_0000 || units == 0xFFFF_FFFF {
-        return None;
-    }
+    let units = read_units_at(base)?;
+    let current = read_dword(base + offset)?;
 
     let now = clock();
-    let previous = LAST.get(&domain);
-    LAST.insert(domain, (current, now));
+    let key = (base, domain);
+    let previous = LAST.get(&key);
+    LAST.insert(key, (current, now));
     let (last_raw, last_time) = previous?;
     let elapsed = now - last_time;
     if elapsed <= 0.0 || elapsed > MAX_SAMPLE_AGE_S {
         return None;
     }
 
-    validate_power(energy_rate(last_raw, current, elapsed, decode_units(units).energy)?)
+    validate_power(energy_rate(last_raw, current, elapsed, units.energy)?)
 }
 
 /// Format one domain for a table row, or `None` when unavailable.
@@ -155,8 +158,30 @@ mod tests {
     const BENCH_UNITS: u32 = 0x000A_0E03;
     const ENERGY_UNIT: f64 = 1.0 / (1u64 << 14) as f64;
 
+    fn read_power_with_clock(domain: &str, clock: impl Fn() -> f64) -> Option<f64> {
+        read_power_at_with_clock(MCHBAR, domain, clock)
+    }
+
     fn offset(domain: &str) -> u64 {
         ENERGY_STATUS.iter().find(|(d, _)| *d == domain).unwrap().1
+    }
+
+    #[test]
+    fn controller_bases_keep_independent_energy_samples() {
+        let z270_base = 0xfed1_0000;
+        let package = offset("package");
+        let hardware = FakeHardware::new()
+            .with_dword(MCHBAR + RAPL_POWER_UNIT, BENCH_UNITS)
+            .with_dword(z270_base + RAPL_POWER_UNIT, BENCH_UNITS)
+            .with_dword(MCHBAR + package, 1000)
+            .with_dword(z270_base + package, 2000)
+            .install();
+        assert_eq!(read_power_with_clock("package", || 1.0), None);
+        assert_eq!(read_power_at_with_clock(z270_base, "package", || 2.0), None);
+        hardware.set_dword(MCHBAR + package, 1000 + 16_384);
+        hardware.set_dword(z270_base + package, 2000 + 2 * 16_384);
+        assert_eq!(read_power_with_clock("package", || 2.0), Some(1.0));
+        assert_eq!(read_power_at_with_clock(z270_base, "package", || 3.0), Some(2.0));
     }
 
     fn assert_close(actual: f64, expected: f64, places: i32) {

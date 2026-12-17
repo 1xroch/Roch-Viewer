@@ -692,14 +692,7 @@ impl Build {
                 .s("Column", "Left")
                 .s("read_type", "standard")
         };
-        let replacement_rows = vec![
-            odtl_row("ODTL WR ON", "write_on"),
-            odtl_row("ODTL WR OFF", "write_off"),
-            odtl_row("ODTL WR NT ON", "write_on"),
-            odtl_row("ODTL WR NT OFF", "write_off"),
-            odtl_row("ODTL RD NT ON", "read_on"),
-            odtl_row("ODTL RD NT OFF", "read_off"),
-        ];
+        let replacement_rows = registers::DDR4_CONTROLLER_ODTL.map(|(name, kind)| odtl_row(name, kind));
         self.rows.splice(insert_at..insert_at, replacement_rows);
     }
 

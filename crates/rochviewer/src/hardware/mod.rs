@@ -12,8 +12,7 @@
 //!
 //! There is deliberately no general write API. The writes that exist are the
 //! port selectors the transports need (CF8, SMBus host registers, Super I/O
-//! index ports) and `set_phys_long` for the SMU mailbox, exactly as the Python
-//! had them.
+//! index ports) and `set_phys_long` for mailbox transactions.
 
 pub mod driver_path;
 #[cfg(windows)]
@@ -93,8 +92,7 @@ pub trait Hardware: Send + Sync {
     fn read_phys(&self, address: u64, size: usize) -> HwResult<Vec<u8>>;
     /// inpoutx64 `GetPhysLong`: one 32-bit physical read.
     fn get_phys_long(&self, address: u64) -> HwResult<u32>;
-    /// inpoutx64 `SetPhysLong`: one 32-bit physical write. Used only for the
-    /// SMU mailbox registers, as the Python did.
+    /// inpoutx64 `SetPhysLong`: one 32-bit physical write for mailbox access.
     fn set_phys_long(&self, address: u64, value: u32) -> HwResult<()>;
     fn inb(&self, port: u16) -> HwResult<u8>;
     fn outb(&self, port: u16, value: u8) -> HwResult<()>;

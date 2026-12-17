@@ -117,8 +117,7 @@ pub type PciLocation = (u8, u8, u8);
 
 /// The version key's values, read in one open. None of them can change.
 ///
-/// Keyed by value name ("UBR", "DisplayVersion", "ReleaseId"); a value the
-/// key does not hold is absent, and an unreadable key is an empty map.
+/// A value the key does not hold is absent, and an unreadable key is an empty map.
 #[cfg(windows)]
 pub fn windows_version_values() -> BTreeMap<&'static str, RegValue> {
     let mut found = BTreeMap::new();
@@ -126,7 +125,7 @@ pub fn windows_version_values() -> BTreeMap<&'static str, RegValue> {
         Ok(key) => key,
         Err(_) => return BTreeMap::new(),
     };
-    for name in ["UBR", "DisplayVersion", "ReleaseId"] {
+    for name in ["UBR", "DisplayVersion", "ReleaseId", "ProductName", "CurrentBuildNumber", "InstallationType"] {
         if let Ok(value) = key.query_value(name) {
             found.insert(name, value);
         }
@@ -363,6 +362,21 @@ pub fn find_display_path_for(
     bus: u8,
     depth: u32,
 ) -> Option<Vec<PciLocation>> {
+    find_display_path_matching(vendor_id, device_id, None, bus, depth)
+}
+
+/// Find the bridge path to a display adapter whose PCI location is known.
+pub(crate) fn find_display_path_at(vendor_id: u16, location: PciLocation) -> Option<Vec<PciLocation>> {
+    find_display_path_matching(vendor_id, None, Some(location), 0, 0)
+}
+
+fn find_display_path_matching(
+    vendor_id: u16,
+    device_id: Option<u16>,
+    target: Option<PciLocation>,
+    bus: u8,
+    depth: u32,
+) -> Option<Vec<PciLocation>> {
     if depth > 6 {
         return None;
     }
@@ -376,6 +390,7 @@ pub fn find_display_path_for(
             if (classcode >> 8) == PCI_CLASS_DISPLAY
                 && (identity & 0xFFFF) == vendor_id as u32
                 && device_id.is_none_or(|wanted| (identity >> 16) as u16 == wanted)
+                && target.is_none_or(|location| location == (bus, device, function))
             {
                 return Some(vec![(bus, device, function)]);
             }
@@ -383,10 +398,13 @@ pub fn find_display_path_for(
             let header_byte = (header_dword.unwrap_or(0) >> 16) & 0xFF;
             let header = header_byte & 0x7F;
             if header == PCI_HEADER_BRIDGE {
-                let secondary = ((pci_config_dword(device, function, 0x18, bus).unwrap_or(0) >> 8)
-                    & 0xFF) as u8;
-                if secondary != 0 && secondary != bus {
-                    if let Some(found) = find_display_path_for(vendor_id, device_id, secondary, depth + 1) {
+                let buses = pci_config_dword(device, function, 0x18, bus).unwrap_or(0);
+                let secondary = (buses >> 8) as u8;
+                let in_range = target.is_none_or(|(target_bus, _, _)| {
+                    buses as u8 == bus && (secondary..=(buses >> 16) as u8).contains(&target_bus)
+                });
+                if in_range && secondary != 0 && secondary != bus {
+                    if let Some(found) = find_display_path_matching(vendor_id, device_id, target, secondary, depth + 1) {
                         let mut path = vec![(bus, device, function)];
                         path.extend(found);
                         return Some(path);
@@ -457,6 +475,9 @@ pub fn pcie_link(path: Option<&[PciLocation]>) -> Option<PcieLink> {
     let (Some(root_link), Some(status), Some(below_link)) = (root_link, status, below_link) else {
         return None;
     };
+    if [root_link, status, below_link].contains(&u32::MAX) {
+        return None;
+    }
     let status = status >> 16;
     let link = PcieLink {
         max_gen: (root_link & 0xF).min(below_link & 0xF),
@@ -478,25 +499,71 @@ pub fn pcie_link(path: Option<&[PciLocation]>) -> Option<PcieLink> {
 /// configuration space. A card without the capability returns `None`, which
 /// is not the same as a card that has it and is set to the 256 MB default.
 pub fn resizable_bar_megabytes(location: Option<PciLocation>) -> Option<u64> {
-    let (bus, device, function) = location?;
+    let location @ (bus, device, function) = location?;
+    let offset = pci_extended_capability(location, RESIZABLE_BAR_CAPABILITY)?;
+    let control = pci_config_dword(device, function, offset + 0x08, bus)?;
+    (control != u32::MAX).then(|| 1u64 << ((control >> 8) & 0x3f))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ResizableBarSizes {
+    pub current_mib: u64,
+    pub maximum_mib: u64,
+}
+
+/// Read the current and largest advertised sizes for a particular PCI BAR.
+pub(crate) fn resizable_bar_sizes(location: PciLocation, bar: u32) -> Option<ResizableBarSizes> {
+    let offset = pci_extended_capability(location, RESIZABLE_BAR_CAPABILITY)?;
+    let (bus, device, function) = location;
+    let read = |offset| pci_config_dword(device, function, offset, bus).filter(|&word| word != u32::MAX);
+    let next = read(offset)? >> 20;
+    let control = read(offset + 8)?;
+    let entries = (control >> 5) & 7;
+    let end = offset + 4 + entries * 8;
+    if !(1..=6).contains(&entries) || end > 0x1000 || (next > offset && end > next) {
+        return None;
+    }
+    let mut selected = None;
+    for entry in 0..entries {
+        let control = if entry == 0 { control } else { read(offset + 8 + entry * 8)? };
+        if control & 7 != bar {
+            continue;
+        }
+        if selected.is_some() {
+            return None;
+        }
+        let capability = read(offset + 4 + entry * 8)?;
+        // PCIe 4.0 §7.8.6 encodes 28 sizes here and 16 additional ones in control.
+        // Bit n advertises 2^n MiB regardless of the size currently selected.
+        let supported = u64::from(capability >> 4) | (u64::from(control >> 16) << 28);
+        let current = 1u64 << ((control >> 8) & 0x3f);
+        if supported & current == 0 {
+            return None;
+        }
+        selected = Some(ResizableBarSizes {
+            current_mib: current,
+            maximum_mib: 1u64 << supported.ilog2(),
+        });
+    }
+    selected
+}
+
+/// Find an advertised PCIe extended capability without reading its payload.
+pub(crate) fn pci_extended_capability(
+    (bus, device, function): PciLocation,
+    capability_id: u32,
+) -> Option<u32> {
     let mut offset = PCI_EXTENDED_CAPABILITIES;
     for _hop in 0..MAX_CAPABILITY_HOPS {
         let header = pci_config_dword(device, function, offset, bus)?;
-        if header == 0 || header == 0xFFFF_FFFF {
+        if header == 0 || header == u32::MAX {
             return None;
         }
-        if (header & 0xFFFF) == RESIZABLE_BAR_CAPABILITY {
-            let control = pci_config_dword(device, function, offset + 0x08, bus)?;
-            // All ones is a read that did not land -- a card that has gone
-            // away, a window that did not answer -- not a BAR. Decoded, it
-            // claimed 2^63 MB.
-            if control == 0xFFFF_FFFF {
-                return None;
-            }
-            return Some(1u64 << ((control >> 8) & 0x3F));
+        if header & 0xffff == capability_id {
+            return Some(offset);
         }
-        offset = (header >> 20) & 0xFFF;
-        if offset == 0 {
+        offset = header >> 20;
+        if offset < PCI_EXTENDED_CAPABILITIES || offset & 3 != 0 {
             return None;
         }
     }
@@ -528,6 +595,10 @@ pub fn decode_wmi_processor_signature(processor_id: Option<&str>) -> Result<(u32
     }
     let tail: String = chars[chars.len() - 8..].iter().collect();
     let eax = parse_int(&tail, 16).ok_or_else(|| "WMI ProcessorId is invalid".to_string())?;
+    Ok(decode_processor_signature(eax as u32))
+}
+
+pub(crate) fn decode_processor_signature(eax: u32) -> (u32, u32, u32) {
     let base_family = (eax >> 8) & 0xF;
     let extended_family = (eax >> 20) & 0xFF;
     let family = if base_family == 0xF { base_family + extended_family } else { base_family };
@@ -539,7 +610,7 @@ pub fn decode_wmi_processor_signature(processor_id: Option<&str>) -> Result<(u32
         base_model
     };
     let stepping = eax & 0x0F;
-    Ok((family as u32, model as u32, stepping as u32))
+    (family, model, stepping)
 }
 
 /// Decode displayed CPUID family/model from WMI ProcessorId leaf-1 EAX.
@@ -1162,6 +1233,34 @@ mod tests {
     }
 
     #[test]
+    fn rebar_sizes_use_the_matching_bar_and_bound_entries_to_the_capability() {
+        let mut registers = BTreeMap::from([
+            (0x100, (0x114 << 20) | (1 << 16) | RESIZABLE_BAR_CAPABILITY),
+            (0x104, 1 << 4),
+            (0x108, 2 << 5),
+            (0x10c, (1 << 18) | (1 << 12)),
+            (0x110, (1 << 16) | (8 << 8) | 1),
+        ]);
+        let sizes = |registers: &BTreeMap<u32, u32>| {
+            config_space(BTreeMap::from([(GPU, registers.clone())]));
+            let result = resizable_bar_sizes(GPU, 1);
+            set_thread_config_space(None);
+            result
+        };
+        assert_eq!(sizes(&registers), Some(ResizableBarSizes { current_mib: 256, maximum_mib: 1 << 28 }));
+
+        // A value advertised for a different BAR is insufficient.
+        registers.insert(0x110, 0);
+        assert_eq!(sizes(&registers), None);
+        // Unsupported size codes and entries spanning the next capability are skipped.
+        registers.insert(0x110, (7 << 8) | 1);
+        assert_eq!(sizes(&registers), None);
+        registers.insert(0x110, (8 << 8) | 1);
+        registers.insert(0x100, (0x10c << 20) | (1 << 16) | RESIZABLE_BAR_CAPABILITY);
+        assert_eq!(sizes(&registers), None);
+    }
+
+    #[test]
     fn the_walk_can_be_held_to_one_card() {
         // A Ryzen's integrated graphics reached ahead of a Radeon on bus 3:
         // asked for the Radeon, the walk must not stop at the iGPU.
@@ -1171,6 +1270,29 @@ mod tests {
         assert_eq!(find_display_path(0x1002, 0, 0), Some(vec![(0, 1, 0)]), "any AMD display function: the first");
         assert_eq!(find_display_path_for(0x1002, Some(0x7550), 0, 0), Some(vec![(0, 2, 1), (3, 0, 0)]));
         assert_eq!(find_display_path_for(0x1002, Some(0x744C), 0, 0), None);
+        set_thread_config_space(None);
+    }
+
+    #[test]
+    fn a_bridge_path_to_an_exact_location_keeps_identical_cards_separate() {
+        let display = BTreeMap::from([(0x00, 0x2d04_10de), (0x08, 0x0300_0000)]);
+        let bridge = |primary: u32, secondary: u32, subordinate: u32| BTreeMap::from([
+            (0x00, 0x1901_8086), (0x08, 0x0604_0000), (0x0c, 1 << 16),
+            (0x18, primary | (secondary << 8) | (subordinate << 16)),
+        ]);
+        let (upper, lower, intermediate) = ((0, 1, 0), (0, 1, 1), (2, 0, 0));
+        let (first, second) = ((1, 0, 0), (3, 0, 0));
+        // Function zero advertises the second root port on the same device.
+        let mut upper_port = bridge(0, 1, 1);
+        upper_port.insert(0x0c, 0x81 << 16);
+        config_space(BTreeMap::from([
+            (upper, upper_port), (lower, bridge(0, 2, 3)),
+            (intermediate, bridge(2, 3, 3)), (first, display.clone()), (second, display),
+        ]));
+        assert_eq!(find_display_path_at(0x10de, first), Some(vec![upper, first]));
+        assert_eq!(find_display_path_at(0x10de, second), Some(vec![lower, intermediate, second]));
+        assert_eq!(find_display_path_at(0x10de, (3, 0, 1)), None);
+        assert_eq!(find_display_path_at(0x1002, second), None);
         set_thread_config_space(None);
     }
 

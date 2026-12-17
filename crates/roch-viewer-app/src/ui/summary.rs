@@ -155,6 +155,44 @@ fn entry_lines(rows: &[Row], entries: &[SummaryEntry], labels: &BTreeMap<String,
     lines
 }
 
+// Keep the source in the label even if the user moves the row to a
+// different column in the layout editor. DIMM numbers follow Training.
+fn z270_signal_label(row: &Row) -> Option<String> {
+    let slot = || row.extra_int("dimm_slot").filter(|s| (0..=1).contains(s));
+    match (row.name.as_str(), row.extra_str("mr_source")) {
+        ("BIOS MR1 Init Reference RON", Some("bios")) => Some("RON (BIOS)".into()),
+        (_, Some("bios")) if row.label() == "MR1 RTT Nom" =>
+            Some(format!("RTT NOM D{} (BIOS)", slot()?)),
+        (name, Some("estimate")) if name.ends_with("MR5 RTT Park Estimate") =>
+            Some(format!("RTT PARK D{} (est.)", slot()?)),
+        (_, Some("retained")) if row.extra_bool("mr_word") =>
+            Some(format!("Last MR6 R{} B{}", row.extra_int("controller_rank")?, row.extra_int("phy_byte")?)),
+        (_, Some("estimate")) if row.extra_int("mr_number") == Some(6) && row.extra_bool("mr_word") =>
+            Some(format!("DQ Vref R{} {}Ω (est.)", row.extra_int("controller_rank")?, row.extra_int("dq_drive_ohms")?)),
+        ("DQ Static ODT" | "DLL BWSEL", _) => Some(row.name.clone()),
+        _ => None,
+    }
+}
+
+// Training keeps the RZQ divisor and MR5 command bits. Summary has room
+// for the resistance. Preserve reserved codes, High-Z and missing values.
+fn compact_termination(text: &str) -> String {
+    let mut tokens = text.split_whitespace();
+    let first = tokens.next().unwrap_or_default();
+    let number = if first.starts_with("0x") { tokens.next().unwrap_or_default() } else { first };
+    if first.starts_with("0x") && (number.starts_with("R1:") || number.starts_with("R2:"))
+        && let Some(percent) = tokens.next().filter(|s| s.ends_with('%'))
+    {
+        return percent.into();
+    }
+    if let Ok(ohms) = number.parse::<u16>()
+        && tokens.next().is_some_and(|unit| unit == "RZQ" || unit.starts_with("RZQ/"))
+    {
+        return if ohms == 0 { "Off".into() } else { format!("{ohms} Ω") };
+    }
+    text.into()
+}
+
 /// Build the full-width system strip and dense three-column Summary view.
 pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
     let mut plan = SummaryPlan::default();
@@ -184,7 +222,7 @@ pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
         intel_summary_timing_columns(
             rows,
             if ddr5 { INTEL_DDR5_SUMMARY_OMITTED } else { &[] },
-            if ddr5 { INTEL_DDR5_SUMMARY_ADDED } else { &[] },
+            if ddr5 || platform == Platform::Z270Ddr4 { INTEL_DDR5_SUMMARY_ADDED } else { &[] },
         )
     };
     // The command rate reads as a timing, so it belongs under tRC rather
@@ -192,6 +230,11 @@ pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
     // the row differently; the one that does not exist here is skipped when
     // the section looks its row up.
     primary_secondary = insert_summary_rows_after(primary_secondary, "tRC", vec![SummaryEntry::name("CR")]);
+    if platform == Platform::Z270Ddr4 {
+        primary_secondary = insert_summary_rows_after(
+            primary_secondary, "tRRD_L", vec![SummaryEntry::name("tCCD_S"), SummaryEntry::name("tCCD_L")],
+        );
+    }
 
     // Always pin the precharge/mode/power-down group at the end of column 0
     // so those rows cannot disappear if category filters drift. The order
@@ -208,7 +251,13 @@ pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
     }
 
     let none = BTreeMap::new();
-    let first = entry_lines(rows, &primary_secondary, &none, Reading::Compact);
+    let timing_labels = if platform == Platform::Z270Ddr4 {
+        BTreeMap::from([
+            ("tCWL".into(), "tCWL (IMC)".into()),
+            ("tRC".into(), "tRC bound".into()),
+        ])
+    } else { BTreeMap::new() };
+    let first = entry_lines(rows, &primary_secondary, &timing_labels, Reading::Compact);
     let mut middle = entry_lines(rows, &tertiary, &none, Reading::Compact);
     let mut third = Vec::new();
 
@@ -224,7 +273,13 @@ pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
 
     let voltage_lines = |indices: &[usize]| -> Vec<Line> {
         let entries: Vec<SummaryEntry> = indices.iter().map(|&i| SummaryEntry::name(&rows[i].name)).collect();
-        let labels: BTreeMap<String, String> = indices.iter().map(|&i| (rows[i].name.clone(), rows[i].label().to_string())).collect();
+        let labels: BTreeMap<String, String> = indices.iter().map(|&i| {
+            let row = &rows[i];
+            let label = if platform == Platform::Z270Ddr4 && row.name == "Memory Controller Voltage snapshot" {
+                "IMC Voltage"
+            } else { row.label() };
+            (row.name.clone(), label.to_owned())
+        }).collect();
         entry_lines(rows, &entries, &labels, Reading::Compact)
     };
     let mut snapshot = summary_snapshot_voltage_rows(rows);
@@ -241,6 +296,11 @@ pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
     if !snapshot.is_empty() {
         third.extend(voltage_lines(&snapshot));
     }
+    if platform == Platform::Z270Ddr4 && rows.iter().any(|row| row.category == "DDR4 MR2 Shadow" && row.name == "RTT WR") {
+        // Z270 groups write termination with its source register on Training.
+        // Keep that provenance there and put it beside ODT on Summary.
+        third.extend(entry_lines(rows, &[SummaryEntry::name("RTT WR")], &none, Reading::Signal));
+    }
     // Summary keeps the high-level electrical groups: Voltages, RTT, ODT and
     // RON. The IMC VREF levels are on IMC, with the per-device DQ VREF and
     // the rest.
@@ -252,7 +312,29 @@ pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
             }
         }
     }
-    plan.columns = vec![first, middle, third];
+    if platform == Platform::Z270Ddr4 {
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(label) = z270_signal_label(row) {
+                third.push(Line::Row { index, label, reading: Reading::Signal });
+            }
+        }
+        let delays = ["ODT Read Delay", "ODT Write Delay", "ODT Read Duration", "ODT Write Duration"]
+            .map(SummaryEntry::name);
+        third.extend(entry_lines(rows, &delays, &none, Reading::Dual));
+        // One Z270 row already covers both channels. Empty ranks only have
+        // placeholder values, so use the presence of a read on either side.
+        for (index, row) in rows.iter().enumerate() {
+            if row.tab == "RTL" && (row.name.starts_with("RTL DIMM ") || row.name.starts_with("IOL DIMM "))
+                && row.a.iter().chain(&row.b).any(|side| side.read.is_some())
+            {
+                third.push(Line::Row { index, label: row.label().to_owned(), reading: Reading::Dual });
+            }
+        }
+    }
+    plan.columns = vec![first, middle];
+    if platform != Platform::Z270Ddr4 || !third.is_empty() {
+        plan.columns.push(third);
+    }
     plan
 }
 
@@ -262,9 +344,19 @@ fn line_value(ctx: &TabContext, line: &Line) -> (String, String, Color32) {
     match line {
         Line::Row { index, label, reading } => {
             let row = &ctx.rows()[*index];
+            if ctx.platform() == Platform::Z270Ddr4 && !ctx.matches_socket(row) {
+                return (label.clone(), rochviewer::display_values::EM_DASH.into(), palette.value);
+            }
             match reading {
                 Reading::Compact => (label.clone(), ctx.compact_value(*index), ctx.value_color(*index)),
                 Reading::Signal => {
+                    if ctx.platform() == Platform::Z270Ddr4 && row.extra_str("mr_source").is_some() {
+                        let value = match (ctx.selected, ctx.values.sides(*index)) {
+                            (None, Some((a, b))) => module_pair_text(&compact_termination(&a), &compact_termination(&b)),
+                            _ => compact_termination(&ctx.detail_channel_text(*index)),
+                        };
+                        return (label.clone(), value, palette.value);
+                    }
                     let value = if row.is_dual() { ctx.detail_channel_text(*index) } else { ctx.compact_value(*index) };
                     (label.clone(), value, palette.value)
                 }
@@ -448,7 +540,11 @@ pub fn show(ui: &mut Ui, ctx: &TabContext, plan: &SummaryPlan, area: Rect) {
         let right = if c + 1 == count { area.right() } else { starts[c + 1] - PANEL_PADX - super::draw::PANEL_COLUMN_SPACING };
         let panel = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
         draw::panel(&painter, panel, palette);
-        for (n, ((label, value, color), line)) in lines.iter().zip(kinds).enumerate() {
+        let visible = lines.iter().zip(kinds).filter(|(_, line)| match line {
+            Line::Row { index, .. } => ctx.matches_socket(&ctx.rows()[*index]),
+            _ => true,
+        });
+        for (n, ((label, value, color), line)) in visible.enumerate() {
             let rect = draw::row_rect(starts[c], right - PANEL_PADX, top + PANEL_PADY, pitch, n);
             // Row shading, when it is on; the default band is the
             // background, so this draws nothing unless asked.
@@ -535,6 +631,135 @@ mod tests {
                 Line::Blank => "",
             })
             .collect()
+    }
+
+    #[test]
+    fn z270_termination_preserves_sources_slots_and_channel_differences() {
+        use rochviewer::row::{Channel, Extra};
+        use super::super::{summary_layout::SummaryLayout, ui_tests};
+        let park = Row::new("DIMM 1 MR5 RTT Park Estimate", "MR5 Cold Init Estimates", "Training", "Right")
+            .with_extra("dimm_slot", Extra::Int(1))
+            .with_extra("mr_source", Extra::Str("estimate".into()))
+            .with_sides(Side::value(Value::text("0x0100 240 RZQ (A8:6=100)")),
+                        Side::value(Value::text("0x0000 0 RZQ OFF (A8:6=000)")));
+        let backend = rochviewer::timings::Backend {
+            platform: Platform::Z270Ddr4, unavailable: "N/A",
+            rows: vec![park, r("BIOS MR1 Init Reference RON", "MR1 BIOS Init Reference", "Training")
+                .with_extra("mr_source", Extra::Str("bios".into())).with_value("34 RZQ/7"),
+                r("BIOS DIMM 1 Init Reference MR1 RTT Nom", "DIMM 1 RTT BIOS Init Reference", "Training")
+                    .with_extra("dimm_slot", Extra::Int(1)).with_extra("mr_source", Extra::Str("bios".into()))
+                    .with_display_name("MR1 RTT Nom").with_value("0 RZQ OFF"),
+                r("DQ Static ODT", "Data Compensation", "Training"),
+                r("DLL BWSEL", "DLL Bandwidth", "IMC")],
+        };
+        let plan = summary_plan(&backend.rows, backend.platform);
+        let lines = &plan.columns[2];
+        assert_eq!(line_labels(lines), ["RTT PARK D1 (est.)", "RON (BIOS)", "RTT NOM D1 (BIOS)", "DQ Static ODT", "DLL BWSEL"]);
+        let saved = SummaryLayout::from_plan(&backend.rows, &plan);
+        assert_eq!(saved.to_plan(&backend.rows).columns[2], *lines);
+        let values = ui_tests::values_for(&backend);
+        let palette = theme::Palette::new(false);
+        let labels = BTreeMap::new();
+        let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
+        assert_eq!(line_value(&ctx, &lines[0]).1, "240 Ω/Off");
+        assert_eq!(line_value(&ctx, &lines[1]).1, "34 Ω");
+        assert_eq!(line_value(&ctx, &lines[2]).1, "Off");
+        for (channel, socket, expected) in [(Channel::A, "A2", "240 Ω"), (Channel::B, "B2", "Off"), (Channel::A, "A1", "—")] {
+            let selected = TabContext { selected: Some(channel), socket: Some(socket), ..ctx };
+            assert_eq!(line_value(&selected, &lines[0]).1, expected);
+        }
+        for text in ["—", "N/A", "High-Z", "Reserved (101b)"] { assert_eq!(compact_termination(text), text); }
+    }
+
+    #[test]
+    fn z270_summary_vref_keeps_the_rank_drive_and_estimate_label() {
+        use rochviewer::row::Extra;
+        let row = Row::new("Rank 2 MR6 if 26 Ω", "MR6 VrefDQ Boot Estimates", "Training", "Left")
+            .with_extra("mr_number", Extra::Int(6))
+            .with_extra("mr_source", Extra::Str("estimate".into()))
+            .with_extra("controller_rank", Extra::Int(2))
+            .with_extra("dq_drive_ohms", Extra::Int(26))
+            .with_extra("mr_word", Extra::Bool(true));
+        assert_eq!(z270_signal_label(&row).as_deref(), Some("DQ Vref R2 26Ω (est.)"));
+        assert_eq!(compact_termination("0x080B R1:11 67.15%"), "67.15%");
+        assert_eq!(compact_termination("0x0853 R2:19 57.35%"), "57.35%");
+        assert_eq!(compact_termination("0x080B R1:11"), "0x080B R1:11");
+    }
+
+    #[test]
+    #[ignore = "needs the Z270E BIOS 1302 termination references"]
+    fn z270_live_summary_termination() {
+        let (backend, values) = super::super::ui_tests::live();
+        if backend.platform != Platform::Z270Ddr4 || backend.row("BIOS MR1 Init Reference RON").is_none() { return }
+        let palette = theme::Palette::new(false);
+        let labels = BTreeMap::new();
+        let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
+        let plan = summary_plan(&backend.rows, backend.platform);
+        let mut seen = BTreeSet::new();
+        for line in &plan.columns[2] {
+            let (label, value, _) = line_value(&ctx, line);
+            println!("Summary signal {label} {value}");
+            if label.starts_with("Last MR6") {
+                assert!(value.contains('%') && !value.contains("0x"));
+            }
+            if label.starts_with("DQ Vref") {
+                assert!(label.ends_with("(est.)") && value.contains('%') && !value.contains("0x"));
+                seen.insert(label.clone());
+            }
+            if label.starts_with("RTT ") || label.starts_with("RON ") {
+                assert!(!value.contains("0x") && !value.contains("RZQ"), "{label} {value}");
+                seen.insert(label);
+            }
+        }
+        assert!(seen.contains("RTT WR") && seen.contains("RON (BIOS)"));
+        assert!(seen.iter().any(|s| s.starts_with("RTT NOM")));
+        assert!(seen.iter().any(|s| s.starts_with("RTT PARK")));
+        assert_eq!(seen.iter().filter(|s| s.starts_with("DQ Vref")).count(),
+            backend.rows.iter().filter(|r| r.extra_int("dq_drive_ohms").is_some()).count());
+    }
+
+    #[test]
+    fn z270_summary_includes_mr2_odt_and_only_populated_rank_latencies() {
+        use rochviewer::hardware::read::{FieldRead, ReadSpec};
+        let present = || Side::read(ReadSpec::Field(FieldRead::new(0x1000, 0, 7)));
+        let empty = || Side::value(Value::text("N/A"));
+        let rows = [
+            r("RTT WR", "DDR4 MR2 Shadow", "Training"),
+            r("ODT Matrix", "ODT", "Training"),
+            r("ODT Write Delay", "ODT DELAY", "Training"),
+            r("RTL DIMM 0", "Round Trip Latency", "RTL").with_sides(empty(), empty()),
+            r("RTL DIMM 1", "Round Trip Latency", "RTL").with_display_name("RTL DIMM 1 Rank 0")
+                .with_sides(present(), present()),
+            r("IOL DIMM 1 Rank 1", "I/O Latency", "RTL").with_sides(empty(), present()),
+            r("tCCD_S", "CAS to CAS", "Timings"),
+            r("tCCD_L", "CAS to CAS", "Timings"),
+        ];
+        let plan = summary_plan(&rows, Platform::Z270Ddr4);
+        assert_eq!(line_labels(&plan.columns[0]), ["tCCD_S", "tCCD_L"]);
+        assert_eq!(line_labels(&plan.columns[2]), [
+            "RTT WR", "ODT Matrix", "ODT Write Delay", "RTL DIMM 1 Rank 0", "IOL DIMM 1 Rank 1",
+        ]);
+        let other = summary_plan(&rows, Platform::Lga1700Ddr4);
+        assert_eq!(line_labels(&other.columns[2]), ["ODT Matrix"]);
+    }
+
+    #[test]
+    fn z270_summary_shows_precharge_delays_once_without_an_empty_panel() {
+        let rows = [
+            r("tCL", "Primary", "Timings"),
+            r("tCWL", "Secondary", "Timings"),
+            r("tCWL (DRAM)", "Secondary", "Timings"),
+            r("tCKE", "Power down", "Timings"),
+            r("tXP", "Power down", "Timings"),
+            r("tRFC", "Refresh timings", "Timings"),
+            r("tREFI", "Refresh timings", "Timings"),
+            r("tRDPRE", "Precharge delays", "Timings"),
+            r("tWRPRE", "Precharge delays", "Timings"),
+        ];
+        let plan = summary_plan(&rows, Platform::Z270Ddr4);
+        assert_eq!(plan.columns.len(), 2);
+        assert_eq!(line_labels(&plan.columns[0]), ["tCL", "tCWL (IMC)", "tCWL (DRAM)", "tRFC"]);
+        assert_eq!(line_labels(&plan.columns[1]), ["tREFI", "tCKE", "tXP", "tRDPRE", "tWRPRE"]);
     }
 
     #[test]

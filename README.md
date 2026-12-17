@@ -1,8 +1,8 @@
-# Roch Viewer 1.1.2
+# Roch Viewer 1.2.0
 
-A read-only tool for memory timings, hardware details and live telemetry on Intel LGA1700, Intel LGA1851 and AMD AM5, on Windows and Linux. Built in Rust, with customizable themes and Summary layouts.
+A read-only tool for memory timings, hardware details and live telemetry on Intel and AMD, on Windows and Linux. Built in Rust, with customizable themes and Summary layouts.
 
-![Roch Viewer 1.1.2](assets/screenshots/roch-viewer-1.1.2.png)
+![Roch Viewer 1.2.0 showing DDR4-2400 timings on a STRIX Z270E GAMING](assets/screenshots/z270-summary.png)
 
 ## Supported platforms
 
@@ -10,9 +10,28 @@ A read-only tool for memory timings, hardware details and live telemetry on Inte
 | --- | --- | --- | --- |
 | Intel LGA1851 (Z890) | DDR5 | Yes | Yes, tested on hardware |
 | Intel LGA1700 (Z690/Z790) | DDR5 and DDR4 | Yes | Yes, not yet tested on hardware |
+| [Intel Z270](docs/z270.md) with Skylake or Kaby Lake | DDR4 | Tested on STRIX Z270E with i5-7600K | Hardware validation pending |
 | AMD AM5 (Ryzen 9000, with Ryzen 7000 experimental) | DDR5 | Yes | Yes, not yet tested on hardware |
 
-On Linux, every platform builds and passes its tests, but only LGA1851 has been run on real hardware so far. Reports from other boards are welcome.
+Linux hardware testing so far covers LGA1851.
+
+## Z270 on Windows
+
+These screenshots show a Core i5-7600K and two 4 GB DDR4 modules on a STRIX Z270E GAMING running BIOS 1302. The Summary shows two write latencies. The controller uses 13 clocks and the DRAM MR2 shadow reports 14.
+
+### DDR4 mode registers
+
+Open **Timings → MR comparison** to compare the controller with the MR2 shadow and the last retained MR6 command. The calculated MR codes show how the timings would be encoded. They do not confirm the current state of each DRAM chip.
+
+![Controller timings, MR2 shadow, retained MR6 command and calculated DDR4 codes](assets/screenshots/z270-mr-comparison.png)
+
+### Board voltages
+
+Open **Voltages → Rail history** and select **Sample now** to compare readings with startup and update the minimum, mean and maximum. Both DIMMs share the board's DRAM voltage reading.
+
+![Z270E voltage changes since startup and statistics for each board rail](assets/screenshots/z270-rail-history.png)
+
+See the [Z270 readout guide](docs/z270.md) for register sources and validation, or [compare Z270 with Z690, Z790 and Z890](docs/z270-coverage.md) to find a setting by its newer Intel name.
 
 ## Get started
 
@@ -20,7 +39,7 @@ On Linux, every platform builds and passes its tests, but only LGA1851 has been 
 
 No driver to fetch, and no Rust needed. It needs glibc 2.35 or newer, which means Ubuntu 22.04, Debian 12, Fedora 36 or anything since.
 
-1. Download `RochViewer-1.1.2-linux-x86_64.tar.gz` from [Releases](https://github.com/1xroch/Roch-Viewer/releases/latest) and unpack it.
+1. Download the `RochViewer-<version>-linux-x86_64.tar.gz` archive from [Releases](https://github.com/1xroch/Roch-Viewer/releases/latest) and unpack it.
 2. In the folder it unpacks to, run `./rochviewer install`. That adds it to your launcher and to `~/.local/bin`.
 3. Open the viewer and accept the password prompt.
 

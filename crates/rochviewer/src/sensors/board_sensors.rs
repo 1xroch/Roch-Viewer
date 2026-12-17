@@ -598,6 +598,16 @@ pub const NCT6798D_RAILS: RailMap = &[
     ("vhif", (0x470, 0.016)),
 ];
 
+// Nuvoton NCT6793D datasheet sections 8.5.1 and 8.5.2. The ADCs behind
+// board-specific resistor networks have no portable scale or rail name.
+pub(crate) const NCT6793D_RAILS: RailMap = &[
+    ("vcore", (0x480, 0.008)),
+    ("avsb", (0x482, 0.016)),
+    ("v3cc", (0x483, 0.016)),
+    ("v3sb_atx", (0x487, 0.016)),
+    ("bat_3v", (0x488, 0.016)),
+];
+
 // Detected readers, one per transport. A refusal is cached alongside a
 // success (as `None`).
 static DETECTED_NCT668X: Memo<Option<Arc<SuperIoReader>>> = Memo::new();
@@ -889,11 +899,12 @@ impl BoardSensorProfile {
 /// Return the NCT679x reader and maps, or `None` when no such chip is here.
 fn nct679x_profile() -> Option<BoardSensorProfile> {
     let reader = detected_nct679x().ok()??;
-    Some(BoardSensorProfile::Nct679x {
-        reader,
-        temperatures: NCT6798D_TEMPERATURES,
-        rails: NCT6798D_RAILS,
-    })
+    let (temperatures, rails) = match reader.chip_name? {
+        "NCT6793D" => (&[] as AddressMap, NCT6793D_RAILS),
+        "NCT6798D" => (NCT6798D_TEMPERATURES, NCT6798D_RAILS),
+        _ => return None,
+    };
+    Some(BoardSensorProfile::Nct679x { reader, temperatures, rails })
 }
 
 /// Return the NCT668x reader and maps, or `None` when no such chip is here.

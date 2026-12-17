@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### 1.2.0
+
+- Added Intel Z270 DDR4 monitoring. Compare controller timings with SPD limits, inspect training by rank and byte, and track board voltages and temperatures.
+- Added DDR4 mode register comparisons with separate labels for the MR2 shadow, retained commands, BIOS references and calculated values. See the [Z270 guide](docs/z270.md) for hardware validation and limits.
+- Added separate readings for multiple NVIDIA adapters on Z270, including PCIe link state and board power.
+
 - AM5 Telemetry: each core's temperature, folded under the hottest (Core Temp (max)), each core's power, folded under their sum (Core Power (sum)), and the SVI3 rails' current and power (VDDCR_VDD, VDDCR_SOC, VDD_MISC and their sum), read from the same PM-table transfer as the rows already there. Located on the X870 AORUS TACHYON ICE with a Ryzen 7 9850X3D by the table's own arithmetic (each rail's power is its voltage times its current) and by loading one core at a time, and checked against HWiNFO 8.52's "(SVI3 TFN)" and "Core Temperatures" rows. A six-core part's two empty slots stay hidden.
 - X870 AORUS TACHYON ICE: the IT8696E's two remaining CPU rails are shown as CPU VCORE SoC (board) and CPU VCORE MISC (board), the names HWiNFO 8.52 gives them, with the SMU's own VDDCR_SOC and VDD_MISC telemetry agreeing on which is which.
 - AM5: AGESA no longer shows an older version on some launches. The version is scanned out of RAM, and a stray unmarked "ComboAm5PI 1.0.0.7b" lower in the window won over the BIOS's own marked "ComboAm5PI 1.2.0.3e Patch A"; a marked string anywhere in the window now wins.

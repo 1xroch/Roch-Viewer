@@ -242,8 +242,8 @@ impl Hardware for InpOut {
     }
 
     fn set_phys_long(&self, address: u64, value: u32) -> HwResult<()> {
-        // SAFETY: writes one DWORD of physical memory; callers restrict this
-        // to the SMU mailbox registers.
+        // SAFETY: writes one DWORD of physical memory. Mailbox callers
+        // validate the platform and derive the target register address.
         let ok = unsafe { (self.set_phys_long)(address as *mut u8, value) };
         if ok == 0 {
             return Err(HwError(format!("SetPhysLong failed at 0x{address:016X}")));

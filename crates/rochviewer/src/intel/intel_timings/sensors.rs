@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::memo::Memo;
 use crate::memory::ddr_generation::{DdrGeneration, detect_ddr_generation};
 use crate::platform_profiles::Platform;
-use crate::row::TextFn;
+use crate::row::{Extra, Row, TextFn};
 
 use super::build::Build;
 use super::dict::{T, V, lazy, text};
@@ -306,8 +306,347 @@ fn error_sensor_rows() -> Vec<SensorRow> {
     vec![sensor("WHEA Errors", "Errors", "Right", whea_errors)]
 }
 
+fn core_clock_sensor_rows() -> [SensorRow; 2] {
+    [
+        sensor("Core Clock (avg)", "Clocks", "Left", || core_clock("core_avg")),
+        sensor(CORE_EFFECTIVE_CLOCK_ROW, "Clocks", "Left", || core_clock("core_effective")),
+    ]
+}
+
+/// Counter and device-family telemetry that can run without modern Intel
+/// memory-controller or board voltage registers.
+pub(crate) fn z270_live_rows(include_generic_graphics: bool) -> Vec<Row> {
+    let mut rows = vec![
+        Row::new("Fastest Core Clock", "Clocks", SENSOR_TAB, "Left")
+            .with_display_name("Fastest Core Clock (sampled)")
+            .with_lazy(|| core_clock("core_max"))
+            .live(),
+    ];
+    let graphics = include_generic_graphics.then(graphics_sensor_rows).into_iter().flatten();
+    for sensor in core_clock_sensor_rows().into_iter().chain(graphics).chain(error_sensor_rows()) {
+        let row = Row::new(sensor.name, sensor.category, SENSOR_TAB, sensor.column)
+            .with_lazy(move || (sensor.getter)())
+            .live();
+        rows.push(row);
+        if sensor.name == CORE_EFFECTIVE_CLOCK_ROW {
+            rows.extend(per_core_clock_rows(sensor.category, sensor.column).iter().map(super::build::convert));
+        }
+    }
+    for (name, channel) in [("DIMM A Temp", "a"), ("DIMM B Temp", "b")] {
+        rows.push(
+            Row::new(name, "Thermal & Power", SENSOR_TAB, "Right")
+                .with_lazy(move || crate::memory::ddr4_tsod::temperature_text(channel, None))
+                .with_extra("hide_when_blank", Extra::Bool(true))
+                .live(),
+        );
+    }
+    let strix_z270e = super::identity::get_board_model().eq_ignore_ascii_case("STRIX Z270E GAMING");
+    #[cfg(target_os = "linux")]
+    if let Some(board_rows) = z270_hwmon_rows(std::path::Path::new("/sys/class/hwmon"), strix_z270e) {
+        rows.extend(board_rows);
+        return rows;
+    }
+
+    use crate::sensors::board_sensors::{BoardSensorProfile, board_sensor_profile};
+    use crate::sensors::nct679x::{MonitorAccess, nct6793d_duty, nct6793d_rpm};
+
+    let profile = board_sensor_profile();
+    if let Some(BoardSensorProfile::Nct679x { reader, .. }) = profile.as_deref()
+        && reader.chip_name == Some("NCT6793D")
+    {
+        let reader = reader.clone();
+        let access = reader.monitor_access();
+        let volts_reader = reader.clone();
+        let rpm_reader = reader.clone();
+        rows.extend(z270_monitor_rows(
+            access.map_or("Direct I/O status unavailable", MonitorAccess::description),
+            strix_z270e,
+            move |register, scale| match access {
+                None | Some(MonitorAccess::Direct) => {
+                    let raw = volts_reader.read_byte(register).ok()?;
+                    (raw != u8::MAX).then_some(f64::from(raw) * scale)
+                }
+                Some(MonitorAccess::ReadOnly(mirror)) => mirror.voltage(register, scale),
+                _ => None,
+            },
+            move |address| match access {
+                None | Some(MonitorAccess::Direct) => nct6793d_rpm(&rpm_reader, address),
+                Some(MonitorAccess::ReadOnly(mirror)) => mirror.fan_rpm(address),
+                _ => None,
+            },
+            move |channel| match access {
+                None | Some(MonitorAccess::Direct) => nct6793d_duty(&reader, channel),
+                Some(MonitorAccess::ReadOnly(mirror)) => mirror.fan_duty(channel),
+                _ => None,
+            },
+        ));
+        if strix_z270e && let Some(MonitorAccess::ReadOnly(mirror)) = access {
+            for (label, cpu) in [("Board CPU Temp", true), ("Motherboard Temp", false)] {
+                rows.push(Row::new(label, "Thermal & Power", SENSOR_TAB, "Right")
+                    .with_lazy(move || mirror.strix_z270e_temperature(cpu).map(|celsius| format!("{celsius} °C")))
+                    .with_extra("hide_when_blank", Extra::Bool(true))
+                    .live());
+            }
+        }
+    }
+    rows
+}
+
+pub(crate) const Z270_ADC_CATEGORY: &str = "Board ADC Inputs";
+
+fn z270_monitor_rows(
+    access: &'static str,
+    strix_z270e: bool,
+    voltage: impl Fn(u16, f64) -> Option<f64> + Send + Sync + 'static,
+    fan: impl Fn(u16) -> Option<u16> + Send + Sync + 'static,
+    duty: impl Fn(usize) -> Option<u8> + Send + Sync + 'static,
+) -> Vec<Row> {
+    use crate::sensors::board_sensors::{INTEL_RAILS, NCT6793D_RAILS, decode_fan_duty, validate_rail};
+    use crate::sensors::nct679x::{NCT6793D_FANS, VOLTAGE_STEP_VOLTS};
+
+    // Datasheet §8.5.2.1. Label the chip inputs without assuming external
+    // voltage-divider ratios or assigning the board's rails to VIN pins.
+    const ADC_INPUTS: [(&str, u16); 10] = [
+        ("Vcore ADC", 0x480), ("VTT ADC", 0x489),
+        ("VIN0 ADC", 0x484), ("VIN1 ADC", 0x481), ("VIN2 ADC", 0x48c), ("VIN3 ADC", 0x48d),
+        ("VIN4 ADC", 0x486), ("VIN5 ADC", 0x48a), ("VIN6 ADC", 0x48b), ("VIN7 ADC", 0x48e),
+    ];
+    // STRIX Z270E BIOS 1302 monitor driver. Its voltage table (RVA 0x2b40)
+    // selects the inputs and its voltage handlers supply the divider ratios.
+    // Keep this table tied to the exact board model. The same chip can be
+    // wired differently by other manufacturers or on another ASUS board.
+    const STRIX_Z270E_RAILS: [(&str, u16, f64, std::ops::RangeInclusive<f64>); 7] = [
+        ("Vcore", 0x480, 0.016, 0.50..=1.80),
+        ("+12V", 0x484, 0.096, 10.80..=13.20),
+        ("+5V", 0x481, 0.040, 4.50..=5.50),
+        ("CPU VCCSA", 0x48b, 0.008, 0.60..=1.70),
+        ("Memory Controller Voltage", 0x48e, 0.008, 0.60..=1.80),
+        ("DRAM", 0x48a, 0.016, 0.90..=2.10),
+        ("VCCPRIM_1p0", 0x48c, 0.008, 0.80..=1.20),
+    ];
+    // The firmware's tachometer table names these inputs. It handles
+    // CPU_OPT separately, so keep the fourth input's chip label.
+    const STRIX_Z270E_FAN_LABELS: [&str; NCT6793D_FANS.len()] = [
+        "Chassis Fan 1", "CPU Fan", "Chassis Fan 2", "Aux Fan Input 1", "AIO Pump", "HAMP Fan",
+    ];
+
+    let mut rows = vec![
+        Row::new("Board Monitor Access", "Motherboard", "System Info", "Left").with_value(access),
+    ];
+    let rail = |label: &str, register: u16, scale: f64| {
+        Row::new(label, "Voltages", SENSOR_TAB, "Left")
+            .with_extra("monitor_register", Extra::Int(i64::from(register)))
+            .with_extra("rail_step_mv", Extra::Int((scale * 1000.0).round() as i64))
+            .with_extra("hide_when_blank", Extra::Bool(true))
+    };
+    let voltage = Arc::new(voltage);
+    for &(key, (register, scale)) in NCT6793D_RAILS {
+        if key != "vcore" && let Some(&(_, (label, ..))) = INTEL_RAILS.iter().find(|&&(name, _)| name == key) {
+            let voltage = voltage.clone();
+            rows.push(rail(label, register, scale)
+                .with_lazy(move || validate_rail(key, voltage(register, scale)?).map(|volts| format!("{volts:.3} V")))
+                .live());
+        }
+    }
+    if strix_z270e {
+        for (label, register, scale, range) in STRIX_Z270E_RAILS {
+            let voltage = voltage.clone();
+            rows.push(rail(label, register, scale)
+                .with_lazy(move || {
+                    let volts = voltage(register, scale)?;
+                    range.contains(&volts).then(|| format!("{volts:.3} V"))
+                })
+                .live());
+        }
+    }
+    for (label, register) in ADC_INPUTS {
+        let voltage = voltage.clone();
+        rows.push(Row::new(label, Z270_ADC_CATEGORY, SENSOR_TAB, "Left")
+            .with_lazy(move || {
+                let volts = voltage(register, VOLTAGE_STEP_VOLTS)?;
+                (0.0 < volts && volts < f64::from(u8::MAX) * VOLTAGE_STEP_VOLTS).then(|| format!("{volts:.3} V"))
+            })
+            .with_extra("hide_when_blank", Extra::Bool(true))
+            .live());
+    }
+    let fan = Arc::new(fan);
+    let duty = Arc::new(duty);
+    for (channel, (input_label, duty_label)) in NCT6793D_FANS.into_iter().enumerate() {
+        let fan = fan.clone();
+        let label = if strix_z270e { STRIX_Z270E_FAN_LABELS[channel] } else { input_label };
+        rows.push(Row::new(input_label, "Fans", SENSOR_TAB, "Right")
+            .with_display_name(label)
+            .with_lazy(move || fan(0x4c0 + channel as u16 * 2).map(|rpm| format!("{rpm} RPM")))
+            .with_extra("hide_when_blank", Extra::Bool(true))
+            .live());
+        let duty = duty.clone();
+        rows.push(Row::new(duty_label, "Fans", SENSOR_TAB, "Right")
+            .with_lazy(move || duty(channel).map(|raw| format!("{} %", decode_fan_duty(u32::from(raw)))))
+            .with_extra("hide_when_blank", Extra::Bool(true))
+            .live());
+    }
+    rows
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn z270_hwmon_rows(root: &std::path::Path, strix_z270e: bool) -> Option<Vec<Row>> {
+    use crate::sensors::nct679x::VOLTAGE_STEP_VOLTS;
+    use std::fs;
+
+    let mut monitors = fs::read_dir(root).ok()?.filter_map(|entry| {
+        let path = entry.ok()?.path();
+        (fs::read_to_string(path.join("name")).ok()?.trim() == "nct6793").then_some(path)
+    });
+    let path = monitors.next()?.canonicalize().ok()?;
+    if monitors.next().is_some() {
+        return None;
+    }
+    // Linux publishes the scaled voltages in mV and tachometers in RPM.
+    // The nct6793 driver's indices follow the corresponding ADC and fan
+    // register order used by our direct reader.
+    let read = move |attribute: &str| -> Option<u16> {
+        fs::read_to_string(path.join(attribute)).ok()?.trim().parse().ok()
+    };
+    let voltage = read.clone();
+    let fan = read.clone();
+    Some(z270_monitor_rows(
+        "Linux hwmon (nct6793)",
+        strix_z270e,
+        move |register, scale| {
+            let channel = register - 0x480;
+            let mv = voltage(&format!("in{channel}_input"))?;
+            // The kernel already scales the four internal dividers. Apply
+            // any external divider only where the selected board confirms it.
+            let internal = if matches!(channel, 2 | 3 | 7 | 8) { 2.0 } else { 1.0 };
+            Some(f64::from(mv) / 1000.0 * (scale / (VOLTAGE_STEP_VOLTS * internal)))
+        },
+        move |register| {
+            let channel = (register - 0x4c0) / 2 + 1;
+            if fan(&format!("fan{channel}_fault")).is_some_and(|fault| fault != 0) {
+                return None;
+            }
+            fan(&format!("fan{channel}_input")).filter(|&rpm| rpm != u16::MAX)
+        },
+        move |channel| {
+            let index = channel + 1;
+            if channel == 0 && read("pwm1_mode") != Some(1) {
+                return None;
+            }
+            u8::try_from(read(&format!("pwm{index}"))?).ok()
+        },
+    ))
+}
+
+#[cfg(test)]
+mod hwmon_tests {
+    use super::*;
+    use crate::display_values::{EM_DASH, NOT_AVAILABLE, read_value};
+    use std::fs;
+
+    #[test]
+    fn z270_reads_kernel_scaled_rails_adc_inputs_fan_speed_and_duty() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("rochviewer-hwmon-{}-{stamp}", std::process::id()));
+        let monitor = root.join("hwmon1");
+        fs::create_dir_all(&monitor).unwrap();
+        let attributes = [
+            ("name", "nct6793\n"), ("in0_input", "1120\n"), ("in3_input", "3312\n"),
+            ("in1_input", "1008\n"), ("in4_input", "1000\n"), ("in9_input", "1000\n"),
+            ("in10_input", "592\n"), ("in11_input", "1080\n"), ("in12_input", "1024\n"),
+            ("in13_input", "0\n"), ("in14_input", "928\n"),
+            ("fan1_input", "800\n"), ("fan1_fault", "1\n"), ("fan2_input", "950\n"),
+            ("pwm1", "220\n"), ("pwm1_mode", "0\n"), ("pwm2", "128\n"), ("pwm3", "256\n"),
+        ];
+        for (key, value) in attributes {
+            fs::write(monitor.join(key), value).unwrap();
+        }
+        let rows = z270_hwmon_rows(&root, false).unwrap();
+        let value = |name| read_value(rows.iter().find(|row| row.name == name).unwrap(), None, NOT_AVAILABLE);
+        assert_eq!(value("Board Monitor Access"), "Linux hwmon (nct6793)");
+        assert_eq!(value("Vcore ADC"), "1.120 V");
+        assert_eq!(value("VTT ADC"), "1.000 V");
+        assert_eq!(value("VIN2 ADC"), "1.024 V");
+        assert_eq!(value("VIN3 ADC"), EM_DASH);
+        assert_eq!(value("3VCC"), "3.312 V");
+        assert_eq!(value("AVSB"), EM_DASH);
+        assert_eq!(value("CPU Fan Input"), "950 RPM");
+        assert_eq!(value("System Fan Input"), EM_DASH);
+        assert_eq!(value("CPU Fan Duty"), "50 %");
+        assert_eq!(value("System Fan Duty"), EM_DASH);
+        assert_eq!(value("Aux Fan Duty 0"), EM_DASH);
+        fs::write(monitor.join("pwm1_mode"), "1\n").unwrap();
+        assert_eq!(value("System Fan Duty"), "86 %");
+        fs::write(monitor.join("fan2_input"), "980\n").unwrap();
+        assert_eq!(value("CPU Fan Input"), "980 RPM");
+
+        assert!(rows.iter().all(|row| row.name != "+12V"));
+        fs::write(monitor.join("in0_input"), "560\n").unwrap();
+        let strix_rows = z270_hwmon_rows(&root, true).unwrap();
+        for (label, reading) in [
+            ("Vcore", "1.120 V"), ("Vcore ADC", "0.560 V"), ("+12V", "12.000 V"),
+            ("+5V", "5.040 V"), ("3VCC", "3.312 V"), ("CPU VCCSA", "1.080 V"),
+            ("Memory Controller Voltage", "0.928 V"), ("DRAM", "1.184 V"), ("VCCPRIM_1p0", "1.024 V"),
+        ] {
+            let row = strix_rows.iter().find(|row| row.name == label).unwrap();
+            assert_eq!(read_value(row, None, NOT_AVAILABLE), reading);
+        }
+        let pump = strix_rows.iter().find(|row| row.name == "Aux Fan Input 2").unwrap();
+        for (name, register, step) in [("DRAM", 0x48a, 16), ("CPU VCCSA", 0x48b, 8), ("+12V", 0x484, 96), ("3VCC", 0x483, 16)] {
+            let row = strix_rows.iter().find(|r| r.name == name).unwrap();
+            assert_eq!(row.extra_int("monitor_register"), Some(register));
+            assert_eq!(row.extra_int("rail_step_mv"), Some(step));
+        }
+        assert_eq!(pump.label(), "AIO Pump");
+
+        for (key, _) in attributes {
+            fs::remove_file(monitor.join(key)).unwrap();
+        }
+        fs::remove_dir(monitor).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}
+
+pub(crate) fn nvidia_adapter_rows(
+    adapter: Arc<crate::gpu::nvidia_gpu::NvidiaAdapter>,
+    title: String,
+) -> impl Iterator<Item = Row> {
+    [
+        ("Temperature", "GPU Temperature"),
+        ("Max Operating Temp", "GPU Max Operating Temp"),
+        ("Fan Target", "GPU Fan PWM"),
+        ("Utilization", "GPU Utilization"),
+        ("Memory Controller Utilization", "GPU Memory Controller Utilization"),
+        ("Video Encoder Utilization", "GPU Video Encoder Utilization"),
+        ("Video Decoder Utilization", "GPU Video Decoder Utilization"),
+        ("Performance State", "GPU Performance State"),
+        ("Clock Event Reasons", "GPU Clock Event Reasons"),
+        ("Board Power (TBP)", "GPU Board Power (TBP)"),
+        ("Enforced Power Limit", "GPU Board Power Limit"),
+        ("Core Clock", "GPU Clock"),
+        ("Memory Clock", "GPU Memory Clock"),
+        ("Video Clock", "GPU Video Clock"),
+        ("Core Voltage", "GPU Core Voltage"),
+        ("VRAM Used", "GPU Memory Used"),
+        ("PCIe Active Link", "GPU PCIe Active Link"),
+        ("PCIe RX", "GPU PCIe RX"),
+        ("PCIe TX", "GPU PCIe TX"),
+        ("PCIe Replays", "GPU PCIe Replays"),
+        ("PCIe Replay Rate", "GPU PCIe Replay Rate"),
+        ("PCIe Replay Rollovers", "GPU PCIe Replay Rollovers"),
+    ].into_iter().map(move |(label, key)| {
+        let name = format!("GPU {} {label}", adapter.index);
+        let adapter = Arc::clone(&adapter);
+        Row::new(name, &title, SENSOR_TAB, "Right")
+            .with_display_name(label)
+            .with_lazy(move || adapter.sensor_value(key))
+            .with_extra("hide_when_blank", Extra::Bool(true))
+            .live()
+    })
+}
+
 /// The declared live rows (the Python's `SENSOR_ROWS`).
 pub fn sensor_rows(platform: Platform) -> Vec<SensorRow> {
+    let [average_core, effective_core] = core_clock_sensor_rows();
     let mut rows = vec![
         // The clocks, which a tab can only ever show as an instant. What BCLK does
         // across a stability run, and how far the ring falls back under load, are
@@ -323,8 +662,8 @@ pub fn sensor_rows(platform: Platform) -> Vec<SensorRow> {
         // the sampling interval. See cpu_clocks for the two routes measured and
         // rejected before that one.
         sensor("Bus Clock", "Clocks", "Left", move || Some(get_bclk_rd(platform))),
-        sensor("Core Clock (avg)", "Clocks", "Left", || core_clock("core_avg")),
-        sensor("Core Effective Clock", "Clocks", "Left", || core_clock("core_effective")),
+        average_core,
+        effective_core,
         sensor("Ring/LLC Clock", "Clocks", "Left", move || Some(get_ring_freq(platform))),
         sensor("MCLK", "Clocks", "Left", || Some(get_mclk())),
         sensor("UCLK", "Clocks", "Left", || Some(get_uclk())),

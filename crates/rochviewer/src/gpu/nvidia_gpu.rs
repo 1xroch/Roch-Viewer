@@ -39,8 +39,9 @@
 //! family, "AD104" -- rather than a SKU a table would have to claim.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_ulong, c_void};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use libloading::os::windows::{
@@ -52,7 +53,9 @@ use regex::Regex;
 
 use crate::memo::Memo;
 use crate::numfmt;
-use crate::system_identity::{AdapterIdentity, parse_pnp_identity, trim_spaces};
+use crate::system_identity::{
+    AdapterIdentity, PCI_EXPRESS_CAPABILITY, PciLocation, parse_pnp_identity, pci_capability, pci_config_dword, trim_spaces,
+};
 use crate::wmi_util;
 
 pub const NVIDIA_VENDOR_ID: u16 = 0x10DE;
@@ -87,14 +90,14 @@ pub const NVML_ARCHITECTURE_NODES: &[(u32, &str)] = &[
 ];
 
 /// NVAPI's memory type and maker enumerations, neither of which is published.
-/// Only values a bench has returned are named, each beside what CPU-Z or GPU-Z
+/// Memory type values a bench has returned are named, each beside what CPU-Z or GPU-Z
 /// read from the same card: 15 and 10 with GDDR6X by Micron, and 16 and 6 on
 /// an RTX 5070 Ti (GB203) whose GPU-Z line reads "GDDR7 (Hynix)". The first
 /// measurement contradicted the ordering these enumerations are usually quoted
 /// with, which is why nothing here is filled in from memory -- an unmeasured
 /// code prints as itself.
 pub const NVAPI_RAM_TYPES: &[(u32, &str)] = &[(15, "GDDR6X"), (16, "GDDR7")];
-pub const NVAPI_RAM_MAKERS: &[(u32, &str)] = &[(6, "SK hynix"), (10, "Micron")];
+pub const NVAPI_RAM_MAKERS: &[(u32, &str)] = &[(1, "Samsung"), (6, "SK hynix"), (10, "Micron")];
 
 pub const NVAPI_QUERIES: &[(&str, u32)] = &[
     ("initialize", 0x0150E828),
@@ -108,6 +111,9 @@ pub const NVAPI_QUERIES: &[(&str, u32)] = &[
     // Core voltage. Undocumented, like the four above it, and confirmed the
     // same way: it returns 960000 uV where HWiNFO reads 0.960 V on this card.
     ("core_voltage", 0x465F9BCF),
+    // Published in NVIDIA's nvapi_interface.h.
+    ("pci_bus", 0x1BE0B8E5),
+    ("pci_ids", 0x2DDFB66E),
 ];
 
 // The entry point shapes. The Python built each CFUNCTYPE once rather than per
@@ -120,6 +126,21 @@ type EnumFn = unsafe extern "C" fn(*mut *mut c_void, *mut u32) -> i32;
 type UintOutFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
 type TextOutFn = unsafe extern "C" fn(*mut c_void, *mut c_char) -> i32;
 type StructOutFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32;
+type PciIdsFn = unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32, *mut u32, *mut u32) -> i32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NvidiaPciKey {
+    bus: u32,
+    device_id: u32,
+    subsystem_id: u32,
+}
+
+#[derive(Clone, Copy)]
+struct NvapiPciDevice {
+    key: NvidiaPciKey,
+    handle: usize,
+    revision: u32,
+}
 
 /// The core-voltage status block: the value, with padding either side.
 #[repr(C)]
@@ -263,8 +284,7 @@ thread_local! {
 struct Nvapi {
     /// Entry point addresses by name, for the ones the driver resolved.
     resolved: HashMap<&'static str, usize>,
-    /// The first GPU's handle.
-    gpu: usize,
+    gpus: Vec<usize>,
 }
 
 impl Nvapi {
@@ -312,14 +332,21 @@ impl Nvapi {
         let enum_gpus: EnumFn = unsafe { std::mem::transmute(resolved["enum_gpus"]) };
         // SAFETY: see above.
         let status = unsafe { enum_gpus(handles.as_mut_ptr(), &mut count) };
-        if status != 0 || count == 0 {
+        if status != 0 || count == 0 || count as usize > handles.len() {
             return Err("no NVIDIA GPU enumerated".into());
         }
-        Ok(Nvapi { resolved, gpu: handles[0] as usize })
+        let gpus: Vec<_> = handles[..count as usize].iter()
+            .filter(|handle| !handle.is_null())
+            .map(|&handle| handle as usize)
+            .collect();
+        if gpus.is_empty() {
+            return Err("no NVIDIA GPU enumerated".into());
+        }
+        Ok(Nvapi { resolved, gpus })
     }
 
     /// Call an entry point shaped (handle, uint32*), or return `None`.
-    fn unsigned(&self, name: &str) -> Option<u32> {
+    fn unsigned(&self, gpu: usize, name: &str) -> Option<u32> {
         let pointer = *self.resolved.get(name)?;
         // SAFETY: every name asked for here is an entry point of the
         // (handle, uint32*) shape, resolved by its interface id.
@@ -327,10 +354,22 @@ impl Nvapi {
         let mut value = 0u32;
         // SAFETY: the handle came from NvAPI_EnumPhysicalGPUs and `value` is
         // a live local.
-        let status = unsafe { call(self.gpu as *mut c_void, &mut value) };
+        let status = unsafe { call(gpu as *mut c_void, &mut value) };
         // A negative status is NVAPI reporting the call unsupported on this
         // part; the out parameter is meaningless then and must not be used.
         if status != 0 { None } else { Some(value) }
+    }
+
+    fn pci_device(&self, handle: usize) -> Option<NvapiPciDevice> {
+        let bus = self.unsigned(handle, "pci_bus")?;
+        let pointer = *self.resolved.get("pci_ids")?;
+        // SAFETY: the pointer is NvAPI_GPU_GetPCIIdentifiers from NVIDIA's
+        // interface table. The handle and all four outputs are valid.
+        let read: PciIdsFn = unsafe { std::mem::transmute(pointer) };
+        let (mut device_id, mut subsystem_id, mut revision, mut external) = (0, 0, 0, 0);
+        let status = unsafe { read(handle as *mut c_void, &mut device_id, &mut subsystem_id, &mut revision, &mut external) };
+        let key = NvidiaPciKey { bus, device_id, subsystem_id };
+        (status == 0).then_some(NvapiPciDevice { key, handle, revision })
     }
 
     /// The core rail in microvolts, or `None`.
@@ -340,7 +379,7 @@ impl Nvapi {
     /// implementations use: version, flags, eight words this does not read,
     /// the value, and eight more. Version is size with 1 in the high half,
     /// which is how every NVAPI struct carries its version.
-    fn core_voltage_uv(&self) -> Option<u32> {
+    fn core_voltage_uv(&self, gpu: usize) -> Option<u32> {
         let pointer = *self.resolved.get("core_voltage")?;
         let mut status = NvapiVoltStatus {
             version: std::mem::size_of::<NvapiVoltStatus>() as u32 | (1 << 16),
@@ -351,14 +390,14 @@ impl Nvapi {
         let call: StructOutFn = unsafe { std::mem::transmute(pointer) };
         // SAFETY: the handle came from NvAPI_EnumPhysicalGPUs and `status` is
         // a live, versioned block of the size its version word states.
-        if unsafe { call(self.gpu as *mut c_void, (&mut status as *mut NvapiVoltStatus).cast()) } != 0 {
+        if unsafe { call(gpu as *mut c_void, (&mut status as *mut NvapiVoltStatus).cast()) } != 0 {
             return None;
         }
         if status.value_uv == 0 { None } else { Some(status.value_uv) }
     }
 
     /// Call an entry point shaped (handle, char*), or return `None`.
-    fn text(&self, name: &str) -> Option<String> {
+    fn text(&self, gpu: usize, name: &str) -> Option<String> {
         let pointer = *self.resolved.get(name)?;
         // SAFETY: every name asked for here is an entry point of the
         // (handle, char*) shape, resolved by its interface id.
@@ -366,7 +405,7 @@ impl Nvapi {
         let mut buffer = [0u8; 64];
         // SAFETY: NVAPI's short strings are NvAPI_ShortString, 64 bytes,
         // which is what `buffer` holds.
-        if unsafe { call(self.gpu as *mut c_void, buffer.as_mut_ptr().cast()) } != 0 {
+        if unsafe { call(gpu as *mut c_void, buffer.as_mut_ptr().cast()) } != 0 {
             return None;
         }
         let text = c_text(&buffer);
@@ -394,14 +433,101 @@ struct NvmlUtilization {
 
 const _: () = assert!(std::mem::size_of::<NvmlUtilization>() == 8);
 
+const NVML_PCIE_UTIL_TX_BYTES: i32 = 0;
+const NVML_PCIE_UTIL_RX_BYTES: i32 = 1;
+const NVML_FI_DEV_PCIE_REPLAY_ROLLOVER_COUNTER: u32 = 95;
+
+#[repr(C)]
+union NvmlCounterValue {
+    unsigned_int: u32,
+    unsigned_long: c_ulong,
+    unsigned_long_long: u64,
+}
+
+/// Native nvmlFieldValue_t layout for retrieving unsigned counters.
+#[repr(C)]
+struct NvmlCounterField {
+    field_id: u32,
+    scope_id: u32,
+    timestamp: i64,
+    latency: i64,
+    value_type: i32,
+    status: i32,
+    value: NvmlCounterValue,
+}
+
+const _: () = assert!(std::mem::size_of::<NvmlCounterField>() == 40);
+
+impl NvmlCounterField {
+    fn counter(&self) -> Option<u64> {
+        if self.status != 0 {
+            return None;
+        }
+        // SAFETY: NVML reports the active union member in value_type when
+        // the query succeeded. Only its unsigned integer types are read.
+        unsafe {
+            match self.value_type {
+                1 => Some(self.value.unsigned_int as u64),
+                2 => Some(self.value.unsigned_long as u64),
+                3 => Some(self.value.unsigned_long_long),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// The public nvmlPciInfo_t layout used by nvmlDeviceGetPciInfo_v3.
+#[repr(C)]
+#[derive(Default)]
+struct NvmlPciInfo {
+    legacy_bus_id: [u8; 16],
+    domain: u32,
+    bus: u32,
+    device: u32,
+    device_id: u32,
+    subsystem_id: u32,
+    bus_id: [u8; 32],
+}
+
+impl NvmlPciInfo {
+    fn key(&self) -> NvidiaPciKey {
+        NvidiaPciKey { bus: self.bus, device_id: self.device_id, subsystem_id: self.subsystem_id }
+    }
+
+    fn location(&self) -> Option<PciLocation> {
+        if self.domain != 0 {
+            return None;
+        }
+        let bus_id = c_text(&self.bus_id);
+        let function = u8::from_str_radix(bus_id.rsplit_once('.')?.1, 16).ok()?;
+        let bus = u8::try_from(self.bus).ok()?;
+        let device = u8::try_from(self.device).ok()?;
+        (device < 32 && function < 8).then_some((bus, device, function))
+    }
+
+    fn verified_location(&self) -> Option<PciLocation> {
+        let (bus, device, function) = self.location()?;
+        let matches = pci_config_dword(device, function, 0, bus)? == self.device_id
+            && pci_config_dword(device, function, 0x2c, bus)? == self.subsystem_id;
+        matches.then_some((bus, device, function))
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<NvmlPciInfo>() == 68);
+
 type NvmlStatusFn = unsafe extern "C" fn() -> i32;
+type NvmlCountFn = unsafe extern "C" fn(*mut u32) -> i32;
 type NvmlSystemTextFn = unsafe extern "C" fn(*mut c_char, u32) -> i32;
 type NvmlHandleByIndexFn = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
 type NvmlDeviceUintFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+type NvmlClockEventMaskFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> i32;
+type NvmlVideoUtilizationFn = unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32) -> i32;
 type NvmlDeviceKindUintFn = unsafe extern "C" fn(*mut c_void, i32, *mut u32) -> i32;
 type NvmlDeviceTextFn = unsafe extern "C" fn(*mut c_void, *mut c_char, u32) -> i32;
 type NvmlDeviceMemoryFn = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
 type NvmlDeviceUtilizationFn = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+type NvmlDevicePciFn = unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfo) -> i32;
+type NvmlDeviceFieldValuesFn = unsafe extern "C" fn(*mut c_void, i32, *mut NvmlCounterField) -> i32;
 
 /// The loaded NVML library.
 struct Nvml {
@@ -413,6 +539,111 @@ impl Nvml {
     /// raised in the Python: callers decide how far that error reaches.
     fn function<T: Copy>(&self, name: &str) -> Result<T, String> {
         symbol(self.library, name).ok_or_else(|| format!("nvml.dll has no {name}"))
+    }
+
+    fn device(&self, index: u32) -> Option<usize> {
+        let by_index: NvmlHandleByIndexFn = self.function("nvmlDeviceGetHandleByIndex_v2").ok()?;
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: NVML is initialized and handle is a valid out pointer.
+        (unsafe { by_index(index, &mut handle) } == 0 && !handle.is_null()).then_some(handle as usize)
+    }
+
+    fn device_text<const N: usize>(&self, device: usize, symbol: &str) -> Option<String> {
+        let read: NvmlDeviceTextFn = self.function(symbol).ok()?;
+        let mut buffer = [0u8; N];
+        // SAFETY: the device came from NVML and the call sees the actual buffer length.
+        if unsafe { read(device as *mut c_void, buffer.as_mut_ptr().cast(), N as u32) } != 0 {
+            return None;
+        }
+        let text = c_text(&buffer);
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn device_pci_info(&self, device: usize) -> Option<NvmlPciInfo> {
+        let read: NvmlDevicePciFn = self.function("nvmlDeviceGetPciInfo_v3").ok()?;
+        let mut info = NvmlPciInfo::default();
+        // SAFETY: the device came from NVML and info has the native v3 layout.
+        if unsafe { read(device as *mut c_void, &mut info) } != 0 {
+            return None;
+        }
+        Some(info)
+    }
+
+    fn device_uint(&self, device: usize, symbol: &str) -> Option<u32> {
+        let read: NvmlDeviceUintFn = self.function(symbol).ok()?;
+        let mut value = 0;
+        // SAFETY: the device came from NVML and the output value is a live u32.
+        (unsafe { read(device as *mut c_void, &mut value) } == 0).then_some(value)
+    }
+
+    fn clock_event_mask(&self, device: usize, symbol: &str, legacy_symbol: &str) -> Option<u64> {
+        let read: NvmlClockEventMaskFn = self.function(symbol).or_else(|_| self.function(legacy_symbol)).ok()?;
+        let mut mask = 0;
+        // SAFETY: both NVML exports take a device and a writable unsigned long long.
+        (unsafe { read(device as *mut c_void, &mut mask) } == 0).then_some(mask)
+    }
+
+    fn video_utilization(&self, device: usize, symbol: &str) -> Option<u32> {
+        let read: NvmlVideoUtilizationFn = self.function(symbol).ok()?;
+        let mut percent = 0;
+        let mut sampling_period_us = 0;
+        // SAFETY: NVML receives its own device handle and two writable unsigned ints.
+        (unsafe { read(device as *mut c_void, &mut percent, &mut sampling_period_us) } == 0 && percent <= 100)
+            .then_some(percent)
+    }
+
+    fn device_kind_uint(&self, device: usize, symbol: &str, selector: i32) -> Option<u32> {
+        let read: NvmlDeviceKindUintFn = self.function(symbol).ok()?;
+        let mut value = 0;
+        // SAFETY: this is an initialized NVML device with a documented
+        // selector and a writable u32 output.
+        (unsafe { read(device as *mut c_void, selector, &mut value) } == 0).then_some(value)
+    }
+
+    fn max_operating_temperature(&self, device: usize) -> Option<u32> {
+        const NVML_TEMPERATURE_THRESHOLD_GPU_MAX: i32 = 3;
+        self.device_kind_uint(device, "nvmlDeviceGetTemperatureThreshold", NVML_TEMPERATURE_THRESHOLD_GPU_MAX)
+            .filter(|celsius| (1..=150).contains(celsius))
+    }
+
+    fn current_pcie_link(&self, device: usize) -> Option<String> {
+        let generation = self.device_uint(device, "nvmlDeviceGetCurrPcieLinkGeneration")?;
+        let width = self.device_uint(device, "nvmlDeviceGetCurrPcieLinkWidth")?;
+        (generation != 0 && width != 0).then(|| pcie_link_text(generation, width))
+    }
+
+    fn pcie_replay_rollovers(&self, device: usize) -> Option<u64> {
+        let read: NvmlDeviceFieldValuesFn = self.function("nvmlDeviceGetFieldValues").ok()?;
+        let mut field = NvmlCounterField {
+            field_id: NVML_FI_DEV_PCIE_REPLAY_ROLLOVER_COUNTER,
+            scope_id: 0,
+            timestamp: 0,
+            latency: 0,
+            value_type: 0,
+            status: -1,
+            value: NvmlCounterValue { unsigned_long_long: 0 },
+        };
+        // SAFETY: NVML has a valid device and a one-element field array.
+        if unsafe { read(device as *mut c_void, 1, &mut field) } != 0 {
+            return None;
+        }
+        field.counter()
+    }
+
+    fn device_memory_total(&self, device: usize, symbol: &str) -> Option<u64> {
+        let read: NvmlDeviceMemoryFn = self.function(symbol).ok()?;
+        let mut memory = NvmlMemory::default();
+        // SAFETY: both memory structs used here have the same three-u64 layout.
+        (unsafe { read(device as *mut c_void, &mut memory) } == 0 && memory.total != 0).then_some(memory.total)
+    }
+
+    fn driver_version(&self) -> Result<Option<String>, String> {
+        let read: NvmlSystemTextFn = self.function("nvmlSystemGetDriverVersion")?;
+        let mut buffer = [0u8; 80];
+        // SAFETY: the array holds the advertised number of bytes.
+        let value = (unsafe { read(buffer.as_mut_ptr().cast(), buffer.len() as u32) } == 0)
+            .then(|| c_text(&buffer));
+        Ok(value.filter(|text| !text.is_empty()))
     }
 }
 
@@ -492,15 +723,7 @@ fn nvml_query() -> Result<NvmlFacts, String> {
 
 /// The body of [`nvml_query`]: stops at the first missing export.
 fn nvml_gather(nvml: &Nvml, found: &mut NvmlFacts) -> Result<(), String> {
-    let mut version = [0u8; 80];
-    let get_version: NvmlSystemTextFn = nvml.function("nvmlSystemGetDriverVersion")?;
-    // SAFETY: the buffer holds the 80 bytes the length argument states.
-    if unsafe { get_version(version.as_mut_ptr().cast(), 80) } == 0 {
-        let text = c_text(&version);
-        if !text.is_empty() {
-            found.driver_version = Some(text);
-        }
-    }
+    found.driver_version = nvml.driver_version()?;
 
     let mut handle: *mut c_void = std::ptr::null_mut();
     let by_index: NvmlHandleByIndexFn = nvml.function("nvmlDeviceGetHandleByIndex_v2")?;
@@ -564,6 +787,16 @@ pub fn pcie_link_text(generation: u32, width: u32) -> String {
     format!("PCIe {generation}.0 x{width}")
 }
 
+fn resizable_bar_state(bar1: Option<u64>, frame_buffer: Option<u64>) -> Option<&'static str> {
+    let (bar1, frame_buffer) = (bar1?, frame_buffer?);
+    if bar1 == 0 || frame_buffer == 0 {
+        return None;
+    }
+    // The aperture is a power of two. The driver's usable frame buffer can
+    // be slightly larger or smaller than the nearest aperture size.
+    Some(if bar1 as u128 * 10 >= frame_buffer as u128 * 9 { "Enabled" } else { "Disabled" })
+}
+
 fn named(table: &[(u32, &str)], code: Option<u32>, prefix: &str) -> Option<String> {
     let code = code?;
     Some(
@@ -573,6 +806,13 @@ fn named(table: &[(u32, &str)], code: Option<u32>, prefix: &str) -> Option<Strin
             .map(|(_, name)| name.to_string())
             .unwrap_or_else(|| format!("{prefix} {code}")),
     )
+}
+
+fn board_vendor_text(vendor: u16) -> String {
+    BOARD_VENDORS.iter()
+        .find(|(id, _)| *id == vendor)
+        .map(|(_, name)| name.to_string())
+        .unwrap_or_else(|| format!("0x{vendor:04X}"))
 }
 
 /// What the card reports, as a map of display strings.
@@ -614,15 +854,7 @@ fn read_gpu_uncached(pnp_device_ids: Option<&[String]>) -> Result<GpuInfo, Strin
             return Ok(found);
         }
         found.insert("revision", format!("{:02X}", pci.revision));
-        let vendor = pci.subsystem_vendor_id;
-        found.insert(
-            "board_manufacturer",
-            BOARD_VENDORS
-                .iter()
-                .find(|(id, _)| *id == vendor)
-                .map(|(_, name)| name.to_string())
-                .unwrap_or_else(|| format!("0x{vendor:04X}")),
-        );
+        found.insert("board_manufacturer", board_vendor_text(pci.subsystem_vendor_id));
     }
 
     let nvml = nvml_query()?;
@@ -641,51 +873,47 @@ fn read_gpu_uncached(pnp_device_ids: Option<&[String]>) -> Result<GpuInfo, Strin
     if let Some((generation, width)) = nvml.pcie_link.filter(|(generation, _)| *generation != 0) {
         found.insert("pcie_link", pcie_link_text(generation, width));
     }
-    if let (Some(bar1), Some(frame_buffer)) = (nvml.bar1_total, nvml.frame_buffer_total) {
-        if bar1 != 0 && frame_buffer != 0 {
-            // Enabled means the aperture reaches the frame buffer. Compared with
-            // room to spare rather than exactly: the aperture is a power of two
-            // and the frame buffer is not, so an enabled card can report slightly
-            // either side of its own memory size.
-            let enabled = bar1 as f64 >= frame_buffer as f64 * 0.9;
-            found.insert("resizable_bar", if enabled { "Enabled" } else { "Disabled" }.into());
-        }
+    if let Some(state) = resizable_bar_state(nvml.bar1_total, nvml.frame_buffer_total) {
+        found.insert("resizable_bar", state.into());
     }
 
     let Ok(nvapi) = Nvapi::open() else {
         return Ok(found);
     };
+    gather_nvapi(&nvapi, nvapi.gpus[0], &mut found);
+    Ok(found)
+}
 
+fn gather_nvapi(nvapi: &Nvapi, gpu: usize, found: &mut GpuInfo) {
     // The core family, as the driver reports it. The SKU suffix CPU-Z adds
     // ("-250") is not readable anywhere, so it is not shown.
-    if let Some(code_name) = nvapi.text("short_name") {
+    if let Some(code_name) = nvapi.text(gpu, "short_name") {
         found.insert("code_name", code_name);
     }
-    if let Some(cores) = nvapi.unsigned("core_count").filter(|cores| *cores != 0) {
+    if let Some(cores) = nvapi.unsigned(gpu, "core_count").filter(|cores| *cores != 0) {
         found.insert("cores", cores.to_string());
     }
     // Reported in kilobytes, less the part of the frame buffer the driver
     // keeps for itself: 12576256 KB on a 12 GB card, 15.89 GB on a 16 GB one.
     // Shown as the memory the card carries, the whole gigabytes GPU-Z gives
     // (16384 MB); what is held back is well under half a gigabyte.
-    if let Some(frame_buffer_kb) = nvapi.unsigned("frame_buffer_kb").filter(|kb| *kb != 0) {
+    if let Some(frame_buffer_kb) = nvapi.unsigned(gpu, "frame_buffer_kb").filter(|kb| *kb != 0) {
         found.insert(
             "memory_size",
             format!("{} GB", numfmt::round_int(frame_buffer_kb as f64 / 1048576.0)),
         );
     }
-    if let Some(width) = nvapi.unsigned("ram_bus_width").filter(|width| *width != 0) {
+    if let Some(width) = nvapi.unsigned(gpu, "ram_bus_width").filter(|width| *width != 0) {
         found.insert("bus_width", format!("{width} bits"));
     }
     for (key, table, query, prefix) in [
         ("memory_type", NVAPI_RAM_TYPES, "ram_type", "Type"),
         ("memory_vendor", NVAPI_RAM_MAKERS, "ram_maker", "Maker"),
     ] {
-        if let Some(name) = named(table, nvapi.unsigned(query), prefix) {
+        if let Some(name) = named(table, nvapi.unsigned(gpu, query), prefix) {
             found.insert(key, name);
         }
     }
-    Ok(found)
 }
 
 // --- Live card readings, for the Telemetry window.
@@ -703,11 +931,11 @@ pub const NVML_CLOCK_GRAPHICS: i32 = 0;
 pub const NVML_CLOCK_MEM: i32 = 2;
 pub const NVML_CLOCK_VIDEO: i32 = 3;
 
-/// An open NVML session on the first card.
+/// An open NVML session, with the first card cached for existing sensor rows.
 struct SensorSession {
     nvml: Nvml,
     /// The nvmlDevice_t, kept as an address.
-    handle: usize,
+    handle: Option<usize>,
 }
 
 /// One live session: unset before the first attempt, `None` once it has
@@ -715,7 +943,7 @@ struct SensorSession {
 static SENSOR_SESSION: Memo<Option<Arc<SensorSession>>> = Memo::new();
 static SENSOR_LOCK: Mutex<()> = Mutex::new(());
 
-/// The session for the first card, or `None`. Opened once.
+/// The NVML session, opened once per process.
 fn sensor_session() -> Option<Arc<SensorSession>> {
     SENSOR_SESSION.get_or_init(open_sensor_session)
 }
@@ -727,20 +955,421 @@ fn open_sensor_session() -> Option<Arc<SensorSession>> {
     if unsafe { init() } != 0 {
         return None;
     }
-    let by_index: Option<NvmlHandleByIndexFn> = nvml.function("nvmlDeviceGetHandleByIndex_v2").ok();
-    if let Some(by_index) = by_index {
-        let mut handle: *mut c_void = std::ptr::null_mut();
-        // SAFETY: `handle` is a live local that receives an nvmlDevice_t.
-        if unsafe { by_index(0, &mut handle) } == 0 {
-            return Some(Arc::new(SensorSession { nvml, handle: handle as usize }));
+    let handle = nvml.device(0);
+    Some(Arc::new(SensorSession { nvml, handle }))
+}
+
+pub(crate) struct NvidiaAdapter {
+    pub index: u32,
+    pub fields: GpuInfo,
+    pub pci_location: Option<PciLocation>,
+    device: usize,
+    nvapi_device: Option<usize>,
+    sensors: Mutex<Option<AdapterSample>>,
+}
+
+struct AdapterSample {
+    sampled_at: Instant,
+    readings: GpuSensors,
+    pcie_replays: Option<u32>,
+}
+
+fn performance_state_text(state: u32) -> Option<String> {
+    (state <= 15).then(|| format!("P{state}"))
+}
+
+fn clock_event_reasons(mut mask: u64) -> String {
+    // The flag values come from NVIDIA's nvml.h.
+    let mut reasons = Vec::new();
+    for (flag, reason) in [
+        (0x001, "GPU idle"),
+        (0x002, "Application clocks"),
+        (0x004, "Software power cap"),
+        (0x008, "Hardware slowdown"),
+        (0x010, "Sync boost"),
+        (0x020, "Software thermal slowdown"),
+        (0x040, "Hardware thermal slowdown"),
+        (0x080, "Hardware power brake"),
+        (0x100, "Display clock setting"),
+        (0x200, "Board limit"),
+        (0x400, "Reliability"),
+    ] {
+        if mask & flag != 0 {
+            reasons.push(reason.to_owned());
+            mask &= !flag;
         }
     }
-    let shutdown: NvmlStatusFn = nvml.function("nvmlShutdown").ok()?;
-    // SAFETY: paired with the successful nvmlInit_v2 above.
-    unsafe {
-        shutdown();
+    if mask != 0 {
+        reasons.push(format!("Other (0x{mask:X})"));
     }
-    None
+    if reasons.is_empty() { "None".to_owned() } else { reasons.join(", ") }
+}
+
+fn replay_rate(previous: u32, current: u32, elapsed: Duration) -> Option<f64> {
+    // Resetting the GPU or wrapping the counter creates a new baseline.
+    if elapsed.is_zero() {
+        return None;
+    }
+    Some(f64::from(current.checked_sub(previous)?) / elapsed.as_secs_f64())
+}
+
+impl NvidiaAdapter {
+    pub(crate) fn current_link(&self) -> Option<String> {
+        let _guard = SENSOR_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = sensor_session()?;
+        session.nvml.current_pcie_link(self.device)
+    }
+
+    pub(crate) fn sensor_value(&self, label: &str) -> Option<String> {
+        // Several Telemetry rows read one device during the same tick.
+        // Cache by adapter and time so a hidden row cannot drive sampling.
+        let mut sample = self.sensors.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if sample.as_ref().is_none_or(|sample| sample.sampled_at.elapsed() >= Duration::from_millis(500)) {
+            *sample = Some(self.sensor_snapshot(sample.as_ref()));
+        }
+        sample.as_ref()?.readings.get(label).cloned()
+    }
+
+    fn sensor_snapshot(&self, previous: Option<&AdapterSample>) -> AdapterSample {
+        let _guard = SENSOR_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(session) = sensor_session() else {
+            return AdapterSample { sampled_at: Instant::now(), readings: GpuSensors::new(), pcie_replays: None };
+        };
+        let nvml = &session.nvml;
+        let mut found = read_device_sensors(nvml, self.device, "MiB", || {
+            let handle = self.nvapi_device?;
+            nvapi_session()?.core_voltage_uv(handle)
+        });
+        if let Some(state) = nvml.device_uint(self.device, "nvmlDeviceGetPerformanceState").and_then(performance_state_text) {
+            found.insert("GPU Performance State", state);
+        }
+        if let Some(mask) = nvml.clock_event_mask(
+            self.device, "nvmlDeviceGetCurrentClocksEventReasons", "nvmlDeviceGetCurrentClocksThrottleReasons",
+        ) {
+            found.insert("GPU Clock Event Reasons", clock_event_reasons(mask));
+        }
+        for (label, symbol) in [
+            ("GPU Video Encoder Utilization", "nvmlDeviceGetEncoderUtilization"),
+            ("GPU Video Decoder Utilization", "nvmlDeviceGetDecoderUtilization"),
+        ] {
+            if let Some(percent) = nvml.video_utilization(self.device, symbol) {
+                found.insert(label, format!("{percent} %"));
+            }
+        }
+        if let Some(celsius) = nvml.max_operating_temperature(self.device) {
+            found.insert("GPU Max Operating Temp", format!("{celsius} °C"));
+        }
+        if let Some(link) = nvml.current_pcie_link(self.device) {
+            found.insert("GPU PCIe Active Link", link);
+        }
+        for (label, direction) in [
+            ("GPU PCIe TX", NVML_PCIE_UTIL_TX_BYTES), ("GPU PCIe RX", NVML_PCIE_UTIL_RX_BYTES),
+        ] {
+            if let Some(rate) = nvml.device_kind_uint(self.device, "nvmlDeviceGetPcieThroughput", direction) {
+                found.insert(label, format!("{rate} KB/s"));
+            }
+        }
+        let sampled_at = Instant::now();
+        let pcie_replays = nvml.device_uint(self.device, "nvmlDeviceGetPcieReplayCounter");
+        if let Some(current) = pcie_replays {
+            found.insert("GPU PCIe Replays", current.to_string());
+            if let Some(previous) = previous
+                && let Some(prior) = previous.pcie_replays
+                && let Some(rate) = replay_rate(prior, current, sampled_at.duration_since(previous.sampled_at))
+            {
+                found.insert("GPU PCIe Replay Rate", format!("{rate:.1} /s"));
+            }
+        }
+        if let Some(rollovers) = nvml.pcie_replay_rollovers(self.device) {
+            found.insert("GPU PCIe Replay Rollovers", rollovers.to_string());
+        }
+        AdapterSample { sampled_at, readings: found, pcie_replays }
+    }
+}
+
+fn matching_nvapi_device(
+    key: NvidiaPciKey,
+    nvml_keys: impl Iterator<Item = NvidiaPciKey>,
+    nvapi_devices: &[NvapiPciDevice],
+) -> Option<NvapiPciDevice> {
+    // NVAPI provides a bus number without a domain. Require one match on
+    // both sides so cards on several domains cannot share NVAPI readings.
+    if nvml_keys.filter(|&candidate| candidate == key).take(2).count() != 1 {
+        return None;
+    }
+    let mut matches = nvapi_devices.iter().filter(|device| device.key == key);
+    let device = *matches.next()?;
+    matches.next().is_none().then_some(device)
+}
+
+#[cfg(test)]
+#[test]
+fn adapter_matching_is_independent_of_index_and_refuses_ambiguous_pci_keys() {
+    let asus = NvidiaPciKey { bus: 1, device_id: 0x2d04_10de, subsystem_id: 0x8a07_1043 };
+    let msi = NvidiaPciKey { bus: 2, device_id: 0x2d04_10de, subsystem_id: 0x5351_1462 };
+    let wrong_board = NvidiaPciKey { subsystem_id: msi.subsystem_id, ..asus };
+    let asus_api = NvapiPciDevice { key: asus, handle: 10, revision: 0xa1 };
+    let msi_api = NvapiPciDevice { key: msi, handle: 20, revision: 0xa1 };
+    let reversed = [msi_api, asus_api];
+
+    assert_eq!(matching_nvapi_device(asus, [asus, msi].into_iter(), &reversed).unwrap().handle, 10);
+    assert_eq!(matching_nvapi_device(msi, [asus, msi].into_iter(), &reversed).unwrap().handle, 20);
+    assert!(matching_nvapi_device(wrong_board, [wrong_board].into_iter(), &reversed).is_none());
+    assert!(matching_nvapi_device(asus, [asus, asus].into_iter(), &reversed).is_none());
+    assert!(matching_nvapi_device(asus, [asus].into_iter(), &[asus_api, asus_api]).is_none());
+}
+
+fn architecture_name(code: u32) -> Option<&'static str> {
+    // NVML's published NVML_DEVICE_ARCH_* identifiers.
+    match code {
+        2 => Some("Kepler"),
+        3 => Some("Maxwell"),
+        4 => Some("Pascal"),
+        5 => Some("Volta"),
+        6 => Some("Turing"),
+        7 => Some("Ampere"),
+        8 => Some("Ada Lovelace"),
+        9 => Some("Hopper"),
+        10 => Some("Blackwell"),
+        _ => None,
+    }
+}
+
+fn endpoint_link((bus, device, function): PciLocation) -> Option<String> {
+    let read = |offset| pci_config_dword(device, function, offset, bus);
+    let cap = pci_capability((bus, device, function), PCI_EXPRESS_CAPABILITY)?;
+    let link = read(cap + 0x0c)?;
+    let generation = link & 0xf;
+    let width = (link >> 4) & 0x3f;
+    (matches!(generation, 1..=7) && matches!(width, 1 | 2 | 4 | 8 | 12 | 16 | 32))
+        .then(|| pcie_link_text(generation, width))
+}
+
+#[cfg(windows)]
+mod windows_driver {
+    use super::*;
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        DIGCF_PRESENT, GUID_DEVCLASS_DISPLAY, HDEVINFO, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+        SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceInstanceIdW, SetupDiGetDevicePropertyW,
+    };
+    use windows::Win32::Devices::Properties::{
+        DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_DriverDate,
+        DEVPROP_TYPE_FILETIME, DEVPROP_TYPE_INT32, DEVPROP_TYPE_UINT32, DEVPROPTYPE,
+    };
+    use windows::Win32::Foundation::{DEVPROPKEY, FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::FileTimeToSystemTime;
+    use windows::core::PCWSTR;
+
+    type DriverDates = BTreeMap<(PciLocation, u32, u32), Option<String>>;
+
+    struct DisplayDeviceSet(HDEVINFO);
+
+    impl Drop for DisplayDeviceSet {
+        fn drop(&mut self) {
+            // SAFETY: The owned device information set came from SetupDiGetClassDevsW.
+            let _ = unsafe { SetupDiDestroyDeviceInfoList(self.0) };
+        }
+    }
+
+    fn property<const N: usize>(
+        set: HDEVINFO, device: &SP_DEVINFO_DATA, key: &DEVPROPKEY, types: &[DEVPROPTYPE],
+    ) -> Option<[u8; N]> {
+        let (mut data, mut kind, mut length) = ([0u8; N], DEVPROPTYPE(0), 0u32);
+        // SAFETY: The device belongs to the open set, and all output buffers are live.
+        unsafe { SetupDiGetDevicePropertyW(set, device, key, &mut kind, Some(&mut data), Some(&mut length), 0) }.ok()?;
+        (length as usize == N && types.contains(&kind)).then_some(data)
+    }
+
+    fn driver_date(set: HDEVINFO, device: &SP_DEVINFO_DATA) -> Option<((PciLocation, u32, u32), String)> {
+        let mut instance = [0u16; 200];
+        let mut length = 0;
+        // SAFETY: The device belongs to the open set, and the output has space for the instance ID.
+        unsafe { SetupDiGetDeviceInstanceIdW(set, device, Some(&mut instance), Some(&mut length)) }.ok()?;
+        let instance = String::from_utf16(instance.get(..length.checked_sub(1)? as usize)?).ok()?;
+        let identity = parse_pnp_identity(&PNP_IDENTITY, instance.strip_prefix("PCI\\")?)?;
+        if identity.vendor_id != NVIDIA_VENDOR_ID {
+            return None;
+        }
+        let numbers = [DEVPROP_TYPE_UINT32, DEVPROP_TYPE_INT32];
+        let bus = u8::try_from(u32::from_le_bytes(property(set, device, &DEVPKEY_Device_BusNumber, &numbers)?)).ok()?;
+        let address = u32::from_le_bytes(property(set, device, &DEVPKEY_Device_Address, &numbers)?);
+        let (slot, function) = (address >> 16, address & 0xffff);
+        if slot >= 32 || function >= 8 {
+            return None;
+        }
+        let date = u64::from_le_bytes(property(set, device, &DEVPKEY_Device_DriverDate, &[DEVPROP_TYPE_FILETIME])?);
+        if date == 0 {
+            return None;
+        }
+        let date = FILETIME { dwLowDateTime: date as u32, dwHighDateTime: (date >> 32) as u32 };
+        let mut day = SYSTEMTIME::default();
+        // SAFETY: The date and output structure are initialized.
+        unsafe { FileTimeToSystemTime(&date, &mut day) }.ok()?;
+        let location = (bus, slot as u8, function as u8);
+        let id = (u32::from(identity.device_id) << 16) | u32::from(identity.vendor_id);
+        let subsystem = (u32::from(identity.subsystem_device_id) << 16) | u32::from(identity.subsystem_vendor_id);
+        Some(((location, id, subsystem), format!("{:04}-{:02}-{:02}", day.wYear, day.wMonth, day.wDay)))
+    }
+
+    pub(super) fn read() -> DriverDates {
+        // SAFETY: A valid class GUID and a null enumerator and parent select present display devices.
+        let set = unsafe { SetupDiGetClassDevsW(Some(&GUID_DEVCLASS_DISPLAY), PCWSTR::null(), None, DIGCF_PRESENT) };
+        let Ok(set) = set else { return BTreeMap::new() };
+        let set = DisplayDeviceSet(set);
+        let mut dates = BTreeMap::new();
+        for index in 0.. {
+            let mut device = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
+            // SAFETY: The device set is open and cbSize describes the output structure.
+            if unsafe { SetupDiEnumDeviceInfo(set.0, index, &mut device) }.is_err() {
+                break;
+            }
+            if let Some((key, date)) = driver_date(set.0, &device) {
+                dates.entry(key).and_modify(|date| *date = None).or_insert(Some(date));
+            }
+        }
+        dates
+    }
+
+    pub(super) fn for_adapter<'a>(pci: &NvmlPciInfo, dates: &'a DriverDates) -> Option<&'a str> {
+        dates.get(&(pci.location()?, pci.device_id, pci.subsystem_id))?.as_deref()
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn driver_date_matches_the_exact_pci_function_and_subsystem() {
+        let dates = BTreeMap::from([
+            (((1, 0, 0), 0x2d04_10de, 0x8a07_1043), Some("2025-06-24".into())),
+            (((2, 0, 0), 0x2d04_10de, 0x5351_1462), Some("2025-09-10".into())),
+        ]);
+        let mut pci = NvmlPciInfo { bus: 2, device_id: 0x2d04_10de, subsystem_id: 0x5351_1462, ..Default::default() };
+        let bdf = b"00000000:02:00.0";
+        pci.bus_id[..bdf.len()].copy_from_slice(bdf);
+        assert_eq!(for_adapter(&pci, &dates), Some("2025-09-10"));
+        pci.subsystem_id = 0x8a07_1043;
+        assert_eq!(for_adapter(&pci, &dates), None);
+        pci.subsystem_id = 0x5351_1462;
+        pci.bus_id[bdf.len() - 1] = b'1';
+        assert_eq!(for_adapter(&pci, &dates), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn card_capability_checks_pci_identity_and_uses_endpoint_width() {
+    let mut pci = NvmlPciInfo { bus: 2, device_id: 0x2d04_10de, subsystem_id: 0x5351_1462, ..Default::default() };
+    let bdf = b"00000000:02:00.0";
+    pci.bus_id[..bdf.len()].copy_from_slice(bdf);
+    crate::system_identity::set_thread_config_space(Some(Box::new(|device, function, offset, bus| {
+        if (bus, device, function) != (2, 0, 0) {
+            return None;
+        }
+        match offset {
+            0x00 => Some(0x2d04_10de),
+            0x2c => Some(0x5351_1462),
+            0x34 => Some(0x70),
+            0x70 => Some(0x10),
+            0x7c => Some((8 << 4) | 5),
+            _ => None,
+        }
+    })));
+    assert_eq!(pci.verified_location().and_then(endpoint_link).as_deref(), Some("PCIe 5.0 x8"));
+    pci.subsystem_id = 0x8a07_1043;
+    assert_eq!(pci.verified_location().and_then(endpoint_link), None);
+    crate::system_identity::set_thread_config_space(None);
+}
+
+fn nvml_adapter_fields(
+    nvml: &Nvml, device: usize, driver_version: Option<&str>, pci: Option<&NvmlPciInfo>,
+    pci_location: Option<PciLocation>,
+) -> GpuInfo {
+    let mut fields = GpuInfo::new();
+    let architecture = nvml.device_uint(device, "nvmlDeviceGetArchitecture");
+    let name = nvml.device_text::<96>(device, "nvmlDeviceGetName");
+    let technology = name.as_deref()
+        .filter(|model| model.contains("GeForce"))
+        .and(architecture)
+        .and_then(|code| NVML_ARCHITECTURE_NODES.iter().find(|&&(id, _)| id == code))
+        .map(|&(_, node)| node.to_string());
+    let frame_buffer = nvml.device_memory_total(device, "nvmlDeviceGetMemoryInfo");
+    let bar1 = nvml.device_memory_total(device, "nvmlDeviceGetBAR1MemoryInfo");
+    let generation_text = |symbol| {
+        nvml.device_uint(device, symbol).filter(|&generation| (1..=7).contains(&generation))
+            .map(|generation| format!("PCIe {generation}.0"))
+    };
+    for (field, value) in [
+        ("technology", technology),
+        ("name", name),
+        ("driver_version", driver_version.map(str::to_string)),
+        ("vbios_version", nvml.device_text::<NVML_VBIOS_LENGTH>(device, "nvmlDeviceGetVbiosVersion")),
+        ("pci_address", pci.map(|pci| c_text(&pci.bus_id)).filter(|text| !text.is_empty())),
+        ("board_manufacturer", pci.map(|pci| pci.subsystem_id as u16).filter(|&vendor| vendor != 0 && vendor != u16::MAX)
+            .map(board_vendor_text)),
+        ("architecture", architecture.and_then(architecture_name).map(str::to_string)),
+        ("cores", nvml.device_uint(device, "nvmlDeviceGetNumGpuCores").filter(|&value| value != 0)
+            .map(|value| value.to_string())),
+        ("bus_width", nvml.device_uint(device, "nvmlDeviceGetMemoryBusWidth").filter(|&value| value != 0)
+            .map(|value| format!("{value} bits"))),
+        ("usable_vram", frame_buffer.map(|bytes| format!("{} MiB", bytes >> 20))),
+        ("bar1_aperture", bar1.map(|bytes| format!("{} MiB", bytes >> 20))),
+        ("resizable_bar", resizable_bar_state(bar1, frame_buffer).map(str::to_string)),
+        ("pcie_device_capability", pci_location.and_then(endpoint_link)
+            .or_else(|| generation_text("nvmlDeviceGetGpuMaxPcieLinkGeneration"))),
+        ("pcie_system_max_generation", generation_text("nvmlDeviceGetMaxPcieLinkGeneration")),
+        ("supported_clock_event_mask", nvml.clock_event_mask(
+            device, "nvmlDeviceGetSupportedClocksEventReasons", "nvmlDeviceGetSupportedClocksThrottleReasons",
+        ).map(|mask| format!("0x{mask:016X}"))),
+    ] {
+        if let Some(value) = value {
+            fields.insert(field, value);
+        }
+    }
+    fields
+}
+
+/// Read separate identities for every NVIDIA adapter on the same NVML session.
+pub(crate) fn graphics_adapters() -> Vec<NvidiaAdapter> {
+    let _guard = SENSOR_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(session) = sensor_session() else { return Vec::new() };
+    let nvml = &session.nvml;
+    let Ok(count_devices) = nvml.function::<NvmlCountFn>("nvmlDeviceGetCount_v2") else { return Vec::new() };
+    let mut count = 0;
+    // SAFETY: NVML is initialized and count is a valid output value.
+    if unsafe { count_devices(&mut count) } != 0 {
+        return Vec::new();
+    }
+    let nvml_devices: Vec<_> = (0..count).filter_map(|index| {
+        let device = nvml.device(index)?;
+        Some((index, device, nvml.device_pci_info(device)))
+    }).collect();
+    let version = nvml.driver_version().ok().flatten();
+    #[cfg(windows)]
+    let driver_dates = if nvml_devices.is_empty() { BTreeMap::new() } else { windows_driver::read() };
+    let nvapi = (!nvml_devices.is_empty()).then(nvapi_session).flatten();
+    let nvapi_devices: Vec<_> = nvapi.as_ref().into_iter()
+        .flat_map(|api| api.gpus.iter().filter_map(|&handle| api.pci_device(handle)))
+        .collect();
+    nvml_devices.iter().map(|(index, device, pci)| {
+        let pci_location = pci.as_ref().and_then(NvmlPciInfo::verified_location);
+        let mut fields = nvml_adapter_fields(nvml, *device, version.as_deref(), pci.as_ref(), pci_location);
+        #[cfg(windows)]
+        if let Some(date) = pci.as_ref().and_then(|pci| windows_driver::for_adapter(pci, &driver_dates)) {
+            fields.insert("driver_date", date.to_string());
+        }
+        let mut nvapi_device = None;
+        if let (Some(api), Some(pci)) = (&nvapi, pci) {
+            let keys = nvml_devices.iter().filter_map(|(_, _, pci)| pci.as_ref().map(NvmlPciInfo::key));
+            if let Some(adapter) = matching_nvapi_device(pci.key(), keys, &nvapi_devices) {
+                gather_nvapi(api, adapter.handle, &mut fields);
+                fields.insert("revision", format!("{:02X}", adapter.revision));
+                nvapi_device = Some(adapter.handle);
+            }
+        }
+        NvidiaAdapter {
+            index: *index, fields, device: *device, nvapi_device,
+            pci_location,
+            sensors: Mutex::new(None),
+        }
+    }).collect()
 }
 
 /// Live readings keyed by row name, or empty when the card cannot be read.
@@ -752,8 +1381,20 @@ pub fn read_gpu_sensors() -> GpuSensors {
     let Some(session) = sensor_session() else {
         return GpuSensors::new();
     };
+    let Some(handle) = session.handle else {
+        return GpuSensors::new();
+    };
+    read_device_sensors(&session.nvml, handle, "MB", voltage_session_read)
+}
+
+fn read_device_sensors(
+    nvml: &Nvml,
+    handle: usize,
+    memory_unit: &str,
+    voltage: impl FnOnce() -> Option<u32>,
+) -> GpuSensors {
     let mut found = GpuSensors::new();
-    if read_session_sensors(&session, &mut found).is_err() {
+    if read_session_sensors(nvml, handle, memory_unit, &mut found).is_err() {
         // An export missing from this NVML ends the reading where it stood.
         return found;
     }
@@ -761,15 +1402,14 @@ pub fn read_gpu_sensors() -> GpuSensors {
     // Core voltage is NVAPI's, not NVML's. Its own session, opened once
     // and kept: a card whose driver has NVML but not NVAPI still gets
     // everything above.
-    if let Some(microvolts) = voltage_session_read().filter(|uv| *uv != 0) {
+    if let Some(microvolts) = voltage().filter(|uv| *uv != 0) {
         found.insert("GPU Core Voltage", format!("{:.3} V", microvolts as f64 / 1e6));
     }
     found
 }
 
-fn read_session_sensors(session: &SensorSession, found: &mut GpuSensors) -> Result<(), String> {
-    let nvml = &session.nvml;
-    let handle = session.handle as *mut c_void;
+fn read_session_sensors(nvml: &Nvml, handle: usize, memory_unit: &str, found: &mut GpuSensors) -> Result<(), String> {
+    let handle = handle as *mut c_void;
     let unsigned = |call: NvmlDeviceUintFn| {
         let mut value = 0u32;
         // SAFETY: a device handle NVML gave out, and a live out parameter.
@@ -818,13 +1458,16 @@ fn read_session_sensors(session: &SensorSession, found: &mut GpuSensors) -> Resu
     // SAFETY: a device handle NVML gave out; nvmlUtilization_t is two u32s.
     if unsafe { get_utilization(handle, &mut utilization) } == 0 {
         found.insert("GPU Utilization", format!("{} %", utilization.gpu));
+        if utilization.memory <= 100 {
+            found.insert("GPU Memory Controller Utilization", format!("{} %", utilization.memory));
+        }
     }
 
     let mut memory = NvmlMemory::default();
     let get_memory: NvmlDeviceMemoryFn = nvml.function("nvmlDeviceGetMemoryInfo")?;
     // SAFETY: a device handle NVML gave out; nvmlMemory_t is three u64s.
     if unsafe { get_memory(handle, &mut memory) } == 0 {
-        found.insert("GPU Memory Used", format!("{} MB", memory.used / 1048576));
+        found.insert("GPU Memory Used", format!("{} {memory_unit}", memory.used / 1048576));
     }
     Ok(())
 }
@@ -832,11 +1475,15 @@ fn read_session_sensors(session: &SensorSession, found: &mut GpuSensors) -> Resu
 /// The NVAPI session the voltage row uses: unset before the first attempt,
 /// `None` once it has failed, so a card without it is asked once rather than
 /// every tick.
-static VOLTAGE_SESSION: Memo<Option<Arc<Nvapi>>> = Memo::new();
+static NVAPI_SESSION: Memo<Option<Arc<Nvapi>>> = Memo::new();
+
+fn nvapi_session() -> Option<Arc<Nvapi>> {
+    NVAPI_SESSION.get_or_init(|| Nvapi::open().ok().map(Arc::new))
+}
 
 fn voltage_session_read() -> Option<u32> {
-    let session = VOLTAGE_SESSION.get_or_init(|| Nvapi::open().ok().map(Arc::new))?;
-    session.core_voltage_uv()
+    let session = nvapi_session()?;
+    session.core_voltage_uv(session.gpus[0])
 }
 
 #[cfg(test)]
@@ -850,6 +1497,50 @@ mod tests {
 
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn performance_state_requires_a_known_nvml_state() {
+        assert_eq!(performance_state_text(0).as_deref(), Some("P0"));
+        assert_eq!(performance_state_text(15).as_deref(), Some("P15"));
+        assert_eq!(performance_state_text(32), None);
+    }
+
+    #[test]
+    fn clock_event_reasons_distinguish_clear_active_and_unknown_flags() {
+        assert_eq!(clock_event_reasons(0), "None");
+        assert_eq!(clock_event_reasons(0x024), "Software power cap, Software thermal slowdown");
+        assert_eq!(clock_event_reasons(0x8000_0000_0000_0400), "Reliability, Other (0x8000000000000000)");
+    }
+
+    #[test]
+    fn replay_rate_uses_the_elapsed_sample_time_and_discards_counter_resets() {
+        assert_eq!(replay_rate(20, 26, Duration::from_millis(500)), Some(12.0));
+        assert_eq!(replay_rate(20, 20, Duration::from_millis(500)), Some(0.0));
+        assert_eq!(replay_rate(20, 1, Duration::from_millis(500)), None);
+        assert_eq!(replay_rate(20, 26, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn nvml_counter_fields_require_a_successful_unsigned_value() {
+        let mut field = NvmlCounterField {
+            field_id: NVML_FI_DEV_PCIE_REPLAY_ROLLOVER_COUNTER,
+            scope_id: 0,
+            timestamp: 0,
+            latency: 0,
+            value_type: 1,
+            status: 0,
+            value: NvmlCounterValue { unsigned_int: 0 },
+        };
+        assert_eq!(field.counter(), Some(0));
+        field.value_type = 3;
+        field.value = NvmlCounterValue { unsigned_long_long: u64::from(u32::MAX) + 2 };
+        assert_eq!(field.counter(), Some(u64::from(u32::MAX) + 2));
+        field.status = 3;
+        assert_eq!(field.counter(), None);
+        field.status = 0;
+        field.value_type = 0;
+        assert_eq!(field.counter(), None);
+    }
 
     const BENCH_CARD: u16 = 0x2786; // AD104, the RTX 4070 on the bench
     const OTHER_CARD: u16 = 0x1B80; // Pascal, a GTX 1080
@@ -1117,7 +1808,7 @@ mod tests {
         // contradicted the ordering they are usually quoted with. Filling in
         // the rest from memory is the mistake this guards.
         assert_eq!(NVAPI_RAM_TYPES, &[(15, "GDDR6X"), (16, "GDDR7")]);
-        assert_eq!(NVAPI_RAM_MAKERS, &[(6, "SK hynix"), (10, "Micron")]);
+        assert_eq!(NVAPI_RAM_MAKERS, &[(1, "Samsung"), (6, "SK hynix"), (10, "Micron")]);
     }
 
     #[test]
@@ -1173,10 +1864,11 @@ mod tests {
     fn nvapi_resolves_by_interface_id_and_reads_through_the_shapes() {
         nvapi(Some("  AD104 "), &[("core_count", 5888), ("ram_bus_width", 192)]);
         let session = Nvapi::open().unwrap();
-        assert_eq!(session.text("short_name").as_deref(), Some("AD104"));
-        assert_eq!(session.unsigned("core_count"), Some(5888));
-        assert_eq!(session.unsigned("ram_type"), None);
-        assert_eq!(session.core_voltage_uv(), Some(960_000));
+        let gpu = session.gpus[0];
+        assert_eq!(session.text(gpu, "short_name").as_deref(), Some("AD104"));
+        assert_eq!(session.unsigned(gpu, "core_count"), Some(5888));
+        assert_eq!(session.unsigned(gpu, "ram_type"), None);
+        assert_eq!(session.core_voltage_uv(gpu), Some(960_000));
         assert_eq!(VOLTAGE_VERSION.with(Cell::get), 76 | (1 << 16));
     }
 

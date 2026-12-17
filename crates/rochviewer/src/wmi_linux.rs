@@ -22,6 +22,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::WmiObject;
+pub use super::smbios::{SmbiosStructure, module_capacity, parse_smbios, physical_memory_array_from, physical_memory_from};
 use crate::hardware::hw;
 
 const DMI_ID: &str = "/sys/class/dmi/id";
@@ -74,187 +75,11 @@ fn with_text(object: WmiObject, field: &str, value: Option<String>) -> WmiObject
     }
 }
 
-// --- SMBIOS
-
-/// One SMBIOS structure: its formatted area and its strings.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SmbiosStructure {
-    pub kind: u8,
-    formatted: Vec<u8>,
-    strings: Vec<String>,
-}
-
-impl SmbiosStructure {
-    pub fn byte(&self, offset: usize) -> Option<u8> {
-        self.formatted.get(offset).copied()
-    }
-
-    pub fn word(&self, offset: usize) -> Option<u16> {
-        let bytes = self.formatted.get(offset..offset + 2)?;
-        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
-    }
-
-    pub fn dword(&self, offset: usize) -> Option<u32> {
-        let bytes = self.formatted.get(offset..offset + 4)?;
-        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-    }
-
-    pub fn qword(&self, offset: usize) -> Option<u64> {
-        let bytes = self.formatted.get(offset..offset + 8)?;
-        Some(u64::from_le_bytes(bytes.try_into().ok()?))
-    }
-
-    /// The string whose 1-based index is stored at `offset`.
-    pub fn string(&self, offset: usize) -> Option<String> {
-        let index = self.byte(offset)? as usize;
-        if index == 0 {
-            return None;
-        }
-        self.strings.get(index - 1).cloned()
-    }
-}
-
-/// Walk a raw SMBIOS table. A truncated structure ends the walk.
-pub fn parse_smbios(table: &[u8]) -> Vec<SmbiosStructure> {
-    let mut found = Vec::new();
-    let mut at = 0usize;
-    while at + 4 <= table.len() {
-        let kind = table[at];
-        let length = table[at + 1] as usize;
-        if length < 4 || at + length > table.len() {
-            break;
-        }
-        let formatted = table[at..at + length].to_vec();
-        // The strings run from there to a double NUL.
-        let mut cursor = at + length;
-        let mut strings = Vec::new();
-        while let Some(rest) = table.get(cursor..) {
-            let Some(end) = rest.iter().position(|b| *b == 0) else {
-                cursor = table.len();
-                break;
-            };
-            if end == 0 {
-                // An empty string is the terminator, and a structure with no
-                // strings at all has a second NUL straight after this one.
-                cursor += if strings.is_empty() { 2 } else { 1 };
-                break;
-            }
-            strings.push(String::from_utf8_lossy(&rest[..end]).into_owned());
-            cursor += end + 1;
-        }
-        found.push(SmbiosStructure { kind, formatted, strings });
-        if kind == 127 {
-            break;
-        }
-        at = cursor;
-    }
-    found
-}
-
 fn smbios_table() -> Option<Vec<SmbiosStructure>> {
     if cfg!(test) {
         return None;
     }
     hw().read_firmware_file(DMI_TABLE).ok().map(|table| parse_smbios(&table))
-}
-
-/// A module's capacity in bytes from its Size and Extended Size fields, or
-/// `None` for an empty socket.
-pub fn module_capacity(size: u16, extended_mb: Option<u32>) -> Option<u64> {
-    match size {
-        0 | 0xFFFF => None,
-        0x7FFF => Some(((extended_mb? & 0x7FFF_FFFF) as u64) << 20),
-        size if size & 0x8000 != 0 => Some(((size & 0x7FFF) as u64) << 10),
-        size => Some((size as u64) << 20),
-    }
-}
-
-/// A speed field, with the extended field that replaces it when it reads 0xFFFF.
-fn module_speed(speed: Option<u16>, extended: Option<u32>) -> Option<u64> {
-    match speed? {
-        0 => None,
-        0xFFFF => extended.map(|value| (value & 0x7FFF_FFFF) as u64).filter(|value| *value != 0),
-        speed => Some(speed as u64),
-    }
-}
-
-/// `Win32_PhysicalMemory` from Type 17. Installed modules only, as WMI lists
-/// them: a socket with nothing in it has no capacity and is not an object.
-pub fn physical_memory_from(structures: &[SmbiosStructure]) -> Vec<WmiObject> {
-    let mut modules = Vec::new();
-    for (index, device) in structures.iter().filter(|s| s.kind == 17).enumerate() {
-        let Some(capacity) = device.word(0x0C).and_then(|size| module_capacity(size, device.dword(0x1C))) else {
-            continue;
-        };
-        let mut module = WmiObject::new()
-            .with("Name", "Physical Memory")
-            .with("Description", "Physical Memory")
-            .with("Tag", format!("Physical Memory {index}"))
-            .with("Capacity", capacity.to_string());
-        for (field, offset) in [
-            ("DeviceLocator", 0x10),
-            ("BankLabel", 0x11),
-            ("Manufacturer", 0x17),
-            ("SerialNumber", 0x18),
-            ("AssetTag", 0x19),
-            ("PartNumber", 0x1A),
-        ] {
-            module = with_text(module, field, device.string(offset));
-        }
-        for (field, offset) in [
-            ("TotalWidth", 0x08),
-            ("DataWidth", 0x0A),
-            ("MinVoltage", 0x22),
-            ("MaxVoltage", 0x24),
-            ("ConfiguredVoltage", 0x26),
-            ("TypeDetail", 0x13),
-        ] {
-            if let Some(value) = device.word(offset).filter(|value| *value != 0xFFFF) {
-                module = module.with(field, value as u64);
-            }
-        }
-        if let Some(form_factor) = device.byte(0x0E) {
-            module = module.with("FormFactor", form_factor as u64);
-        }
-        if let Some(memory_type) = device.byte(0x12) {
-            module = module.with("SMBIOSMemoryType", memory_type as u64).with("MemoryType", memory_type as u64);
-        }
-        // Bits 3:0 are the rank count, which is what WMI's Attributes reports.
-        if let Some(attributes) = device.byte(0x1B) {
-            module = module.with("Attributes", (attributes & 0x0F) as u64);
-        }
-        if let Some(speed) = module_speed(device.word(0x15), device.dword(0x54)) {
-            module = module.with("Speed", speed);
-        }
-        if let Some(speed) = module_speed(device.word(0x20), device.dword(0x58)) {
-            module = module.with("ConfiguredClockSpeed", speed);
-        }
-        modules.push(module);
-    }
-    modules
-}
-
-/// `Win32_PhysicalMemoryArray` from Type 16.
-pub fn physical_memory_array_from(structures: &[SmbiosStructure]) -> Vec<WmiObject> {
-    structures
-        .iter()
-        .filter(|s| s.kind == 16)
-        .enumerate()
-        .map(|(index, array)| {
-            let mut object = WmiObject::new().with("Tag", format!("Physical Memory Array {index}"));
-            if let Some(devices) = array.word(0x0D) {
-                object = object.with("MemoryDevices", devices as u64);
-            }
-            let kilobytes = match array.dword(0x07) {
-                Some(0x8000_0000) => array.qword(0x0F).map(|bytes| bytes >> 10),
-                other => other.map(u64::from),
-            };
-            if let Some(kilobytes) = kilobytes {
-                object = object.with("MaxCapacity", kilobytes);
-            }
-            object
-        })
-        .collect()
 }
 
 /// The generation, from the SPD drivers the kernel bound: all there is without

@@ -36,8 +36,9 @@ use std::collections::BTreeMap;
 
 pub use super::ddr5_spd::EM_DASH;
 use super::ddr5_spd::{SpdIdentity, decode_jep106_id, decode_manufacture_date};
-use super::ddr5_telemetry::{ReaderFactory, SmbusReader, SpdBytes, default_smbus_backend};
-use super::spd_profiles::{SpdRecord, SpdValue, decode_ddr4_spd};
+use super::ddr5_telemetry::{ReaderFactory, SmbusBackend, SmbusReader, SpdBytes, default_smbus_backend};
+use crate::platform_profiles::{Platform, active_platform};
+use super::spd_profiles::{SpdRecord, SpdValue, decode_ddr4_profiles};
 use crate::memo::Memo;
 
 pub const SPD_MODULE_MFG_ID: u32 = 0x40; // byte 320, 2 bytes, JEP106
@@ -180,13 +181,26 @@ pub const IDENTITY_REGISTERS: [u32; 33] = {
 fn resolve_transport(
     reader_factory: Option<ReaderFactory<'_>>,
 ) -> Option<(ReaderFactoryOwned<'_>, &'static [u8], &'static [u8])> {
-    match default_smbus_backend() {
+    use crate::intel::intel_pch_smbus::{CONTROLLER_OFFSETS, SPD_HUB_ADDRESSES, new_reader};
+
+    let backend = if active_platform() == Platform::Z270Ddr4 {
+        // Z270 exposes EE1004. Keep it confined to the DDR4 reader so no
+        // DDR5 hub or PMIC transactions are selected for this platform.
+        Some(SmbusBackend {
+            factory: new_reader,
+            controllers: &CONTROLLER_OFFSETS,
+            hubs: &SPD_HUB_ADDRESSES,
+            pmics: &[],
+        })
+    } else {
+        default_smbus_backend()
+    };
+    match backend {
         None => {
             let factory = reader_factory?;
             // See the note in ddr5_spd::read_identity: a caller that supplied
             // a reader supplied the transport, and the addresses are JEDEC's
             // rather than the platform's.
-            use crate::intel::intel_pch_smbus::{CONTROLLER_OFFSETS, SPD_HUB_ADDRESSES};
             Some((ReaderFactoryOwned::Borrowed(factory), &CONTROLLER_OFFSETS, &SPD_HUB_ADDRESSES))
         }
         Some(backend) => {
@@ -288,6 +302,10 @@ fn read_one(reader: &dyn SmbusReader, address: u8, controller: u8) -> Result<Opt
 /// page selector used by every DDR4 SPD reader changes while a page is read.
 pub fn read_modules(reader_factory: Option<ReaderFactory>, refresh: bool) -> Vec<SpdRecord> {
     let use_cache = reader_factory.is_none();
+    // Telemetry temperature discovery and the SPD page can start together.
+    // Check the cache after the first physical reader has finished.
+    static MODULE_READ: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = use_cache.then(|| MODULE_READ.lock().unwrap_or_else(|e| e.into_inner()));
     if use_cache
         && !refresh
         && let Some(cached) = MODULE_CACHE.get()
@@ -304,7 +322,7 @@ pub fn read_modules(reader_factory: Option<ReaderFactory>, refresh: bool) -> Vec
             return Ok(Vec::new());
         }
         let identities = read_identity(reader_factory, refresh);
-        collect_modules(reader.as_ref(), controllers, hub_addresses, &identities)
+        collect_modules(reader.as_ref(), controllers, hub_addresses, &identities, active_platform() == Platform::Z270Ddr4)
     };
     let modules = run().unwrap_or_else(|exc| {
         eprintln!("Error reading DDR4 SPD profiles: {exc}");
@@ -323,6 +341,7 @@ pub(crate) fn collect_modules(
     controllers: &[u8],
     hub_addresses: &[u8],
     identities: &[SpdIdentity],
+    z270: bool,
 ) -> Result<Vec<SpdRecord>, String> {
     let identities: BTreeMap<(u8, u8), &SpdIdentity> =
         identities.iter().map(|item| ((item.controller, item.address), item)).collect();
@@ -333,14 +352,14 @@ pub(crate) fn collect_modules(
                 continue;
             };
             let mut values = SpdBytes::new();
-            // Read only bytes the display decodes. A Byte Data SMBus
-            // transaction is issued for every position, so skipping the
-            // reserved areas cuts the first-open wait sharply.
-            for (start, length) in [(2, 28), (120, 6), (384, 6)] {
+            // Checksums cover the complete lower page, including reserved
+            // bytes. The compact read elsewhere needs only the timing fields.
+            let base_ranges: &[(i64, i64)] = if z270 { &[(0, 256)] } else { &[(2, 44), (117, 9)] };
+            for &(start, length) in base_ranges.iter().chain(&[(384, 6)]) {
                 values.extend(reader.read_ddr4_spd(address, start, length, controller).map_err(|e| e.to_string())?);
             }
             let enabled = values.get(&386).copied().unwrap_or(0);
-            let profile_ranges = [[(393, 14), (427, 5)], [(440, 14), (474, 5)]];
+            let profile_ranges = [[(393, 24), (425, 7)], [(440, 24), (472, 7)]];
             for (index, ranges) in profile_ranges.iter().enumerate() {
                 if enabled & (1 << index) == 0 {
                     continue;
@@ -349,7 +368,7 @@ pub(crate) fn collect_modules(
                     values.extend(reader.read_ddr4_spd(address, start, length, controller).map_err(|e| e.to_string())?);
                 }
             }
-            if let Some(mut decoded) = decode_ddr4_spd(&values, Some(&identity.fields()))? {
+            if let Some(mut decoded) = decode_ddr4_profiles(&values, Some(&identity.fields()), z270)? {
                 decoded.set("address", SpdValue::Int(address as i64));
                 decoded.set("controller", SpdValue::Int(controller as i64));
                 modules.push(decoded);
@@ -365,6 +384,16 @@ pub(crate) fn collect_modules(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn z270_exposes_an_ee1004_reader_only() {
+        crate::platform_profiles::set_active_platform(Platform::Z270Ddr4);
+        assert!(default_smbus_backend().is_none());
+        let (reader, controllers, addresses) = resolve_transport(None).unwrap();
+        assert!(matches!(reader, ReaderFactoryOwned::Platform(_)));
+        assert_eq!(controllers, &crate::intel::intel_pch_smbus::CONTROLLER_OFFSETS);
+        assert_eq!(addresses, &crate::intel::intel_pch_smbus::SPD_HUB_ADDRESSES);
+    }
     use crate::memory::ddr5_telemetry::SmbusError;
     use std::sync::{Arc, Mutex};
 

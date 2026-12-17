@@ -10,6 +10,9 @@
 //! key and prints whatever it finds, and the decoders, the identity readers
 //! and the slot join each add a different set of fields.
 
+mod shared_ddr4;
+pub(crate) use shared_ddr4::{CHANNEL_LIMITS, channel_limits};
+
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -17,7 +20,10 @@ use super::ddr5_spd::{EM_DASH, decode_jep106_id, decode_manufacture_date};
 use super::ddr5_telemetry::{ReaderFactory, SpdBytes};
 use super::dimm_inventory::DimmModule;
 use crate::numfmt;
+use crate::platform_profiles::Platform;
+use crate::row::Channel;
 use crate::system_identity::trim_spaces;
+use crate::timings::Backend;
 
 /// One displayed value: what the Python dicts held.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,6 +120,19 @@ pub struct SpdRecord {
 }
 
 impl SpdRecord {
+    /// SPD and Advanced share the same display. Only Z270 attaches duration
+    /// equivalents, leaving the underlying nanosecond values intact.
+    pub fn profile_text(&self, index: usize, key: &str) -> Option<String> {
+        let profile = self.profiles.get(index)?;
+        let value = profile.get(key)?.display()?;
+        if value.ends_with(" ns")
+            && let Some(nck) = profile.get(format!("{key}_nck").as_str()).and_then(SpdValue::as_int)
+        {
+            return Some(format!("{value} ({nck} nCK)"));
+        }
+        Some(value)
+    }
+
     pub fn get(&self, key: &str) -> Option<&SpdValue> {
         self.fields.get(key)
     }
@@ -197,12 +216,62 @@ fn time_ps(values: &SpdBytes, coarse_offset: u32, fine_offset: Option<u32>) -> i
     coarse * MTB_PS + fine * FTB_PS
 }
 
+fn word_time_ps(values: &SpdBytes, offset: u32) -> Option<i64> {
+    let value = u16::from_le_bytes([*values.get(&offset)?, *values.get(&(offset + 1))?]);
+    (value != u16::MAX).then(|| i64::from(value) * MTB_PS)
+}
+
+fn nibble_time_ps(values: &SpdBytes, upper: u32, lower: u32, shift: u32) -> Option<i64> {
+    let high = i64::from((*values.get(&upper)? >> shift) & 0x0f);
+    Some(((high << 8) | i64::from(*values.get(&lower)?)) * MTB_PS)
+}
+
+fn corrected_time_ps(values: &SpdBytes, coarse: u32, fine: u32) -> Option<i64> {
+    let coarse = *values.get(&coarse)?;
+    let fine = *values.get(&fine)?;
+    (coarse != 0).then(|| i64::from(coarse) * MTB_PS + signed_byte(i64::from(fine)) * FTB_PS)
+}
+
+fn add_ddr4_times<const N: usize>(profile: &mut SpdProfile, timings: [(&'static str, Option<i64>); N]) {
+    for (name, time) in timings {
+        if let Some(time) = time.filter(|&time| time > 0) {
+            // Keep the encoded duration, including any signed picosecond
+            // correction. Firmware selects the actual controller cycle count.
+            let ns = format!("{:.3}", time as f64 / 1000.0);
+            profile.insert(name, format!("{} ns", ns.trim_end_matches('0').trim_end_matches('.')).into());
+        }
+    }
+}
+
+fn add_ddr4_refresh_and_activation_times(
+    profile: &mut SpdProfile,
+    values: &SpdBytes,
+    start: u32,
+    trrd_s_fine: u32,
+    trrd_l_fine: u32,
+) {
+    // The base block and XMP 2.0 keep these six fields in the same order.
+    add_ddr4_times(profile, [
+        ("trfc1", word_time_ps(values, start)),
+        ("trfc2", word_time_ps(values, start + 2)),
+        ("trfc4", word_time_ps(values, start + 4)),
+        ("tfaw", nibble_time_ps(values, start + 6, start + 7, 0)),
+        ("trrd_s", corrected_time_ps(values, start + 8, trrd_s_fine)),
+        ("trrd_l", corrected_time_ps(values, start + 9, trrd_l_fine)),
+    ]);
+}
+
 fn clock_cycles(time_ps: i64, tck_ps: i64) -> Option<i64> {
     if time_ps == 0 || tck_ps == 0 {
         return None;
     }
     // XMP defines a 0.01-clock guardband before rounding up.
     Some(((time_ps as f64 / tck_ps as f64) - 0.01).ceil() as i64)
+}
+
+fn jedec_clock_cycles(time_ps: i64, tck_ps: i64) -> Option<i64> {
+    // Annex L §8.1.18 uses a 974/1000 correction for integer rounding.
+    (time_ps > 0).then(|| (time_ps * 1000 / tck_ps + 974) / 1000)
 }
 
 fn data_rate(tck_ps: i64) -> Result<i64, DecodeError> {
@@ -221,68 +290,214 @@ fn data_rate(tck_ps: i64) -> Result<i64, DecodeError> {
 }
 
 fn supported_cls(values: &SpdBytes, start: u32) -> Vec<i64> {
-    let mut result = Vec::new();
-    for byte_index in 0..4 {
-        let bits = byte(values, start + byte_index);
-        for bit in 0..8 {
-            if bits & (1 << bit) != 0 {
-                result.push(7 + byte_index as i64 * 8 + bit);
-            }
-        }
-    }
-    result
+    // JEDEC Annex L §8.1.21. The last two bits are reserved and the range selector.
+    let lowest_cl = if byte(values, start + 3) & 0x80 == 0 { 7 } else { 23 };
+    (0..30)
+        .filter(|&bit| byte(values, start + bit / 8) & (1 << (bit % 8)) != 0)
+        .map(|bit| lowest_cl + i64::from(bit))
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn profile(
+fn xmp2_supported_cls(values: &SpdBytes, start: u32) -> Option<Vec<i64>> {
+    // XMP 2.0 uses a fixed CL7–24 range, without the JEDEC range selector.
+    let mask = u32::from_le_bytes([
+        *values.get(&start)?,
+        *values.get(&(start + 1))?,
+        *values.get(&(start + 2))?,
+        *values.get(&(start + 3))?,
+    ]);
+    if mask == 0 || mask >> 18 != 0 {
+        return None;
+    }
+    Some((7..=24).filter(|cl| mask & (1 << (cl - 7)) != 0).collect())
+}
+
+fn add_ddr4_cas_options(profile: &mut SpdProfile, options: &[i64]) {
+    let mask = options.iter().fold(0i64, |mask, cl| mask | (1 << cl));
+    profile.insert("cas_options_mask", mask.into());
+    profile.insert("cas_options", cas_ranges(options).into());
+}
+
+fn cas_ranges(options: &[i64]) -> String {
+    let mut codes = options.iter().copied().peekable();
+    let mut ranges = Vec::new();
+    while let Some(start) = codes.next() {
+        let mut end = start;
+        while codes.peek() == Some(&(end + 1)) {
+            end += 1;
+            codes.next();
+        }
+        ranges.push(if start == end { start.to_string() } else { format!("{start}–{end}") });
+    }
+    if ranges.is_empty() { "None".into() } else { ranges.join(", ") }
+}
+
+fn ddr4_profile(
     name: String,
     tck_ps: i64,
-    taa_ps: i64,
-    trcd_ps: i64,
-    trp_ps: i64,
-    tras_ps: i64,
-    trc_ps: i64,
-    voltage: f64,
-) -> Result<Option<SpdProfile>, DecodeError> {
-    if tck_ps == 0 {
-        return Ok(None);
-    }
+    rate: i64,
+    [cl, trcd, trp, tras, trc]: [Option<i64>; 5],
+    voltage_mv: i64,
+) -> SpdProfile {
     let clock_mhz = numfmt::round_int(1_000_000.0 / tck_ps as f64);
-    let data_rate = data_rate(tck_ps)?;
-    Ok(Some(SpdProfile::from([
+    let voltage = voltage_mv as f64 / 1000.0;
+    SpdProfile::from([
         ("name", SpdValue::Text(name)),
         ("frequency", SpdValue::Text(format!("{clock_mhz} MHz"))),
-        ("data_rate", SpdValue::Text(format!("DDR4-{data_rate}"))),
-        ("cl", clock_cycles(taa_ps, tck_ps).into()),
-        ("trcd", clock_cycles(trcd_ps, tck_ps).into()),
-        ("trp", clock_cycles(trp_ps, tck_ps).into()),
-        ("tras", clock_cycles(tras_ps, tck_ps).into()),
-        ("trc", clock_cycles(trc_ps, tck_ps).into()),
+        ("data_rate", SpdValue::Text(format!("DDR4-{rate}"))),
+        ("tck_ps", tck_ps.into()),
+        ("cl", cl.into()),
+        ("trcd", trcd.into()),
+        ("trp", trp.into()),
+        ("tras", tras.into()),
+        ("trc", trc.into()),
         ("voltage", SpdValue::Text(format!("{voltage:.2} V"))),
-    ])))
+        ("voltage_mv", voltage_mv.into()),
+    ])
+}
+
+/// Die density, ranks, and bus organization from JEDEC DDR4 SPD §8.1.
+fn ddr4_makeup(values: &SpdBytes) -> SpdFields {
+    let density = values.get(&4)
+        .and_then(|code| [256i64, 512, 1024, 2048, 4096, 8192, 16384, 32768, 12288, 24576].get((code & 0xf) as usize))
+        .copied();
+    let rank_byte = values.get(&12).copied();
+    let device_width = rank_byte.map(|code| code & 7).filter(|&code| code <= 3).map(|code| 4i64 << code);
+    let rank_count = rank_byte.map(|code| i64::from((code >> 3) & 7) + 1);
+    let bus_byte = values.get(&13).copied();
+    let bus_width = bus_byte.map(|code| code & 7).filter(|&code| code <= 3).map(|code| 8i64 << code);
+    let package = values.get(&6).copied().filter(|code| code & 0x0c == 0);
+    let dies = package.filter(|code| code & 0x80 != 0).map(|code| ((code >> 4) & 7) + 1);
+
+    let mut found = SpdFields::new();
+    if let Some(ranks) = rank_count {
+        found.insert("rank".into(), format!("{ranks}R").into());
+    }
+    if let Some(code) = rank_byte.filter(|code| code & 0x80 == 0) {
+        found.insert("rank_mix".into(), if code & 0x40 == 0 { "Symmetric" } else { "Asymmetric" }.into());
+        found.insert("spd_package_ranks".into(), rank_count.into());
+        found.insert("spd_device_width".into(), device_width.into());
+    }
+    if let (Some(density), Some(width)) = (density, device_width) {
+        let die_size = if density >= 1024 { format!("{} Gb", density / 1024) } else { format!("{density} Mb") };
+        let stack = dies.map_or_else(String::new, |dies| format!(" ({dies} dies/package)"));
+        found.insert("organization".into(), format!("{die_size} ×{width}{stack}").into());
+    }
+    if let (Some(bus), Some(code)) = (bus_width, bus_byte) {
+        match (code >> 3) & 3 {
+            0 => found.insert("module_bus_width".into(), format!("{bus} bits").into()),
+            1 => found.insert("module_bus_width".into(), format!("{bus} bits + 8-bit extension").into()),
+            _ => None,
+        };
+    }
+    if let Some(sensor) = values.get(&14).filter(|code| *code & 0x7f == 0) {
+        found.insert("thermal_sensor".into(), if sensor & 0x80 == 0 { "Absent" } else { "Present" }.into());
+    }
+    if let Some(code) = values.get(&4) {
+        let group_bits = code >> 6;
+        let bank_code = (code >> 4) & 3;
+        if group_bits < 3 && bank_code < 2 {
+            let banks = 4 << bank_code;
+            let layout = if group_bits == 0 {
+                format!("{banks} banks, ungrouped")
+            } else {
+                format!("{} × {banks}", 1 << group_bits)
+            };
+            found.insert("bank_layout".into(), layout.into());
+        }
+    }
+    if let Some(code) = values.get(&5).filter(|code| **code & 0xc0 == 0) {
+        let row_code = (code >> 3) & 7;
+        let column_code = code & 7;
+        if row_code <= 6 && column_code <= 3 {
+            found.insert("address_bits".into(), format!("{} / {}", row_code + 12, column_code + 9).into());
+        }
+    }
+    let package_type = match package {
+        Some(0) => Some("Monolithic"),
+        Some(code) if code & 0x80 != 0 => match code & 3 {
+            0 => Some("Stacked"),
+            1 => Some("Multi-load stack"),
+            2 => Some("3DS"),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some(package_type) = package_type {
+        found.insert("package_type".into(), package_type.into());
+    }
+
+    // Multi-load packages already encode every rank in byte 12. 3DS
+    // packages multiply logical ranks by the stack height. Asymmetric
+    // modules can use the firmware inventory for capacity.
+    let logical_ranks_per_package = match package {
+        Some(0) => Some(1),
+        Some(code) if code & 0x83 == 0x81 => Some(1),
+        Some(code) if code & 0x83 == 0x82 => dies.map(i64::from),
+        _ => None,
+    };
+    if let (Some(density), Some(device), Some(bus), Some(ranks), Some(logical)) =
+        (density, device_width, bus_width, rank_count, logical_ranks_per_package)
+        && rank_byte.is_some_and(|code| code & 0x40 == 0)
+        && bus >= device
+    {
+        let capacity_mib = density * (bus / device) * ranks * logical / 8;
+        let capacity = if capacity_mib % 1024 == 0 {
+            format!("{} GB", capacity_mib / 1024)
+        } else {
+            format!("{capacity_mib} MiB")
+        };
+        found.insert("capacity".into(), capacity.into());
+        if rank_byte.is_some_and(|code| code & 0x80 == 0) {
+            found.insert("spd_capacity_mib".into(), capacity_mib.into());
+        }
+    }
+    found
+}
+
+fn ddr4_optional_features(record: &mut SpdRecord, values: &SpdBytes) {
+    // JEDEC DDR4 SPD Tables 22 and 24 describe module capabilities.
+    if let Some(code) = values.get(&7).filter(|code| **code >> 4 < 3) {
+        let limit = match code & 0xf {
+            0 => Some("Untested".to_owned()),
+            count @ 1..=6 => {
+                let window = 8192 >> (code >> 4);
+                Some(format!("{}k / {window} × tREFI", u16::from(8 - count) * 100))
+            }
+            8 => Some("Unlimited".to_owned()),
+            _ => None,
+        };
+        if let Some(limit) = limit {
+            record.set("activate_limit", limit);
+        }
+    }
+    if let Some(code) = values.get(&9).filter(|code| **code & 0xf == 0) {
+        let ppr = match code >> 4 {
+            0 => Some("Unsupported"),
+            4 => Some("Hard"),
+            5 => Some("Hard + MBIST"),
+            6 => Some("Hard + soft"),
+            7 => Some("Hard + soft + MBIST"),
+            _ => None,
+        };
+        if let Some(ppr) = ppr {
+            record.set("post_package_repair", ppr);
+        }
+    }
 }
 
 /// Decode the module description and representative JEDEC profiles; `None`
 /// when the bytes are not DDR4's.
 pub fn decode_ddr4_base(values: &SpdBytes) -> Result<Option<SpdRecord>, DecodeError> {
+    ddr4_base_grades(values, false)
+}
+
+fn ddr4_base_grades(values: &SpdBytes, all_grades: bool) -> Result<Option<SpdRecord>, DecodeError> {
     if byte(values, 2) != DDR4 as i64 {
         return Ok(None);
     }
-
-    let density_code = byte(values, 4) & 0x0F;
-    let device_width_code = byte(values, 12) & 0x07;
-    let bus_width_code = byte(values, 13) & 0x07;
-    let ranks = ((byte(values, 12) >> 3) & 0x07) + 1;
-    let density_mbit = if density_code <= 7 { 256 << density_code } else { 0 };
-    let device_width = if device_width_code <= 3 { 4 << device_width_code } else { 0 };
-    let bus_width = if bus_width_code <= 3 { 8 << bus_width_code } else { 0 };
-    let capacity_mb = if density_mbit != 0 && device_width != 0 && bus_width != 0 {
-        (density_mbit * (bus_width / device_width) * ranks).div_euclid(8)
-    } else {
-        0
-    };
-
-    let tck_ps = time_ps(values, 18, Some(125));
+    let tck_min = corrected_time_ps(values, 18, 125).filter(|&time| time > 0);
+    let tck_max = corrected_time_ps(values, 19, 124).filter(|&time| time > 0);
     let taa_ps = time_ps(values, 24, Some(123));
     let trcd_ps = time_ps(values, 25, Some(122));
     let trp_ps = time_ps(values, 26, Some(121));
@@ -291,38 +506,62 @@ pub fn decode_ddr4_base(values: &SpdBytes) -> Result<Option<SpdRecord>, DecodeEr
     let mut trc_ps = (((upper >> 4) << 8) | byte(values, 29)) * MTB_PS;
     trc_ps += signed_byte(byte(values, 120)) * FTB_PS;
 
-    let mut profiles = Vec::new();
+    // Annex L Table 42. The compact layout reserves three columns for
+    // JEDEC. Z270 has a scrolling table and can compare lower rates too.
+    const GRADES: [(i64, i64); 7] = [
+        (3200, 625), (2933, 682), (2666, 750), (2400, 833), (2133, 937), (1866, 1071), (1600, 1250),
+    ];
     let supported = supported_cls(values, 20);
-    // The highest three useful CAS choices are what compact SPD viewers show.
-    // Lower CL values down-bin the same timing set; keeping the last three
-    // avoids a wide table without hiding the module's fastest JEDEC choice.
-    for &cl in &supported[supported.len().saturating_sub(3)..] {
-        let profile_tck = tck_ps.max((taa_ps as f64 / cl as f64).ceil() as i64);
-        let item = profile(format!("JEDEC {cl}"), profile_tck, taa_ps, trcd_ps, trp_ps, tras_ps, trc_ps, 1.20)?;
-        if let Some(mut item) = item {
-            item.insert("cl", SpdValue::Int(cl));
-            profiles.push(item);
-        }
-    }
+    let is_3ds = byte(values, 6) & 0x83 == 0x82;
+    let mut profiles: Vec<_> = GRADES.into_iter()
+        .filter_map(|(rate, tck)| {
+            let min = tck_min?;
+            // Allow a picosecond for alternate encodings of the same grade.
+            let max = tck_max.unwrap_or(min);
+            if max < min || tck < min - 1 || tck > max + 1 {
+                return None;
+            }
+            let mut cycles = [taa_ps, trcd_ps, trp_ps, tras_ps, trc_ps].map(|time| jedec_clock_cycles(time, tck));
+            let required_cl = cycles[0]?;
+            // Conventional DDR4 limits tAA to 18 ns. 3DS limits are device-specific.
+            let options = supported.iter().copied()
+                .filter(|&cl| cl >= required_cl && (is_3ds || cl * tck <= 18_000))
+                .collect::<Vec<_>>();
+            cycles[0] = Some(*options.first()?);
+            let mut item = ddr4_profile(format!("JEDEC {rate}"), tck, rate, cycles, 1200);
+            if (20..24).all(|offset| values.contains_key(&offset)) {
+                add_ddr4_cas_options(&mut item, &options);
+            }
+            add_ddr4_refresh_and_activation_times(&mut item, values, 30, 119, 118);
+            add_ddr4_times(&mut item, [
+                ("tccd_l", corrected_time_ps(values, 40, 117)),
+                ("twr", nibble_time_ps(values, 41, 42, 0)),
+                ("twtr_s", nibble_time_ps(values, 43, 44, 0)),
+                ("twtr_l", nibble_time_ps(values, 43, 45, 4)),
+            ]);
+            Some(item)
+        })
+        .take(if all_grades { GRADES.len() } else { 3 })
+        .collect();
+    profiles.reverse();
 
     let module_code = (byte(values, 3) & 0x0F) as u8;
     let module_type = table_get(DDR4_MODULE_TYPES, module_code);
-    let mut record = SpdRecord { fields: SpdFields::new(), profiles };
+    let mut record = SpdRecord { fields: ddr4_makeup(values), profiles };
+    ddr4_optional_features(&mut record, values);
     record.set("memory_type", "DDR4");
     record.set("module_type", module_type.map(str::to_string).unwrap_or_else(|| format!("Type 0x{module_code:X}")));
     record.set(
-        "capacity",
-        if capacity_mb != 0 { format!("{} GB", capacity_mb.div_euclid(1024)) } else { EM_DASH.to_string() },
-    );
-    record.set("rank", format!("{ranks}R"));
-    record.set(
         "max_bandwidth",
-        if tck_ps != 0 {
+        if let Some(tck_ps) = tck_min {
             format!("DDR4-{} ({} MHz)", data_rate(tck_ps)?, numfmt::round_int(1_000_000.0 / tck_ps as f64))
         } else {
             EM_DASH.to_string()
         },
     );
+    if let (Some(min), Some(max)) = (tck_min, tck_max) && max >= min {
+        record.set("tck_range", format!("{:.3}–{:.3} ns", min as f64 / 1000.0, max as f64 / 1000.0));
+    }
     Ok(Some(record))
 }
 
@@ -340,7 +579,11 @@ pub fn decode_ddr4_xmp(values: &SpdBytes) -> Result<XmpDecode, DecodeError> {
             continue;
         }
         let fine = if index == 0 { 431 } else { 478 };
-        let tck_ps = time_ps(values, base + 3, Some(fine));
+        // A damaged optional profile must not discard the base timings,
+        // the other profile, or other DIMMs in the same read.
+        let Some(tck_ps) = corrected_time_ps(values, base + 3, fine).filter(|&ps| ps > 0) else {
+            continue;
+        };
         let taa_ps = time_ps(values, base + 8, Some(fine - 1));
         let trcd_ps = time_ps(values, base + 9, Some(fine - 2));
         let trp_ps = time_ps(values, base + 10, Some(fine - 3));
@@ -349,28 +592,207 @@ pub fn decode_ddr4_xmp(values: &SpdBytes) -> Result<XmpDecode, DecodeError> {
         let mut trc_ps = (((upper >> 4) << 8) | byte(values, base + 13)) * MTB_PS;
         trc_ps += signed_byte(byte(values, fine - 4)) * FTB_PS;
         let voltage_byte = byte(values, base);
-        let voltage = (if voltage_byte & 0x80 != 0 { 1.0 } else { 0.0 }) + (voltage_byte & 0x7F) as f64 / 100.0;
-        let item =
-            profile(format!("XMP-{}", data_rate(tck_ps)?), tck_ps, taa_ps, trcd_ps, trp_ps, tras_ps, trc_ps, voltage)?;
-        if let Some(item) = item {
-            result.profiles.push(item);
+        let voltage_mv = (voltage_byte >> 7) * 1000 + (voltage_byte & 0x7f) * 10;
+        let rate = data_rate(tck_ps)?;
+        let mut cycles = [taa_ps, trcd_ps, trp_ps, tras_ps, trc_ps].map(|time| clock_cycles(time, tck_ps));
+        let cas_options = cycles[0].filter(|&required| required > 0).and_then(|required| {
+            (revision == 0x20 && values.get(&(388 + index as u32)) == Some(&0)).then_some(())?;
+            let mut options = xmp2_supported_cls(values, base + 4)?;
+            options.retain(|&cl| cl >= required);
+            cycles[0] = options.first().copied();
+            Some(options)
+        });
+        let mut item = ddr4_profile(format!("XMP-{rate}"), tck_ps, rate, cycles, voltage_mv);
+        if let Some(options) = cas_options {
+            add_ddr4_cas_options(&mut item, &options);
         }
+        if revision == 0x20 {
+            // Intel XMP 2.0 byte 386, two population bits per profile.
+            let dimms = 1 + ((enabled >> (2 + index * 2)) & 3);
+            item.insert("xmp_slot", ((index + 1) as i64).into());
+            item.insert("xmp_dimms_per_channel", dimms.into());
+            item.insert("xmp_population", dimms.into());
+            add_ddr4_refresh_and_activation_times(&mut item, values, base + 14, fine - 5, fine - 6);
+        }
+        result.profiles.push(item);
     }
     Ok(result)
+}
+
+fn ddr4_spd_crc_status(values: &SpdBytes, start: u32) -> Option<&'static str> {
+    // JEDEC §8.1.53. Each 128-byte block ends with its little-endian CRC16.
+    let mut crc = 0u16;
+    for index in start..start + 126 {
+        crc ^= u16::from(*values.get(&index)?) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    let stored = u16::from_le_bytes([*values.get(&(start + 126))?, *values.get(&(start + 127))?]);
+    Some(if crc == stored { "Valid" } else { "Mismatch" })
+}
+
+// JEDEC 21-C Annex L §8.1.42, tables 81–85. Within each nibble
+// the 24 one-based codes enumerate permutations in lexicographic order.
+fn ddr4_nibble_map(code: u8) -> Option<[u8; 4]> {
+    if code >> 6 != 0 || !(1..=24).contains(&(code & 31)) { return None }
+    let mut index = (code & 31) - 1;
+    let mut pins = [0, 1, 2, 3];
+    let base = (code >> 5) * 4;
+    Some([6, 2, 1, 1].map(|factor| {
+        let next = usize::from(index / factor);
+        index %= factor;
+        let pin = pins[next];
+        pins.copy_within(next + 1.., next);
+        base + pin
+    }))
+}
+
+fn add_ddr4_dq_map(record: &mut SpdRecord, values: &SpdBytes) {
+    // Rank zero only. For x16 and wider the pin index is local to
+    // one SDRAM byte. On x4 each nibble names pins on a separate chip.
+    let Some(width) = record.get("spd_device_width").and_then(SpdValue::as_int) else { return };
+    let Some(&bus) = values.get(&13) else { return };
+    if bus & 0xe0 != 0 || bus & 7 > 3 || (bus >> 3) & 3 > 1 { return }
+    for byte in 0..(1_u32 << (bus & 7)) {
+        // SPD 68 and 69 describe check bits, not DQ32–39.
+        let start = 60 + byte * 2 + if byte >= 4 { 2 } else { 0 };
+        let [Some(a), Some(b)] = [start, start + 1].map(|i| values.get(&i).copied().and_then(ddr4_nibble_map))
+            else { continue };
+        if width == 4 {
+            if a[0] >= 4 || b[0] >= 4 { continue }
+        } else if a[0] / 4 == b[0] / 4 { continue }
+        let digits = |pins: [u8; 4]| pins.map(|pin| char::from(b'0' + pin)).into_iter().collect::<String>();
+        record.set(&format!("dq_map_{byte}"), format!("{} {}", digits(a), digits(b)));
+    }
+}
+
+fn ddr4_raw_card(values: &SpdBytes) -> Option<String> {
+    // JEDEC §§9.1–9.3 use the same card and revision encodings.
+    table_get(DDR4_MODULE_TYPES, *values.get(&3)? & 0xf)?;
+    let card = *values.get(&130)?;
+    let index = (card & 0x1f) as usize;
+    if index == 31 {
+        return Some("No JEDEC card".into());
+    }
+    const CARDS: [[&str; 31]; 2] = [
+        ["A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "L", "M", "N", "P", "R", "T",
+         "U", "V", "W", "Y", "AA", "AB", "AC", "AD", "AE", "AF", "AG", "AH", "AJ", "AK", "AL"],
+        ["AM", "AN", "AP", "AR", "AT", "AU", "AV", "AW", "AY", "BA", "BB", "BC", "BD", "BE", "BF", "BG",
+         "BH", "BJ", "BK", "BL", "BM", "BN", "BP", "BR", "BT", "BU", "BV", "BW", "BY", "CA", "CB"],
+    ];
+    let mut revision = (card >> 5) & 3;
+    if revision == 3 {
+        revision += *values.get(&128)? >> 5;
+    }
+    let name = CARDS[(card >> 7) as usize][index];
+    Some(format!("{name} Rev {revision}"))
+}
+
+fn ddr4_spd_byte_counts(header: u8) -> Option<(u16, u16)> {
+    // JEDEC DDR4 SPD §8.1.1.
+    let used = u16::from(header & 0xf) * 128;
+    let capacity = match header >> 4 {
+        1 => 256,
+        2 => 512,
+        _ => return None,
+    };
+    (128..=capacity).contains(&used).then_some((used, capacity))
+}
+
+fn add_ddr4_nominal_voltage(record: &mut SpdRecord, voltage: u8) {
+    // JEDEC DDR4 SPD §8.1.12.
+    let support = match voltage {
+        0 => "Unsupported",
+        1 => "Operable",
+        2 => "Endurant only",
+        3 => "Operable and endurant",
+        _ => return,
+    };
+    record.set("spd_nominal_voltage", support);
+    if voltage & 1 == 0 {
+        for profile in &mut record.profiles {
+            profile.remove("voltage");
+            profile.remove("voltage_mv");
+        }
+    }
 }
 
 /// One complete DDR4 SPD display record, or `None` when the bytes are not
 /// DDR4's. `identity` is merged over the decoded fields.
 pub fn decode_ddr4_spd(values: &SpdBytes, identity: Option<&SpdFields>) -> Result<Option<SpdRecord>, DecodeError> {
-    let Some(mut record) = decode_ddr4_base(values)? else {
+    decode_ddr4_profiles(values, identity, false)
+}
+
+pub(super) fn decode_ddr4_profiles(
+    values: &SpdBytes, identity: Option<&SpdFields>, all_grades: bool,
+) -> Result<Option<SpdRecord>, DecodeError> {
+    let Some(mut record) = ddr4_base_grades(values, all_grades)? else {
         return Ok(None);
     };
+    if let Some(revision) = values.get(&1).filter(|&&revision| revision != 0xff) {
+        record.set("spd_revision", format!("{}.{}", revision >> 4, revision & 0xf));
+    }
+    let base_crc = ddr4_spd_crc_status(values, 0);
+    let byte_counts = values.get(&0).and_then(|&header| ddr4_spd_byte_counts(header));
+    if let Some(check) = base_crc {
+        record.set("spd_base_crc", check);
+        if check == "Valid" {
+            if let Some((used, capacity)) = byte_counts {
+                record.set("spd_bytes", format!("{used} / {capacity} bytes"));
+            }
+            add_ddr4_nominal_voltage(&mut record, values[&11]);
+            add_ddr4_dq_map(&mut record, values);
+        }
+    }
+    if values.get(&0).is_some_and(|header| (2..=4).contains(&(header & 0xf))) {
+        if let Some(check) = ddr4_spd_crc_status(values, 128) {
+            record.set("spd_module_crc", check);
+            if check == "Valid" && base_crc == Some("Valid")
+                && matches!(values.get(&3).map(|code| code & 0xf), Some(0x02 | 0x03 | 0x06 | 0x09 | 0x0c | 0x0d))
+            {
+                if byte_counts.is_some() {
+                    // JEDEC DDR4 SPD §§9.1.1–9.1.2 use one-millimeter bins.
+                    let height = match values[&128] & 0x1f {
+                        31 => ">45 mm".to_owned(),
+                        code => format!("≤{} mm", 15 + code),
+                    };
+                    let thickness = |code| match code {
+                        15 => ">15 mm".to_owned(),
+                        code => format!("≤{} mm", 1 + code),
+                    };
+                    record.set("module_height", height);
+                    record.set("module_thickness_front", thickness(values[&129] & 0xf));
+                    record.set("module_thickness_back", thickness(values[&129] >> 4));
+                }
+
+                if let Some(wiring) = values.get(&131).filter(|&&code| code <= 1) {
+                    let mapping = match record.get("spd_package_ranks").and_then(SpdValue::as_int) {
+                        Some(1) => Some("Standard (rank 0 only)"),
+                        Some(2) if *wiring == 0 => Some("Standard"),
+                        Some(2) => Some("Rank 1 mirrored"),
+                        _ => None,
+                    };
+                    if let Some(mapping) = mapping {
+                        record.set("rank_address_mapping", mapping);
+                    }
+                }
+            }
+        }
+        if let Some(card) = ddr4_raw_card(values) {
+            record.set("raw_card", card);
+        }
+    }
     if let Some(identity) = identity {
         record.update(identity);
     }
+    let stepping = record.get("dram_stepping").and_then(SpdValue::as_int)
+        .and_then(|value| u8::try_from(value).ok()).filter(|&value| value != 0xff);
+    if let Some(stepping) = stepping {
+        record.set("dram_revision", format!("0x{stepping:02X}"));
+    }
     if !record.truthy("dram_die") {
         let manufacturer = record.text("dram_manufacturer");
-        let stepping = record.get("dram_stepping").and_then(SpdValue::as_int).map(|s| (s & 0xFF) as u8);
         record.set("dram_die", super::ddr5_spd::decode_die(manufacturer.as_deref(), stepping));
     }
     let xmp = decode_ddr4_xmp(values)?;
@@ -866,25 +1288,37 @@ fn is_blank(value: Option<&SpdValue>) -> bool {
     }
 }
 
+fn spd_serial(module: &SpdRecord) -> Option<&str> {
+    let serial = trim_spaces(module.get("serial_number")?.as_str()?);
+    (!matches!(serial, "" | "0" | "00000000" | EM_DASH) && !serial.eq_ignore_ascii_case("FFFFFFFF"))
+        .then_some(serial)
+}
+
 /// Attach SMBIOS physical slot labels without guessing from addresses.
 pub fn join_slots(mut modules: Vec<SpdRecord>, inventory: &[DimmModule]) -> Vec<SpdRecord> {
     let mut remaining: Vec<&DimmModule> = inventory.iter().collect();
     remaining.sort_by_key(|item| item.slot.clone().unwrap_or_default());
-    for module in modules.iter_mut() {
-        let mut matched: Option<usize> = None;
-        let serial = trim_spaces(&module.text("serial_number").unwrap_or_default()).to_string();
-        if !(serial.is_empty() || serial == "0" || serial == EM_DASH) {
-            matched = remaining.iter().position(|item| trim_spaces(&item.serial_number) == serial);
+    // Reserve every serial match before a weaker part or position match can
+    // consume it. Keep the output in EEPROM order for the module selector.
+    let mut matches = vec![None; modules.len()];
+    for (module, found) in modules.iter().zip(&mut matches) {
+        if let Some(serial) = spd_serial(module)
+            && let Some(index) = remaining.iter().position(|item| trim_spaces(&item.serial_number).eq_ignore_ascii_case(serial))
+        {
+            *found = Some(remaining.remove(index));
         }
-        if matched.is_none() {
-            let part = trim_spaces(&module.text("part_number").unwrap_or_default()).to_uppercase();
-            matched = remaining.iter().position(|item| trim_spaces(&item.part_number).to_uppercase() == part);
+    }
+    for (module, found) in modules.iter().zip(&mut matches) {
+        if found.is_none() && let Some(part) = module.get("part_number").and_then(SpdValue::as_str).map(trim_spaces)
+            && !matches!(part, "" | EM_DASH)
+            && let Some(index) = remaining.iter().position(|item| trim_spaces(&item.part_number).eq_ignore_ascii_case(part))
+        {
+            *found = Some(remaining.remove(index));
         }
-        if matched.is_none() && !remaining.is_empty() {
-            matched = Some(0);
-        }
-        if let Some(index) = matched {
-            let found = remaining.remove(index);
+    }
+    let mut remaining = remaining.into_iter();
+    for (module, matched) in modules.iter_mut().zip(matches) {
+        if let Some(found) = matched.or_else(|| remaining.next()) {
             let slot = found.slot.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| found.device_locator.clone());
             module.set("slot", slot);
             for (field, value) in [("capacity", &found.capacity), ("rank", &found.rank)] {
@@ -970,6 +1404,389 @@ pub fn read_spd_modules(reader_factory: Option<ReaderFactory>, refresh: bool) ->
     Ok(join_slots(modules, &inventory))
 }
 
+/// Compare stored timings and DIMM wiring with the Z270 controller.
+/// A comparison requires a unique serial match to a firmware DIMM slot.
+pub fn compare_z270_spd_profiles(modules: &mut [SpdRecord], backend: &Backend) {
+    if backend.platform == Platform::Z270Ddr4 && !modules.is_empty() {
+        let inventory = super::dimm_inventory::read_modules(false);
+        compare_ddr4_timings(modules, backend, &inventory);
+        compare_ddr4_topology(modules, &inventory, crate::intel::z270::controller_dimm_configurations());
+    }
+}
+
+fn compare_ddr4_topology(
+    modules: &mut [SpdRecord],
+    inventory: &[DimmModule],
+    controller: [Option<Vec<crate::intel::z270::Ddr4DimmConfiguration>>; 2],
+) {
+    use crate::intel::z270::Ddr4DimmGeometry;
+
+    let slots = [["A1", "A2"], ["B1", "B2"]];
+    let verified = verified_spd_slots(modules, inventory);
+    let channel_indices = slots.map(|slots| {
+        verified.iter().enumerate()
+            .filter_map(|(index, slot)| slot.filter(|slot| slots.contains(slot)).map(|_| index))
+            .collect::<Vec<_>>()
+    });
+    let checks = ["controller_topology_check", "scheduler_device_width_check", "scheduler_rank_mirroring_check"];
+    // A verified physical socket is still useful when two identical DIMMs
+    // make the controller's geometry-based slot assignment ambiguous.
+    let sockets = verified.into_iter().map(|slot| slot.map(str::to_owned)).collect::<Vec<_>>();
+    for (module, socket) in modules.iter_mut().zip(sockets) {
+        module.fields.remove("verified_slot");
+        if let Some(socket) = socket {
+            module.set("verified_slot", socket);
+        }
+        module.fields.remove("controller_slot");
+        for key in checks {
+            module.fields.remove(key);
+        }
+    }
+    let spd_geometry = |module: &SpdRecord| {
+        let number = |key| u32::try_from(module.get(key)?.as_int()?).ok().filter(|&value| value > 0);
+        let geometry = Ddr4DimmGeometry {
+            capacity_mib: number("spd_capacity_mib")?,
+            package_ranks: number("spd_package_ranks")?,
+            device_width: number("spd_device_width")?,
+        };
+        let text = |key| module.get(key).and_then(SpdValue::as_str);
+        let rank1_mirrored = match (text("spd_module_crc"), text("rank_address_mapping")) {
+            (Some("Valid"), Some("Standard")) => Some(false),
+            (Some("Valid"), Some("Rank 1 mirrored")) => Some(true),
+            _ => None,
+        };
+        Some((geometry, rank1_mirrored))
+    };
+    for (channel, ((indices, slots), actual)) in ["ChA", "ChB"].into_iter().zip(channel_indices.into_iter().zip(slots).zip(controller)) {
+        let Some(mut actual) = actual else { continue };
+        let installed = inventory.iter().filter(|module| {
+            module.capacity_gb != 0 && module.slot.as_deref().is_some_and(|slot| slots.contains(&slot))
+        }).count();
+        if indices.is_empty() || indices.len() != installed {
+            continue;
+        }
+        let Some(mut stored) = indices.iter().map(|&index| spd_geometry(&modules[index])).collect::<Option<Vec<_>>>() else {
+            continue;
+        };
+        // Compare the entire channel. Equal-geometry modules may occupy
+        // either socket, so compare their mirroring flags as a group.
+        stored.sort_unstable();
+        actual.sort_unstable_by_key(|dimm| (dimm.geometry, dimm.rank1_mirrored));
+        let geometry_matches = stored.iter().map(|(geometry, _)| geometry).eq(actual.iter().map(|dimm| &dimm.geometry));
+        let channel_status = |matches| if matches { "Channel matches" } else { "Channel differs" };
+        let mut results = [Some(channel_status(geometry_matches)), None, None];
+        if geometry_matches {
+            results[1] = actual.iter().try_fold(true, |matches, dimm| {
+                let same = (dimm.geometry.device_width == 8) == dimm.scheduler_x8?;
+                Some(matches && same)
+            }).map(channel_status);
+            if stored.iter().any(|(geometry, _)| geometry.package_ranks == 2) {
+                results[2] = stored.iter().zip(&actual)
+                    .filter(|((geometry, _), _)| geometry.package_ranks == 2)
+                    .try_fold(true, |matches, ((_, expected), dimm)| {
+                        let same = (*expected)? == dimm.rank1_mirrored?;
+                        Some(matches && same)
+                    })
+                    .map(|matches| {
+                        let mixed_wiring = stored.windows(2).any(|pair| {
+                            let [(first_geometry, first_mirrored), (second_geometry, second_mirrored)] = pair else { return false };
+                            first_geometry.package_ranks == 2 && first_geometry == second_geometry && first_mirrored != second_mirrored
+                        });
+                        if matches && mixed_wiring { "Channel count matches" } else { channel_status(matches) }
+                    });
+            }
+        }
+        for index in indices {
+            // The serial identifies the socket, while the controller only
+            // identifies geometry. Never use enumeration order to break ties.
+            if geometry_matches && let Some((geometry, _)) = spd_geometry(&modules[index]) {
+                let mut candidates = actual.iter().filter(|dimm| dimm.geometry == geometry);
+                if let (Some(dimm), None) = (candidates.next(), candidates.next())
+                    && let Some(slot) = dimm.slot
+                {
+                    modules[index].set("controller_slot", format!("{channel} DIMM {slot}"));
+                }
+            }
+            for (key, result) in checks.into_iter().zip(results) {
+                if let Some(status) = result {
+                    modules[index].set(key, status);
+                }
+            }
+        }
+    }
+}
+
+/// Require a valid DDR4 base block and a unique firmware serial match.
+pub(crate) fn verified_spd_slots<'a>(modules: &'a [SpdRecord], inventory: &[DimmModule]) -> Vec<Option<&'a str>> {
+    modules.iter().map(|module| {
+        let serial = spd_serial(module)?;
+        if module.get("spd_base_crc")?.as_str()? != "Valid"
+            || modules.iter().filter_map(spd_serial).filter(|other| other.eq_ignore_ascii_case(serial)).count() != 1
+        {
+            return None;
+        }
+        let slot = module.get("slot")?.as_str()?;
+        let mut candidates = inventory.iter().filter(|item| trim_spaces(&item.serial_number).eq_ignore_ascii_case(serial));
+        let matched = candidates.next()?;
+        (candidates.next().is_none() && matched.slot.as_deref() == Some(slot)
+            && inventory.iter().filter(|item| item.slot.as_deref() == Some(slot)).count() == 1).then_some(slot)
+    }).collect()
+}
+
+// Duration, controller timing, comparison and profile clocks. The last two
+// refresh modes have SPD durations but no verified controller counterparts.
+const Z270_SECONDARY_TIMINGS: [(&str, &str, &str, &str); 10] = [
+    ("trrd_s", "tRRD_S", "trrd_s_cycles", "trrd_s_nck"),
+    ("trrd_l", "tRRD_L", "trrd_l_cycles", "trrd_l_nck"),
+    ("tfaw", "tFAW", "tfaw_cycles", "tfaw_nck"),
+    ("twr", "tWR", "twr_cycles", "twr_nck"),
+    ("twtr_s", "tWTR_S", "twtr_s_cycles", "twtr_s_nck"),
+    ("twtr_l", "tWTR_L", "twtr_l_cycles", "twtr_l_nck"),
+    ("tccd_l", "tCCD_L", "tccd_l_cycles", "tccd_l_nck"),
+    ("trfc1", "tRFC1", "trfc1_cycles", "trfc1_nck"),
+    ("txs", "tXS", "txs_cycles", "txs_nck"),
+    ("txsdll", "tXSDLL", "txsdll_cycles", "txsdll_nck"),
+];
+
+fn ddr4_profile_rate(profile: &SpdProfile) -> Option<u32> {
+    profile.get("data_rate")?.as_str()?.strip_prefix("DDR4-")?.parse().ok()
+}
+
+fn secondary_minima(profile: &mut SpdProfile, active: Option<[Option<i64>; Z270_SECONDARY_TIMINGS.len()]>) -> Option<String> {
+    // A recheck may lose the slot match, clock rate or refresh mode.
+    for (_, _, output, _) in Z270_SECONDARY_TIMINGS {
+        profile.remove(output);
+    }
+    let tck = profile.get("tck_ps").and_then(SpdValue::as_int).filter(|&ps| ps > 0);
+    let name = profile.get("name").and_then(SpdValue::as_str).unwrap_or_default();
+    let to_cycles = if name.starts_with("JEDEC ") { jedec_clock_cycles } else { clock_cycles };
+    let tck = tck.filter(|_| name.starts_with("JEDEC ") || name.starts_with("XMP-"));
+    // Exit constraints are derived below, not independently stored durations.
+    let durations = Z270_SECONDARY_TIMINGS.into_iter()
+        .filter(|(key, ..)| !matches!(*key, "txs" | "txsdll"))
+        .map(|(key, _, _, nck)| (key, nck));
+    for key in ["txs", "txs_nck", "txpr", "txs_fast", "txs_fast_nck", "txsdll_nck"] {
+        profile.remove(key);
+    }
+    if tck.is_some() && let Some(rate) = ddr4_profile_rate(profile)
+        && let Some(count) = crate::intel::z270::ddr4_dll_lock_minimum(f64::from(rate))
+    {
+        profile.insert("txsdll_nck", i64::from(count).into());
+    }
+    for (key, nck) in durations.chain([("trfc2", "trfc2_nck"), ("trfc4", "trfc4_nck")]) {
+        profile.remove(nck);
+        let Some(tck) = tck else { continue };
+        let Some(stored) = profile.get(key) else { continue };
+        // Use the profile clock and its format's rounding rules.
+        let duration = stored.as_str().and_then(|text| {
+            let ns = text.strip_suffix(" ns")?.parse::<f64>().ok()?;
+            (ns > 0.0 && ns <= 8192.0).then(|| (ns * 1000.0).round() as i64)
+        });
+        let Some(ps) = duration else { continue };
+        let Some(minimum) = to_cycles(ps, tck).filter(|&cycles| cycles > 0) else { continue };
+        profile.insert(nck, minimum.into());
+        // JESD79-4C self-refresh and reset timings. Round the complete
+        // duration once. FAST and ABORT share a limit but differ in use.
+        let (timing, clocks) = match key {
+            "trfc1" => ("txs", "txs_nck"),
+            "trfc4" => ("txs_fast", "txs_fast_nck"),
+            _ => continue,
+        };
+        if let Some(count) = to_cycles(ps + 10_000, tck) {
+            add_ddr4_times(profile, [(timing, Some(ps + 10_000))]);
+            profile.insert(clocks, count.into());
+            if timing == "txs" {
+                profile.insert("txpr", count.max(5).into());
+            }
+        }
+    }
+    let mut checked = 0;
+    let mut below = Vec::new();
+    for ((_, timing, output, nck), actual) in Z270_SECONDARY_TIMINGS.into_iter().zip(active?) {
+        if let (Some(actual), Some(minimum)) = (actual, profile.get(nck).and_then(SpdValue::as_int)) {
+            profile.insert(output, format!("{actual} / {minimum} ({:+})", actual - minimum).into());
+            checked += 1;
+            if actual < minimum {
+                below.push(timing);
+            }
+        }
+    }
+    (checked != 0).then(|| {
+        if below.is_empty() { format!("Meets minima ({checked})") }
+        else { format!("{} below min.", below.join(", ")) }
+    })
+}
+
+fn grade(rate: u32) -> u32 {
+    match rate {
+        1867 => 1866,
+        2667 => 2666,
+        _ => rate,
+    }
+}
+
+fn compare_ddr4_timings(modules: &mut [SpdRecord], backend: &Backend, inventory: &[DimmModule]) {
+    let rail_mv = backend.row("DRAM snapshot")
+        .and_then(|row| crate::intel::z270::dram_rail_mv(&backend.read_value(row, None)));
+    let keys = [("cl", "tCL"), ("trcd", "tRCD"), ("trp", "tRP"), ("tras", "tRAS")];
+    let rate = backend.row("DRAM Frequency")
+        .filter(|row| matches!(row.display_name.as_deref(), Some("Controller DDR rate" | "MRC DDR rate")))
+        .and_then(|row| backend.read_value(row, None).strip_suffix(" MT/s")?.parse::<u32>().ok())
+        .map(grade);
+    let read = |channel, name| {
+        backend.row(name).filter(|row| row.is_dual())
+            .and_then(|row| backend.read_value(row, Some(channel)).parse::<i64>().ok())
+    };
+    let read_timing = |channel, name| read(channel, name).filter(|&cycles| cycles > 0);
+    let live = [Channel::A, Channel::B].map(|channel| keys.map(|(_, name)| read_timing(channel, name)));
+    let normal_refresh = backend.row("Thermal 2× Refresh")
+        .is_some_and(|row| backend.read_value(row, None) == "Disabled by firmware");
+    let secondary = [Channel::A, Channel::B].map(|channel| {
+        Z270_SECONDARY_TIMINGS.map(|(_, name, _, _)| {
+            match name {
+                "tRFC1" | "tXS" if !normal_refresh => None,
+                "tRFC1" => read_timing(channel, "tRFC"),
+                // Use the controller's decoded normal exit, including its
+                // encoded offset. The fast/abort path has no live readback.
+                "tXS" => {
+                    let row = backend.row("tXSR").filter(|row| row.is_dual())?;
+                    let text = backend.read_value(row, Some(channel));
+                    let mut words = text.split_whitespace();
+                    let count = words.next()?.parse::<i64>().ok()?;
+                    (count > 0 && words.next()? == "DCLK").then_some(count)
+                }
+                _ => read_timing(channel, name),
+            }
+        })
+    });
+    let row_cycle_bounds = [Channel::A, Channel::B].map(|channel| read_timing(channel, "tRC"));
+    let recovery = [Channel::A, Channel::B].map(|channel| {
+        ["tWR Estimate BL8", "tWR Estimate Fixed BC4"].map(|name| read_timing(channel, name))
+    });
+    let population = [Channel::A, Channel::B].map(|channel| {
+        read(channel, "DIMMs per Channel").filter(|dimms| (0..=2).contains(dimms))
+    });
+    let matched: Vec<_> = verified_spd_slots(modules, inventory).into_iter().map(|slot| {
+        let channel = match slot {
+            Some("A1" | "A2") => Some(0),
+            Some("B1" | "B2") => Some(1),
+            _ => None,
+        };
+        let voltages = slot.and_then(|slot| inventory.iter().find(|item| item.slot.as_deref() == Some(slot)))
+            .map(|module| module.voltages);
+        (channel, voltages)
+    }).collect();
+    let channels: Vec<_> = matched.iter().map(|(channel, _)| *channel).collect();
+    for (module, (channel, voltages)) in modules.iter_mut().zip(matched) {
+        // Firmware settings belong to the socket, independently of which
+        // stored profile matches. Clear old values if verification is lost.
+        for key in ["firmware_target", "firmware_min_max", "shared_dram_snapshot", "shared_vs_target"] {
+            module.fields.remove(key);
+        }
+        let millivolts = voltages.and_then(|v| v.configured_mv).filter(|&mv| mv > 0).map(i64::from);
+        if let Some(v) = voltages {
+            if let Some(mv) = millivolts {
+                module.set("firmware_target", format!("{:.3} V", mv as f64 / 1000.0));
+            }
+            if let (Some(min), Some(max)) = (v.minimum_mv, v.maximum_mv) && min > 0 && max >= min {
+                module.set("firmware_min_max", format!("{min} / {max} mV"));
+            }
+            if let Some(rail) = rail_mv {
+                module.set("shared_dram_snapshot", format!("{:.3} V", rail as f64 / 1000.0));
+                if let Some(target) = millivolts {
+                    module.set("shared_vs_target", format!("{:+} mV", rail - target));
+                }
+            }
+        }
+        let active = channel.map(|channel| live[channel]).filter(|timings| !timings.contains(&None));
+        for profile in &mut module.profiles {
+            let stored_rate = ddr4_profile_rate(profile);
+            let same_rate = rate.zip(stored_rate).map(|(rate, stored)| rate == grade(stored));
+            // Compare independently so one missing primary does not obscure
+            // the other three. A supported CL can exceed the listed CL.
+            for (i, output) in ["cl_cycles", "trcd_cycles", "trp_cycles", "tras_cycles"].into_iter().enumerate() {
+                profile.remove(output);
+                let running = channel.filter(|_| same_rate == Some(true)).and_then(|ch| live[ch][i]);
+                let listed = profile.get(keys[i].0).and_then(SpdValue::as_int).filter(|&v| v > 0);
+                if let Some((actual, stored)) = running.zip(listed) {
+                    profile.insert(output, format!("{actual} / {stored} ({:+})", actual - stored).into());
+                }
+            }
+            let comparison = same_rate.zip(active).and_then(|(same_rate, active)| {
+                let stored = keys.map(|(key, _)| profile.get(key).and_then(SpdValue::as_int).filter(|&cycles| cycles > 0));
+                (!stored.contains(&None)).then_some(if same_rate && active == stored { "Match" } else { "Differs" })
+            });
+            if let Some(text) = comparison {
+                profile.insert("primary_match", text.into());
+            } else {
+                profile.remove("primary_match");
+            }
+            let running_cas = channel.filter(|_| same_rate == Some(true)).and_then(|channel| {
+                let cl = live[channel][0]?;
+                let mask = profile.get("cas_options_mask")?.as_int()?;
+                let bit = 1i64.checked_shl(u32::try_from(cl).ok()?)?;
+                let status = if mask & bit != 0 { "supported" } else { "out of range" };
+                Some(format!("CL{cl} {status}"))
+            });
+            if let Some(text) = running_cas {
+                profile.insert("running_cas_check", text.into());
+            } else {
+                profile.remove("running_cas_check");
+            }
+            let matched_timings = channel.filter(|_| same_rate == Some(true)).map(|channel| secondary[channel]);
+            // tRAS + tRP is only a lower bound. Never count it as a failed minimum.
+            let bound = channel.filter(|_| same_rate == Some(true)).and_then(|c| row_cycle_bounds[c]);
+            let minimum = profile.get("trc").and_then(SpdValue::as_int).filter(|&cycles| cycles > 0);
+            if let Some((bound, minimum)) = bound.zip(minimum) {
+                profile.insert("trc_bound", format!("{bound} / {minimum}").into());
+            } else {
+                profile.remove("trc_bound");
+            }
+            let secondary_result = secondary_minima(profile, matched_timings);
+            // Both burst assumptions are hypothetical. Keep them out of the minimum pass count.
+            let minimum = profile.get("twr_nck").and_then(SpdValue::as_int).filter(|&v| v > 0);
+            let reference = minimum.map(|min| (min, "")).or_else(|| {
+                if profile.contains_key("twr") { return None }
+                Some((crate::intel::z270::jedec_write_recovery(rate?)?, " JEDEC"))
+            });
+            for (i, key) in ["twr_bl8_estimate", "twr_bc4_estimate"].into_iter().enumerate() {
+                profile.remove(key);
+                let estimate = channel.filter(|_| same_rate == Some(true)).and_then(|c| recovery[c][i]);
+                if let Some((cycles, (min, source))) = estimate.zip(reference) {
+                    profile.insert(key, format!("{cycles} / {min} ({:+}){source}", cycles - min).into());
+                }
+            }
+            if let Some(text) = secondary_result {
+                profile.insert("secondary_minima", text.into());
+            } else {
+                profile.remove("secondary_minima");
+            }
+
+            let stored_mv = profile.get("voltage_mv").and_then(SpdValue::as_int).filter(|&mv| mv > 0);
+            if let Some((rail, target)) = rail_mv.zip(stored_mv).filter(|_| channel.is_some() && same_rate == Some(true)) {
+                profile.insert("shared_rail_delta", format!("{:+} mV", rail - target).into());
+            } else {
+                profile.remove("shared_rail_delta");
+            }
+            if let Some((actual, stored)) = millivolts.zip(stored_mv) {
+                let status = if actual == stored { "match" } else { "differs" };
+                profile.insert("configured_voltage_check", format!("{:.3} V ({status})", actual as f64 / 1000.0).into());
+            } else {
+                profile.remove("configured_voltage_check");
+            }
+            if let Some(recommended) = profile.get("xmp_dimms_per_channel").and_then(SpdValue::as_int) {
+                let text = match channel.and_then(|channel| population[channel]) {
+                    Some(current) if current == recommended => format!("{recommended} (match)"),
+                    Some(current) => format!("{recommended} (running {current})"),
+                    None => recommended.to_string(),
+                };
+                profile.insert("xmp_population", text.into());
+            }
+        }
+    }
+    shared_ddr4::compare(modules, &channels, population, inventory.len(), live, secondary);
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -991,6 +1808,7 @@ pub(crate) mod tests {
             (12, 0x09), // 2 ranks, x8 devices
             (13, 0x03), // 64-bit bus
             (18, 0x08),
+            (19, 0x0A), // 1.25 ns tCK maximum
             (20, 0x80), // CL14
             (21, 0x03), // CL15, CL16
             (24, 0x6C), // 13.5 ns tAA
@@ -1027,8 +1845,310 @@ pub(crate) mod tests {
         assert_eq!(decoded.text("module_type").as_deref(), Some("UDIMM"));
         assert_eq!(decoded.text("capacity").as_deref(), Some("16 GB"));
         assert_eq!(decoded.text("rank").as_deref(), Some("2R"));
+        assert_eq!(decoded.text("organization").as_deref(), Some("8 Gb ×8"));
+        assert_eq!(decoded.text("module_bus_width").as_deref(), Some("64 bits"));
         assert_eq!(decoded.text("max_bandwidth").as_deref(), Some("DDR4-2133 (1066 MHz)"));
-        assert_eq!(decoded.profiles.iter().map(|p| show(&p["cl"])).collect::<Vec<_>>(), vec!["14", "15", "16"]);
+        assert_eq!(decoded.profiles.iter().map(|p| show(&p["cl"])).collect::<Vec<_>>(), ["14", "14", "15"]);
+        assert_eq!(show(&decoded.profiles[2]["cas_options"]), "15–16");
+    }
+
+    #[test]
+    fn z270_keeps_every_valid_ddr4_grade_before_both_xmp_profiles() {
+        let mut values = sample_spd();
+        values.extend([(18, 5), (125, 0), (20, 0xff), (21, 0xff), (22, 0xff),
+            (386, 3), (440, 0xa3), (443, 5), (444, 0x80), (448, 0x46)]);
+        let full = decode_ddr4_profiles(&values, None, true).unwrap().unwrap();
+        let names = |module: &SpdRecord| module.profiles.iter().map(|p| show(&p["name"])).collect::<Vec<_>>();
+        assert_eq!(names(&full), ["JEDEC 1600", "JEDEC 1866", "JEDEC 2133", "JEDEC 2400",
+            "JEDEC 2666", "JEDEC 2933", "JEDEC 3200", "XMP-3200", "XMP-3200"]);
+        assert_eq!(full.profile_text(8, "xmp_slot").as_deref(), Some("2"));
+        let compact = decode_ddr4_spd(&values, None).unwrap().unwrap();
+        assert_eq!(names(&compact), names(&full)[4..]);
+    }
+
+    #[test]
+    fn ddr4_jedec_profiles_use_standard_grades_within_the_spd_clock_range() {
+        let mut values = sample_spd();
+        values.extend([
+            (18, 0x07), (19, 0x0D), (20, 0xF4), (21, 0x03),
+            (24, 0x64), (25, 0x64), (26, 0x64), (124, 0xE7), (125, 0xD6),
+        ]);
+        let decoded = decode_ddr4_base(&values).unwrap().unwrap();
+        let primary = |profile: &SpdProfile| {
+            ["name", "data_rate", "cl", "trcd", "trp"].map(|key| show(&profile[key]))
+        };
+        assert_eq!(decoded.text("tck_range").as_deref(), Some("0.833–1.600 ns"));
+        assert_eq!(decoded.profiles.iter().map(primary).collect::<Vec<_>>(), [
+            ["JEDEC 1866", "DDR4-1866", "12", "12", "12"],
+            ["JEDEC 2133", "DDR4-2133", "14", "14", "14"],
+            ["JEDEC 2400", "DDR4-2400", "15", "15", "15"],
+        ]);
+
+        // Remove CL15 and CL16, and narrow the clock range to 0.833–0.937 ns.
+        values.extend([(19, 0x08), (21, 0), (124, 0xC1)]);
+        let decoded = decode_ddr4_base(&values).unwrap().unwrap();
+        assert_eq!(decoded.profiles.iter().map(primary).collect::<Vec<_>>(), [
+            ["JEDEC 2133", "DDR4-2133", "14", "14", "14"],
+        ]);
+
+        values.remove(&124);
+        let decoded = decode_ddr4_base(&values).unwrap().unwrap();
+        assert!(decoded.profiles.is_empty());
+        assert_eq!(decoded.text("tck_range"), None);
+    }
+
+    #[test]
+    fn ddr4_capacity_accounts_for_3ds_but_defers_mixed_ranks_to_inventory() {
+        let mut values = sample_spd();
+        values.extend([(6, 0xb2), (13, 0x0b), (14, 0x80)]);
+        let decoded = decode_ddr4_base(&values).unwrap().unwrap();
+        assert_eq!(decoded.text("capacity").as_deref(), Some("64 GB"));
+        assert_eq!(decoded.text("organization").as_deref(), Some("8 Gb ×8 (4 dies/package)"));
+        assert_eq!(decoded.text("module_bus_width").as_deref(), Some("64 bits + 8-bit extension"));
+        assert_eq!(decoded.text("thermal_sensor").as_deref(), Some("Present"));
+        values.insert(12, 0x49);
+        let mixed = decode_ddr4_base(&values).unwrap().unwrap();
+        assert_eq!(mixed.text("capacity"), None);
+        assert_eq!(mixed.text("rank").as_deref(), Some("2R"));
+        assert_eq!(mixed.text("rank_mix").as_deref(), Some("Asymmetric"));
+        assert_eq!(mixed.text("package_type").as_deref(), Some("3DS"));
+    }
+
+    #[test]
+    fn ddr4_organization_and_capabilities_use_spd_codes() {
+        let mut values = sample_spd();
+        values.extend([(4, 0x84), (5, 0x19), (7, 0x25), (9, 0x70)]);
+        let identity = fields(&[("dram_stepping", 0i64.into())]);
+        let module = decode_ddr4_spd(&values, Some(&identity)).unwrap().unwrap();
+        for (field, expected) in [
+            ("bank_layout", "4 × 4"),
+            ("address_bits", "15 / 10"),
+            ("package_type", "Monolithic"),
+            ("rank_mix", "Symmetric"),
+            ("activate_limit", "300k / 2048 × tREFI"),
+            ("post_package_repair", "Hard + soft + MBIST"),
+            ("dram_revision", "0x00"),
+        ] {
+            assert_eq!(module.text(field).as_deref(), Some(expected), "{field}");
+        }
+
+        values.extend([(4, 0x94), (7, 0), (9, 0)]);
+        let module = decode_ddr4_spd(&values, None).unwrap().unwrap();
+        assert_eq!(module.text("bank_layout").as_deref(), Some("4 × 8"));
+        assert_eq!(module.text("activate_limit").as_deref(), Some("Untested"));
+        assert_eq!(module.text("post_package_repair").as_deref(), Some("Unsupported"));
+
+        values.extend([(4, 0xc4), (5, 0xff), (6, 0x83), (7, 0x37), (9, 0xc0), (12, 0x89)]);
+        let identity = fields(&[("dram_stepping", 0xffi64.into())]);
+        let module = decode_ddr4_spd(&values, Some(&identity)).unwrap().unwrap();
+        for field in ["bank_layout", "address_bits", "package_type", "rank_mix", "activate_limit", "post_package_repair", "dram_revision"] {
+            assert_eq!(module.text(field), None, "{field}");
+        }
+    }
+
+    #[test]
+    fn ddr4_checksums_require_every_byte_and_report_corruption() {
+        let mut values: SpdBytes = (128..256).map(|offset| (offset, 0u8)).collect();
+        // Appending the CRC-16/XMODEM check vector after zero bytes leaves
+        // its known check value of 0x31c3 unchanged.
+        for (offset, byte) in (245..254).zip(*b"123456789") {
+            values.insert(offset, byte);
+        }
+        values.insert(254, 0xc3);
+        values.insert(255, 0x31);
+        assert_eq!(ddr4_spd_crc_status(&values, 128), Some("Valid"));
+        assert_eq!(ddr4_spd_crc_status(&values, 0), None);
+        values.insert(132, 1);
+        assert_eq!(ddr4_spd_crc_status(&values, 128), Some("Mismatch"));
+        values.remove(&132);
+        assert_eq!(ddr4_spd_crc_status(&values, 128), None);
+    }
+
+    #[test]
+    fn ddr4_raw_card_uses_the_extension_table_and_revision_byte() {
+        let mut values = sample_spd();
+        values.extend([(0, 0x23), (1, 0x11), (128, 0x40), (130, 0xe0)]);
+        let decoded = decode_ddr4_spd(&values, None).unwrap().unwrap();
+        assert_eq!(decoded.text("raw_card").as_deref(), Some("AM Rev 5"));
+        assert_eq!(decoded.text("spd_revision").as_deref(), Some("1.1"));
+        values.insert(130, 0xff);
+        let decoded = decode_ddr4_spd(&values, None).unwrap().unwrap();
+        assert_eq!(decoded.text("raw_card").as_deref(), Some("No JEDEC card"));
+    }
+
+    fn write_ddr4_crc(values: &mut SpdBytes, start: u32) {
+        let crc = (start..start + 126).fold(0u16, |crc, offset| {
+            (0..8).fold(crc ^ (u16::from(values[&offset]) << 8), |crc, _| {
+                (crc << 1) ^ if crc & 0x8000 != 0 { 0x1021 } else { 0 }
+            })
+        });
+        let [low, high] = crc.to_le_bytes();
+        values.extend([(start + 126, low), (start + 127, high)]);
+    }
+
+    #[test]
+    fn ddr4_spd_voltage_and_dimensions_use_verified_blocks() {
+        let mut values = sample_spd();
+        values.extend([(0, 0x23), (11, 3), (128, 0x51), (129, 0xf1)]);
+        write_ddr4_crc(&mut values, 0);
+        write_ddr4_crc(&mut values, 128);
+        let decode = |values: &SpdBytes| decode_ddr4_spd(values, None).unwrap().unwrap();
+        let record = decode(&values);
+        for (key, expected) in [
+            ("spd_bytes", "384 / 512 bytes"),
+            ("spd_nominal_voltage", "Operable and endurant"),
+            ("module_height", "≤32 mm"),
+            ("module_thickness_front", "≤2 mm"),
+            ("module_thickness_back", ">15 mm"),
+        ] {
+            assert_eq!(record.text(key).as_deref(), Some(expected), "{key}");
+        }
+        assert_eq!(record.profiles[0]["voltage_mv"].as_int(), Some(1200));
+
+        values.insert(128, 0x1f);
+        assert_eq!(decode(&values).text("module_height"), None);
+        write_ddr4_crc(&mut values, 128);
+        assert_eq!(decode(&values).text("module_height").as_deref(), Some(">45 mm"));
+
+        values.extend([(0, 0x13), (11, 2)]);
+        let corrupt = decode(&values);
+        for key in ["module_height", "spd_bytes", "spd_nominal_voltage"] {
+            assert_eq!(corrupt.text(key), None, "{key}");
+        }
+        write_ddr4_crc(&mut values, 0);
+        let record = decode(&values);
+        assert_eq!(record.text("spd_bytes"), None);
+        assert_eq!(record.text("module_height"), None);
+        assert_eq!(record.text("spd_nominal_voltage").as_deref(), Some("Endurant only"));
+        assert!(!record.profiles[0].contains_key("voltage"));
+        assert!(!record.profiles[0].contains_key("voltage_mv"));
+        assert_eq!(record.profiles.last().unwrap()["voltage_mv"].as_int(), Some(1350));
+
+        values.extend([(0, 0x21), (11, 0xff)]);
+        write_ddr4_crc(&mut values, 0);
+        let record = decode(&values);
+        assert_eq!(record.text("spd_bytes").as_deref(), Some("128 / 512 bytes"));
+        assert_eq!(record.text("spd_nominal_voltage"), None);
+        assert_eq!(record.text("module_height"), None);
+    }
+
+    #[test]
+    fn ddr4_connector_maps_preserve_rank_zero_order_and_skip_check_bits() {
+        let mut values = sample_spd();
+        values.extend([(12, 9), (13, 11), (60, 0x2b), (61, 0x15), (62, 0x0c), (63, 0x35),
+            (64, 0x01), (65, 0x02), (66, 0x19), (67, 0x21), (68, 1), (69, 0x21),
+            (70, 0x18), (71, 0x38), (72, 0x41), (73, 0x21), (74, 0), (75, 0x21), (76, 1), (77, 0x21)]);
+        write_ddr4_crc(&mut values, 0);
+        let decode = |v: &SpdBytes| decode_ddr4_spd(v, None).unwrap().unwrap();
+        let module = decode(&values);
+        assert_eq!(module.text("dq_map_0").as_deref(), Some("5746 3102"));
+        assert_eq!(module.text("dq_map_1").as_deref(), Some("1320 7546"));
+        assert_eq!(module.text("dq_map_4").as_deref(), Some("3210 7654"));
+        assert_eq!(module.text("dq_map_7").as_deref(), Some("0123 4567"));
+        for i in [2, 3, 5, 6] { assert_eq!(module.text(&format!("dq_map_{i}")), None) }
+        values.insert(13, 1);
+        assert_eq!(decode(&values).text("dq_map_0"), None);
+        values.extend([(12, 0), (60, 1), (61, 2)]);
+        write_ddr4_crc(&mut values, 0);
+        let narrow = decode(&values);
+        assert_eq!(narrow.text("dq_map_0").as_deref(), Some("0123 0132"));
+        assert_eq!(narrow.text("dq_map_1"), None);
+        assert_eq!(narrow.text("dq_map_2"), None);
+        let mut all = (0..=255).filter_map(ddr4_nibble_map).collect::<Vec<_>>();
+        assert_eq!(all.len(), 48);
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 48);
+    }
+
+    #[test]
+    fn ddr4_rank_wiring_requires_valid_crc_and_an_unbuffered_module() {
+        let mut values = sample_spd();
+        values.extend([(0, 0x23), (131, 1)]);
+        write_ddr4_crc(&mut values, 0);
+        write_ddr4_crc(&mut values, 128);
+        let read = |values: &SpdBytes| decode_ddr4_spd(values, None).unwrap().unwrap().text("rank_address_mapping");
+        assert_eq!(read(&values).as_deref(), Some("Rank 1 mirrored"));
+        values.insert(131, 0);
+        assert_eq!(read(&values), None);
+        write_ddr4_crc(&mut values, 128);
+        assert_eq!(read(&values).as_deref(), Some("Standard"));
+        values.insert(3, 1);
+        write_ddr4_crc(&mut values, 0);
+        assert_eq!(read(&values), None);
+    }
+
+    #[test]
+    fn z270_ddr4_wiring_checks_use_complete_serial_matched_channels() {
+        use crate::intel::z270::{Ddr4DimmConfiguration, Ddr4DimmGeometry};
+
+        let inventory = [("A1", "AA000001", 8), ("A2", "AA000002", 8), ("B2", "AA000003", 4)]
+            .map(|(slot, serial_number, capacity_gb)| DimmModule {
+                slot: Some(slot.into()),
+                serial_number: serial_number.into(),
+                capacity_gb,
+                ..Default::default()
+            });
+        let geometry = |capacity_mib, package_ranks, device_width| {
+            Ddr4DimmGeometry { capacity_mib, package_ranks, device_width }
+        };
+        let stored = [geometry(8192, 2, 8), geometry(8192, 2, 8), geometry(4096, 1, 16)];
+        let mut modules = inventory.iter().zip(stored).map(|(entry, dimm)| SpdRecord {
+            fields: fields(&[
+                ("slot", entry.slot.clone().unwrap().into()),
+                ("serial_number", entry.serial_number.clone().into()),
+                ("spd_base_crc", "Valid".into()),
+                ("spd_capacity_mib", i64::from(dimm.capacity_mib).into()),
+                ("spd_package_ranks", i64::from(dimm.package_ranks).into()),
+                ("spd_device_width", i64::from(dimm.device_width).into()),
+            ]),
+            ..Default::default()
+        }).collect::<Vec<_>>();
+        for (module, mapping) in modules.iter_mut().zip(["Standard", "Rank 1 mirrored", "Standard (rank 0 only)"]) {
+            module.set("spd_module_crc", "Valid");
+            module.set("rank_address_mapping", mapping);
+        }
+        let configuration = |geometry, scheduler_x8, rank1_mirrored| Ddr4DimmConfiguration {
+            slot: Some(1), geometry, scheduler_x8: Some(scheduler_x8), rank1_mirrored: Some(rank1_mirrored),
+        };
+        let live_a = [configuration(stored[1], true, true), configuration(stored[0], true, false)];
+        let live_b = configuration(stored[2], false, false);
+        let live = [Some(live_a.to_vec()), Some(vec![live_b])];
+        let read = |module: &SpdRecord| {
+            ["controller_topology_check", "scheduler_device_width_check", "scheduler_rank_mirroring_check"]
+                .map(|key| module.text(key))
+        };
+        compare_ddr4_topology(&mut modules, &inventory, live.clone());
+        assert_eq!(modules[0].text("controller_slot"), None);
+        assert_eq!(modules[0].text("verified_slot").as_deref(), Some("A1"));
+        assert_eq!(modules[1].text("verified_slot").as_deref(), Some("A2"));
+        assert_eq!(modules[1].text("controller_slot"), None);
+        assert_eq!(modules[2].text("controller_slot").as_deref(), Some("ChB DIMM 1"));
+        assert_eq!(read(&modules[0]), [Some("Channel matches".into()), Some("Channel matches".into()), Some("Channel count matches".into())]);
+        assert_eq!(read(&modules[1]), read(&modules[0]));
+        assert_eq!(read(&modules[2]), [Some("Channel matches".into()), Some("Channel matches".into()), None]);
+
+        let wrong_a = [configuration(stored[1], false, false), live_a[1]];
+        let wrong_b = configuration(geometry(4096, 1, 8), true, false);
+        compare_ddr4_topology(&mut modules, &inventory, [Some(wrong_a.to_vec()), Some(vec![wrong_b])]);
+        assert_eq!(read(&modules[0]), [Some("Channel matches".into()), Some("Channel differs".into()), Some("Channel differs".into())]);
+        assert_eq!(read(&modules[2]), [Some("Channel differs".into()), None, None]);
+        assert_eq!(modules[2].text("controller_slot"), None);
+
+        modules[1].set("spd_module_crc", "Mismatch");
+        compare_ddr4_topology(&mut modules, &inventory, live.clone());
+        assert_eq!(read(&modules[0]), [Some("Channel matches".into()), Some("Channel matches".into()), None]);
+
+        let unavailable_a = [wrong_a[0], Ddr4DimmConfiguration { scheduler_x8: None, ..live_a[1] }];
+        compare_ddr4_topology(&mut modules, &inventory, [Some(unavailable_a.to_vec()), None]);
+        assert_eq!(read(&modules[0]), [Some("Channel matches".into()), None, None]);
+
+        modules[0].set("spd_base_crc", "Mismatch");
+        modules[2].set("serial_number", "UNKNOWN");
+        compare_ddr4_topology(&mut modules, &inventory, live);
+        assert!(modules.iter().all(|module| read(module) == [None, None, None]));
+        assert_eq!(modules[0].text("verified_slot"), None);
+        assert_eq!(modules[2].text("verified_slot"), None);
     }
 
     #[test]
@@ -1055,6 +2175,116 @@ pub(crate) mod tests {
         assert_eq!(show(&profile["frequency"]), "1600 MHz");
         assert_eq!(["cl", "trcd", "trp", "tras", "trc"].map(|key| show(&profile[key])), ["14", "14", "14", "34", "48"]);
         assert_eq!(show(&profile["voltage"]), "1.35 V");
+        assert_eq!(profile["voltage_mv"].as_int(), Some(1350));
+        assert_eq!(show(&profile["cas_options"]), "14");
+    }
+
+    #[test]
+    fn xmp2_cas_options_respect_taa_and_require_a_known_bitmap() {
+        let mut values = sample_spd();
+        values.extend([(397, 0x40), (398, 0x05), (399, 0x01)]);
+        let profile = |values: &SpdBytes| decode_ddr4_xmp(values).unwrap().profiles.remove(0);
+        let validated = profile(&values);
+        assert_eq!(validated["cl"].as_int(), Some(15));
+        assert_eq!(show(&validated["cas_options"]), "15, 17, 23");
+        assert_eq!(validated["cas_options_mask"].as_int(), Some((1 << 15) | (1 << 17) | (1 << 23)));
+
+        values.extend([(398, 0), (399, 0)]);
+        let impossible = profile(&values);
+        assert_eq!(impossible["cl"].as_int(), None);
+        assert_eq!(show(&impossible["cas_options"]), "None");
+
+        for byte in [0x80, 0xff] {
+            values.insert(400, byte);
+            let unknown = profile(&values);
+            assert_eq!(unknown["cl"].as_int(), Some(14));
+            assert!(!unknown.contains_key("cas_options"));
+        }
+        values.remove(&400);
+        assert!(!profile(&values).contains_key("cas_options"));
+    }
+
+    #[test]
+    fn z270_exit_limits_round_once_and_clear_when_inputs_disappear() {
+        let mut p = SpdProfile::from([
+            ("name", "JEDEC 1866".into()), ("tck_ps", 1071_i64.into()),
+            ("trfc1", "260 ns".into()), ("trfc4", "110 ns".into()),
+        ]);
+        secondary_minima(&mut p, None);
+        assert_eq!(p["txs_nck"].as_int(), Some(253));
+        assert_eq!(p["txpr"].as_int(), Some(253));
+        assert_eq!(p["txs_fast_nck"].as_int(), Some(113));
+        p.remove("trfc4");
+        p.insert("tck_ps", 833_i64.into());
+        secondary_minima(&mut p, None);
+        assert_eq!(p["txs_nck"].as_int(), Some(325));
+        assert!(!p.contains_key("txs_fast") && !p.contains_key("txs_fast_nck"));
+        p.remove("tck_ps");
+        secondary_minima(&mut p, None);
+        assert!(!p.contains_key("txs") && !p.contains_key("txs_nck") && !p.contains_key("txpr"));
+    }
+
+    #[test]
+    fn z270_profile_durations_follow_each_clock_without_claiming_a_live_match() {
+        let mut module = SpdRecord::default();
+        for (i, (name, tck, expected)) in [
+            ("JEDEC 1866", 1071i64, [243, 150, 103]),
+            ("JEDEC 2133", 937, [278, 171, 118]),
+            ("JEDEC 2400", 833, [313, 193, 133]),
+            ("XMP-2400", 833, [313, 193, 133]),
+        ].into_iter().enumerate() {
+            let mut profile = SpdProfile::from([
+                ("name", name.into()), ("tck_ps", tck.into()), ("trfc1", "260 ns".into()),
+                ("trfc2", "160 ns".into()), ("trfc4", "110 ns".into()), ("trrd_s", "0 ns".into()),
+            ]);
+            assert_eq!(secondary_minima(&mut profile, None), None);
+            assert!(!profile.contains_key("trfc1_cycles") && !profile.contains_key("trrd_s_nck"));
+            module.profiles.push(profile);
+            for (key, cycles) in ["trfc1", "trfc2", "trfc4"].into_iter().zip(expected) {
+                let raw = show(&module.profiles[i][key]);
+                assert_eq!(module.profile_text(i, key), Some(format!("{raw} ({cycles} nCK)")));
+            }
+        }
+        module.profiles[0].remove("tck_ps");
+        secondary_minima(&mut module.profiles[0], None);
+        assert_eq!(module.profile_text(0, "trfc2").as_deref(), Some("160 ns"));
+    }
+
+    #[test]
+    fn ddr4_extended_profile_timings_use_each_profiles_own_bytes() {
+        let mut values = sample_spd();
+        values.extend([
+            (30, 0x20), (31, 0x08), (32, 0x00), (33, 0x05), (34, 0x70), (35, 0x03),
+            (36, 0), (37, 240), (38, 32), (39, 40), (40, 40), (117, 0), (118, 1), (119, 0xff),
+            (41, 1), (42, 1), (43, 0), (44, 20), (45, 60),
+            (407, 0x00), (408, 0x08), (409, 0), (410, 0), (411, 0), (412, 0),
+            (413, 0), (414, 192), (415, 32), (416, 40), (425, 0xfe), (426, 2),
+        ]);
+
+        let base = decode_ddr4_base(&values).unwrap().unwrap();
+        let jedec = &base.profiles[0];
+        assert_eq!(["trfc1", "trfc2", "trfc4", "tfaw", "trrd_s", "trrd_l", "tccd_l", "twr", "twtr_s", "twtr_l"]
+            .map(|key| show(&jedec[key])),
+            ["260 ns", "160 ns", "110 ns", "30 ns", "3.999 ns", "5.001 ns", "5 ns", "32.125 ns", "2.5 ns", "7.5 ns"]);
+
+        let first_profile = (393..432).filter_map(|offset| values.get(&offset).map(|&byte| (offset + 47, byte))).collect::<Vec<_>>();
+        values.extend(first_profile);
+        values.extend([(386, 0x27), (454, 0x20), (455, 0x08), (461, 160), (472, 0), (473, 1)]);
+        values.remove(&425);
+
+        let xmp = decode_ddr4_xmp(&values).unwrap();
+        let first = &xmp.profiles[0];
+        let second = &xmp.profiles[1];
+        assert_eq!(first["xmp_slot"].as_int(), Some(1));
+        assert_eq!(first["xmp_dimms_per_channel"].as_int(), Some(2));
+        assert_eq!(second["xmp_slot"].as_int(), Some(2));
+        assert_eq!(second["xmp_dimms_per_channel"].as_int(), Some(3));
+        assert_eq!(["trfc1", "tfaw", "trrd_s"].map(|key| show(&first[key])), ["256 ns", "24 ns", "4.002 ns"]);
+        assert!(!first.contains_key("trrd_l"));
+        assert!(!first.contains_key("trfc2"));
+        assert!(!first.contains_key("tccd_l"));
+        assert_eq!(["trfc1", "tfaw", "trrd_s", "trrd_l"].map(|key| show(&second[key])),
+            ["260 ns", "20 ns", "4.001 ns", "5 ns"]);
     }
 
     #[test]
@@ -1094,6 +2324,208 @@ pub(crate) mod tests {
         assert_eq!(joined.text("slot").as_deref(), Some("A2"));
         assert_eq!(joined.text("dram_manufacturer").as_deref(), Some("—"));
         assert_eq!(joined.text("dram_die").as_deref(), Some("—"));
+    }
+
+    #[test]
+    fn ddr4_cas_bitmap_uses_the_range_selector_and_ignores_the_reserved_bit() {
+        let mut bytes = SpdBytes::from([(20, 0x01), (23, 0x60)]);
+        assert_eq!(supported_cls(&bytes, 20), [7, 36]);
+        bytes.insert(23, 0xe0);
+        assert_eq!(supported_cls(&bytes, 20), [23, 52]);
+    }
+
+    #[test]
+    fn slot_fallback_preserves_later_serial_matches_and_eeprom_order() {
+        let inventory = [("abCD1234", "A2"), ("ABCD5678", "B2")].map(|(serial, slot)| DimmModule {
+            serial_number: serial.into(), slot: Some(slot.into()), part_number: "KIT".into(), ..Default::default()
+        });
+        let modules = ["0", "ABCD1234"].map(|serial| SpdRecord {
+            fields: fields(&[("serial_number", serial.into()), ("part_number", "KIT".into()), ("spd_base_crc", "Valid".into())]),
+            ..Default::default()
+        });
+        let joined = join_slots(Vec::from(modules), &inventory);
+        assert_eq!(joined[0].text("slot").as_deref(), Some("B2"));
+        assert_eq!(verified_spd_slots(&joined, &inventory), [None, Some("A2")]);
+    }
+
+    #[test]
+    fn profile_checks_require_controller_timings_and_a_unique_slot() {
+        use crate::row::{Row, Side};
+
+        let rate = |label| Row::new("DRAM Frequency", "Clocks", "System Info", "Right")
+            .with_display_name(label)
+            .with_value("2400 MT/s");
+        let timing = |name, a, b| Row::new(name, "Primary", "Timings", "Left")
+            .with_sides(Side::value(a), Side::value(b));
+        let mut backend = Backend {
+            platform: Platform::Z270Ddr4,
+            unavailable: "N/A",
+            rows: vec![
+                rate("Controller DDR rate"),
+                timing("tCL", "15".into(), "16".into()),
+                timing("tRCD", "15".into(), "15".into()),
+                timing("tRP", "15".into(), "15".into()),
+                timing("tRAS", "35".into(), "35".into()),
+                timing("tRC", "50".into(), "51".into()),
+                timing("tRRD_S", "7".into(), "6".into()),
+                timing("tFAW", "26".into(), "25".into()),
+                timing("tWR", "—".into(), "0".into()),
+                timing("tWR Estimate BL8", "18".into(), "17".into()),
+                timing("tWR Estimate Fixed BC4", "20".into(), "19".into()),
+                timing("tCCD_L", "6".into(), "4".into()),
+                timing("DIMMs per Channel", "1".into(), "2".into()),
+                timing("tRFC", "313".into(), "300".into()),
+                timing("tXSR", "326 DCLK (271.67 ns)".into(), "313 DCLK".into()),
+                timing("tXSDLL", "768".into(), "767".into()),
+                Row::new("DRAM snapshot", "Measured board rails", "Voltages", "Left").with_value("1.184 V"),
+                Row::new("Thermal 2× Refresh", "DRAM Thermal State", "Sensors", "Right")
+                    .with_value("Disabled by firmware"),
+            ],
+        };
+        let inventory = [
+            ("ABCD1234", "A2", 1200), ("ABCD5678", "B2", 1250),
+        ].map(|(serial, slot, voltage)| DimmModule {
+            serial_number: serial.into(), slot: Some(slot.into()),
+            voltages: super::super::dimm_inventory::DimmVoltages {
+                configured_mv: Some(voltage), minimum_mv: Some(1200), maximum_mv: Some(1350),
+            },
+            ..Default::default()
+        });
+        let mut modules = inventory.iter().map(|dimm| SpdRecord {
+            fields: fields(&[
+                ("serial_number", dimm.serial_number.clone().into()),
+                ("slot", dimm.slot.clone().unwrap().into()),
+                ("spd_base_crc", "Valid".into()),
+            ]),
+            profiles: vec![SpdProfile::from([
+                ("name", "XMP-2400".into()),
+                ("data_rate", "DDR4-2400".into()),
+                ("tck_ps", 833i64.into()),
+                ("cl", 15i64.into()),
+                ("trcd", 15i64.into()),
+                ("trp", 15i64.into()),
+                ("tras", 35i64.into()),
+                ("trc", 56i64.into()),
+                ("cas_options_mask", (1i64 << 15).into()),
+                ("trrd_s", "5.831 ns".into()),
+                ("tfaw", "21.625 ns".into()),
+                ("twr", "15 ns".into()),
+                ("trfc1", "260 ns".into()),
+                ("voltage_mv", 1200i64.into()),
+                ("xmp_dimms_per_channel", 1i64.into()),
+            ])],
+        }).collect::<Vec<_>>();
+        let result = |module: &SpdRecord| module.profiles[0].get("primary_match").and_then(SpdValue::display);
+        let minima = |module: &SpdRecord| module.profiles[0].get("secondary_minima").and_then(SpdValue::display);
+        let cas = |module: &SpdRecord| module.profiles[0].get("running_cas_check").and_then(SpdValue::display);
+        let configured_voltage = |module: &SpdRecord| module.profiles[0].get("configured_voltage_check").and_then(SpdValue::display);
+        let population = |module: &SpdRecord| module.profiles[0].get("xmp_population").and_then(SpdValue::display);
+        let rail = |module: &SpdRecord| module.profiles[0].get("shared_rail_delta").and_then(SpdValue::display);
+
+        compare_ddr4_timings(&mut modules, &backend, &inventory);
+        assert_eq!(result(&modules[0]).as_deref(), Some("Match"));
+        assert_eq!(result(&modules[1]).as_deref(), Some("Differs"));
+        assert_eq!(cas(&modules[0]).as_deref(), Some("CL15 supported"));
+        assert_eq!(cas(&modules[1]).as_deref(), Some("CL16 out of range"));
+        assert_eq!(minima(&modules[0]).as_deref(), Some("Meets minima (5)"));
+        assert_eq!(minima(&modules[1]).as_deref(), Some("tRRD_S, tFAW, tRFC1, tXS, tXSDLL below min."));
+        let cycles = |module: &SpdRecord, key: &str| module.profiles[0].get(key).and_then(SpdValue::display);
+        assert_eq!(cycles(&modules[0], "cl_cycles").as_deref(), Some("15 / 15 (+0)"));
+        assert_eq!(cycles(&modules[1], "cl_cycles").as_deref(), Some("16 / 15 (+1)"));
+        assert_eq!(cycles(&modules[1], "tras_cycles").as_deref(), Some("35 / 35 (+0)"));
+        assert_eq!(cycles(&modules[0], "trrd_s_cycles").as_deref(), Some("7 / 7 (+0)"));
+        assert_eq!(cycles(&modules[1], "tfaw_cycles").as_deref(), Some("25 / 26 (-1)"));
+        assert_eq!(cycles(&modules[1], "trfc1_cycles").as_deref(), Some("300 / 313 (-13)"));
+        assert_eq!(cycles(&modules[0], "txs_cycles").as_deref(), Some("326 / 325 (+1)"));
+        assert_eq!(cycles(&modules[1], "txs_cycles").as_deref(), Some("313 / 325 (-12)"));
+        assert_eq!(cycles(&modules[0], "txsdll_cycles").as_deref(), Some("768 / 768 (+0)"));
+        assert_eq!(cycles(&modules[0], "trc_bound").as_deref(), Some("50 / 56"));
+        assert_eq!(cycles(&modules[1], "trc_bound").as_deref(), Some("51 / 56"));
+        assert_eq!(cycles(&modules[0], "twr_cycles"), None);
+        assert_eq!(cycles(&modules[0], "twr_bl8_estimate").as_deref(), Some("18 / 18 (+0)"));
+        assert_eq!(cycles(&modules[1], "twr_bl8_estimate").as_deref(), Some("17 / 18 (-1)"));
+        assert_eq!(cycles(&modules[1], "twr_bc4_estimate").as_deref(), Some("19 / 18 (+1)"));
+        assert_eq!(configured_voltage(&modules[0]).as_deref(), Some("1.200 V (match)"));
+        assert_eq!(configured_voltage(&modules[1]).as_deref(), Some("1.250 V (differs)"));
+        assert_eq!(modules[0].text("firmware_target").as_deref(), Some("1.200 V"));
+        assert_eq!(modules[1].text("firmware_min_max").as_deref(), Some("1200 / 1350 mV"));
+        assert_eq!(modules[1].text("shared_dram_snapshot").as_deref(), Some("1.184 V"));
+        assert_eq!(modules[0].text("shared_vs_target").as_deref(), Some("-16 mV"));
+        assert_eq!(modules[1].text("shared_vs_target").as_deref(), Some("-66 mV"));
+        assert_eq!(population(&modules[0]).as_deref(), Some("1 (match)"));
+        assert_eq!(population(&modules[1]).as_deref(), Some("1 (running 2)"));
+        assert_eq!(rail(&modules[0]).as_deref(), Some("-16 mV"));
+        assert_eq!(rail(&modules[1]).as_deref(), Some("-16 mV"));
+
+        backend.rows.last_mut().unwrap().value = Some("Active".into());
+        compare_ddr4_timings(&mut modules, &backend, &inventory);
+        assert_eq!(minima(&modules[1]).as_deref(), Some("tRRD_S, tFAW, tXSDLL below min."));
+        assert_eq!(cycles(&modules[1], "txs_cycles"), None);
+        assert_eq!(cycles(&modules[1], "txsdll_cycles").as_deref(), Some("767 / 768 (-1)"));
+        assert_eq!(cycles(&modules[1], "trfc1_cycles"), None);
+
+        for module in &mut modules {
+            module.profiles[0].insert("name", "JEDEC 2400".into());
+            module.profiles[0].insert("tccd_l", "4.165 ns".into());
+        }
+        compare_ddr4_timings(&mut modules, &backend, &inventory);
+        assert_eq!(minima(&modules[0]).as_deref(), Some("Meets minima (4)"));
+        assert_eq!(minima(&modules[1]).as_deref(), Some("tRRD_S, tFAW, tCCD_L, tXSDLL below min."));
+        assert_eq!(cycles(&modules[0], "tccd_l_cycles").as_deref(), Some("6 / 5 (+1)"));
+        modules[0].profiles[0].remove("twr");
+        modules[1].profiles[0].insert("twr", "0 ns".into());
+        compare_ddr4_timings(&mut modules, &backend, &inventory);
+        assert_eq!(cycles(&modules[0], "twr_bl8_estimate").as_deref(), Some("18 / 18 (+0) JEDEC"));
+        assert_eq!(cycles(&modules[1], "twr_bl8_estimate"), None);
+
+        modules[0].set("spd_base_crc", "Mismatch");
+        modules[1].fields.remove("spd_base_crc");
+        compare_ddr4_timings(&mut modules, &backend, &inventory);
+        for module in &mut modules {
+            assert_eq!(result(module), None);
+            assert_eq!(minima(module), None);
+            assert_eq!(cycles(module, "tccd_l_cycles"), None);
+            assert_eq!(cycles(module, "txsdll_cycles"), None);
+            assert_eq!(cycles(module, "trc_bound"), None);
+            for key in ["cl_cycles", "trcd_cycles", "trp_cycles", "tras_cycles", "twr_bl8_estimate", "twr_bc4_estimate"] {
+                assert_eq!(cycles(module, key), None);
+            }
+            assert_eq!(cas(module), None);
+            assert_eq!(configured_voltage(module), None);
+            for key in ["firmware_target", "firmware_min_max", "shared_dram_snapshot", "shared_vs_target"] {
+                assert_eq!(module.text(key), None);
+            }
+            assert_eq!(rail(module), None);
+            module.set("spd_base_crc", "Valid");
+        }
+
+        modules[0].profiles[0].insert("data_rate", "DDR4-2133".into());
+        compare_ddr4_timings(&mut modules, &backend, &inventory);
+        assert_eq!(result(&modules[0]).as_deref(), Some("Differs"));
+        assert_eq!(cycles(&modules[0], "trc_bound"), None);
+        assert_eq!(minima(&modules[0]), None);
+        assert_eq!(cycles(&modules[0], "trrd_s_cycles"), None);
+        assert_eq!(rail(&modules[0]), None);
+        assert_eq!(cas(&modules[0]), None);
+
+        let duplicate_serial = [inventory[0].clone(), DimmModule {
+            serial_number: inventory[0].serial_number.to_lowercase(),
+            ..inventory[1].clone()
+        }];
+        compare_ddr4_timings(&mut modules, &backend, &duplicate_serial);
+        assert!(modules.iter().all(|module| result(module).is_none() && minima(module).is_none()));
+        assert!(modules.iter().all(|module| configured_voltage(module).is_none() && population(module).as_deref() == Some("1")));
+        assert!(modules.iter().all(|module| cas(module).is_none()));
+
+        backend.rows[0].value = Some("1867 MT/s".into());
+        modules[0].profiles[0].insert("data_rate", "DDR4-1866".into());
+        compare_ddr4_timings(&mut modules, &backend, &inventory);
+        assert_eq!(cas(&modules[0]).as_deref(), Some("CL15 supported"));
+        assert_eq!(cas(&modules[1]), None);
+
+        backend.rows[0] = rate("Configured DDR rate");
+        compare_ddr4_timings(&mut modules, &backend, &inventory);
+        assert!(modules.iter().all(|module| result(module).is_none() && minima(module).is_none()));
     }
 
     #[test]
@@ -1161,10 +2593,17 @@ pub(crate) mod tests {
         }];
         use crate::intel::intel_pch_smbus::{CONTROLLER_OFFSETS, SPD_HUB_ADDRESSES};
         let found =
-            crate::memory::ddr4_spd::collect_modules(&reader, &CONTROLLER_OFFSETS, &SPD_HUB_ADDRESSES, &identity)
+            crate::memory::ddr4_spd::collect_modules(&reader, &CONTROLLER_OFFSETS, &SPD_HUB_ADDRESSES, &identity, false)
                 .unwrap();
         assert_eq!(found.len(), 1);
-        assert_eq!(*reader.ranges.lock().unwrap(), vec![(2, 28), (120, 6), (384, 6), (393, 14), (427, 5)]);
+        assert_eq!(*reader.ranges.lock().unwrap(), vec![(2, 44), (117, 9), (384, 6), (393, 24), (425, 7)]);
+
+        reader.ranges.lock().unwrap().clear();
+        let full =
+            crate::memory::ddr4_spd::collect_modules(&reader, &CONTROLLER_OFFSETS, &SPD_HUB_ADDRESSES, &identity, true)
+                .unwrap();
+        assert!(full[0].get("spd_base_crc").is_some());
+        assert_eq!(*reader.ranges.lock().unwrap(), vec![(0, 256), (384, 6), (393, 24), (425, 7)]);
     }
 
     // --- tests/test_ddr5_spd_profiles.py
@@ -1448,14 +2887,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn decode_failures_are_the_python_exceptions() {
-        // An enabled XMP 2.0 profile with no tCK divided by zero, and a DDR5
-        // base block listing CAS latencies but no tAA compared None with an
-        // int; the SPD page printed both.
+    fn bad_xmp_clock_preserves_jedec_and_the_other_xmp_slot() {
         let mut ddr4 = sample_spd();
-        ddr4.insert(396, 0);
-        ddr4.insert(431, 0);
-        assert_eq!(decode_ddr4_xmp(&ddr4), Err("float division by zero".to_string()));
+        let second = (393..432).map(|offset| (offset + 47, ddr4[&offset])).collect::<Vec<_>>();
+        ddr4.extend(second);
+        ddr4.extend([(386, 3), (396, 0)]);
+        for fine in [Some(0), Some(0xff), None] {
+            ddr4.remove(&431);
+            if let Some(byte) = fine {
+                ddr4.insert(431, byte);
+            }
+            let module = decode_ddr4_spd(&ddr4, None).unwrap().unwrap();
+            assert!(module.profiles.iter().any(|p| show(&p["name"]).starts_with("JEDEC ")));
+            let slots = module.profiles.iter().filter_map(|p| p.get("xmp_slot")?.as_int()).collect::<Vec<_>>();
+            assert_eq!(slots, [2]);
+        }
+    }
+
+    #[test]
+    fn ddr5_missing_taa_reports_a_decode_error() {
         let mut ddr5 = module_bytes();
         ddr5.insert(30, 0);
         ddr5.insert(31, 0);

@@ -85,7 +85,7 @@ fn each_column_names_its_module_once() {
     let values = values_for(&backend);
     let palette = Palette::new(true);
     let labels = BTreeMap::new();
-    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, channel_labels: &labels };
+    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
     with_ui(|ui| {
         let geometry = detail_geometry(ui, &ctx, "Timings", area());
         for column in &geometry.columns {
@@ -111,7 +111,7 @@ fn imc_columns_keep_the_25px_gutter() {
     let values = values_for(&backend);
     let palette = Palette::new(true);
     let labels = BTreeMap::new();
-    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, channel_labels: &labels };
+    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
     with_ui(|ui| {
         let geometry = detail_geometry(ui, &ctx, "IMC", area());
         let (leading, following) = (&geometry.columns[0], &geometry.columns[1]);
@@ -128,7 +128,7 @@ fn each_column_sits_inside_its_own_panel() {
     let values = values_for(&backend);
     let palette = Palette::new(false);
     let labels = BTreeMap::new();
-    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, channel_labels: &labels };
+    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
     with_ui(|ui| {
         let area = area();
         let geometry = detail_geometry(ui, &ctx, "IMC", area);
@@ -149,7 +149,7 @@ fn a_narrower_selection_keeps_the_columns_it_was_built_with() {
     let values = values_for(&backend);
     let palette = Palette::new(true);
     let labels = BTreeMap::new();
-    let all = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, channel_labels: &labels };
+    let all = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
     let one = TabContext { selected: Some(rochviewer::row::Channel::B), ..all };
     with_ui(|ui| {
         let wide = detail_geometry(ui, &all, "Timings", area());
@@ -616,10 +616,75 @@ fn every_sensor_category_has_a_place_in_the_window() {
 // --- test_unscrolled_fit_live.py: the machine's own table in the window.
 
 /// The active platform's table, read once, as the window would show it.
-fn live() -> (Backend, Values) {
+pub(super) fn live() -> (Backend, Values) {
     let backend = rochviewer::timings::load_active_backend();
     let values = values_for(&backend);
     (backend, values)
+}
+
+#[test]
+#[ignore = "needs Z270 RAPL counters and rated TDP"]
+fn z270_live_package_power_split() {
+    let (backend, _) = live();
+    if backend.platform != Platform::Z270Ddr4 { return }
+    let read = |name| read_row(&backend, backend.row(name).unwrap(), None).text;
+    let _ = read("CPU Package Power");
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    let [p, c, rest, share, ratio, tdp] = ["CPU Package Power", "CPU Cores Power", "Package Minus Cores",
+        "Core Share of Package", "Package Power / TDP", "CPU Rated TDP"].map(|name| {
+            let text = read(name);
+            println!("Live RAPL {name} {text}");
+            text.split_whitespace().next().unwrap().parse::<f64>().unwrap()
+        });
+    assert!(p > 0.0 && tdp > 0.0);
+    assert!((p - c - rest).abs() <= 0.16);
+    assert!((p * share / 100.0 - c).abs() <= 0.11 + p * 0.0005);
+    assert!((tdp * ratio / 100.0 - p).abs() <= 0.06 + tdp * 0.0005);
+}
+
+#[test]
+#[ignore = "needs Z270 clock registers and active DRAM traffic"]
+fn z270_live_memory_sources_and_traffic_shares() {
+    let (backend, _) = live();
+    if backend.platform != Platform::Z270Ddr4 { return }
+    let read = |name: &str| {
+        let row = backend.rows.iter().find(|r| r.tab == "Sensors" && r.name == name).unwrap();
+        let text = read_row(&backend, row, None).text;
+        println!("Live memory {name} {text}");
+        text
+    };
+    let number = |name| read(name).split_whitespace().next().unwrap().parse::<f64>().unwrap();
+    let rate = number("Controller DDR Rate");
+    for row in backend.rows.iter().filter(|r| r.tab == "IMC" && r.category == "Memory Clock Setup") {
+        println!("Live clock {} {}", row.name, read_row(&backend, row, None).text);
+    }
+    let latched = number("MRC DDR Rate");
+    assert!((rate - latched - number("Controller minus MRC")).abs() <= 1.0);
+    assert!((latched - 2.0 * number("MRC MCLK")).abs() <= 1.0);
+    assert!((number("MRC tCK") - 2000.0 / latched).abs() < 0.001);
+    assert!((number("MRC DRAM Ratio") * 800.0 / 3.0 - latched).abs() <= 1.0);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let split = number("DRAM Read Share") + number("DRAM Write Share");
+    let reads = number("DRAM Read CAS Rate");
+    let writes = number("DRAM Write CAS Rate");
+    let bandwidth = number("DRAM Total Bandwidth");
+    let basis = number("DRAM Bandwidth Basis");
+    let peak = number("Theoretical DRAM Bandwidth");
+    let utilization = number("DRAM Bandwidth Utilization");
+    let rd = number("Read Bandwidth Utilization");
+    let wr = number("Write Bandwidth Utilization");
+    assert!((rd + wr - utilization).abs() < 0.016);
+    assert!((utilization * peak / 100.0 - bandwidth).abs() < 0.015);
+    assert!([8.0, 16.0].into_iter().any(|width| (basis * width / 1000.0 - peak).abs() < 0.006));
+    let watts = number("DRAM Power (RAPL)");
+    let energy = number("DRAM Energy per Byte");
+    // Allow for the two decimals displayed on each independently rounded row.
+    assert!(((reads + writes) * 0.064 - bandwidth).abs() < 0.006);
+    assert!((energy * (reads + writes) * 0.064 / 1000.0 - watts).abs()
+        < 0.006 + energy * 0.000_000_64 + bandwidth * 0.000_005);
+    let sources = number("CPU Request Share") + number("I/O Request Share") + number("iGPU Request Share");
+    assert!((split - 100.0).abs() < 0.02);
+    assert!((sources - 100.0).abs() < 0.02);
 }
 
 #[test]
@@ -628,7 +693,7 @@ fn report_tab_sizes() {
     let (backend, values) = live();
     let palette = Palette::new(true);
     let labels = BTreeMap::new();
-    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, channel_labels: &labels };
+    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
     let plan = summary::summary_plan(&backend.rows, backend.platform);
     with_ui(|ui| {
         println!("platform {:?}", backend.platform);
@@ -667,7 +732,7 @@ fn every_unscrolled_tab_fits_the_window() {
     let (backend, values) = live();
     let palette = Palette::new(true);
     let labels = BTreeMap::new();
-    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, channel_labels: &labels };
+    let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
     let plan = summary::summary_plan(&backend.rows, backend.platform);
     with_ui(|ui| {
         for tab in tab_names_for(&backend.rows) {
@@ -683,8 +748,17 @@ fn every_unscrolled_tab_fits_the_window() {
                 let geometry = detail_geometry(ui, &ctx, &tab, area);
                 vec2(geometry.needed_width(), geometry.needed_height())
             };
-            assert!(needed.y <= area.height(), "{tab} needs {}px and has {}px", needed.y, area.height());
-            assert!(needed.x <= area.width(), "{tab} needs {}px across and has {}px", needed.x, area.width());
+            if backend.platform == Platform::Z270Ddr4 && tab != "Summary"
+                && (needed.x > area.width() || needed.y > area.height())
+            {
+                let scroll = super::tabs::show_scrolled_detail(ui, &ctx, &tab, area, needed);
+                assert!(scroll.content_size.x >= needed.x && scroll.content_size.y >= needed.y,
+                    "{tab} needs {needed:?}, scroll area has {:?}", scroll.content_size);
+                assert!(scroll.inner_rect.width() <= area.width() && scroll.inner_rect.height() <= area.height());
+            } else {
+                assert!(needed.y <= area.height(), "{tab} needs {}px and has {}px", needed.y, area.height());
+                assert!(needed.x <= area.width(), "{tab} needs {}px across and has {}px", needed.x, area.width());
+            }
         }
     });
 }

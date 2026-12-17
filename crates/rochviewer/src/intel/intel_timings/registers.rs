@@ -94,7 +94,7 @@ pub fn get_bclk_rd(platform: Platform) -> String {
 }
 
 /// Fastest current logical-core clock from Windows' CPU counters.
-fn core_clock_mhz() -> Option<f64> {
+pub(crate) fn core_clock_mhz() -> Option<f64> {
     crate::sensors::cpu_clocks::read_clocks().get("core_max").copied().filter(|value| *value > 0.0)
 }
 
@@ -895,6 +895,13 @@ pub(crate) fn ccd_timing_with(name: &str, base: Option<u64>, confirmed: &[(&str,
     }
 }
 
+/// DDR4 MR6 A6 selects the range. Each VrefDQ step is 0.65% of VDDQ.
+pub(crate) fn ddr4_vref_hundredths(word: u32) -> Option<u32> {
+    let code = word & 63;
+    let base = if word & 64 == 0 { 6000 } else { 4500 };
+    (code <= 50).then_some(base + 65 * code)
+}
+
 /// Read the DDR4 MR6 VREFDQ shadow and return its programmed percentage.
 ///
 /// Raptor Lake DDR4 exposes MR6 in the channel MR shadow at MCHBAR + 0xE5AC.
@@ -919,15 +926,8 @@ pub fn decode_ddr4_dq_vref() -> String {
         if raw == 0 {
             continue;
         }
-        let value_code = raw & 0x3F;
-        let range_two = (raw >> 6) & 0x1;
-        if value_code > 50 {
-            continue;
-        }
-        let base_percent = if range_two != 0 { 45.0 } else { 60.0 };
-        let percent = base_percent + (value_code as f64 * 0.65);
-        if (45.0..=92.5).contains(&percent) {
-            return format!("{percent:.2}%");
+        if let Some(percent) = ddr4_vref_hundredths(raw as u32) {
+            return format!("{}.{:02}%", percent / 100, percent % 100);
         }
     }
     "N/A".into()
@@ -1402,6 +1402,29 @@ pub(crate) fn read_ddr4_clk_slew_field(field_name: &str) -> String {
     }
 }
 
+/// Shared controller-based DDR4 comparison rows, in display order.
+pub(crate) const DDR4_CONTROLLER_ODTL: [(&str, &str); 6] = [
+    ("ODTL WR ON", "write_on"),
+    ("ODTL WR OFF", "write_off"),
+    ("ODTL WR NT ON", "write_on"),
+    ("ODTL WR NT OFF", "write_off"),
+    ("ODTL RD NT ON", "read_on"),
+    ("ODTL RD NT OFF", "read_off"),
+];
+
+/// DDR4 synchronous ODT latency for a 1 tCK preamble, AL=PL=0 and
+/// write CRC disabled. The read turn-on offset follows the burst length.
+pub(crate) fn ddr4_nominal_odtl(kind: &str, tcl: u64, tcwl: u64) -> Option<u64> {
+    let read_off = tcl.saturating_sub(2);
+    match kind {
+        "write_on" | "write_off" => Some(tcwl.saturating_sub(2)),
+        "read_on" => Some(read_off + 6),
+        "read_on_bc4" => Some(read_off + 4),
+        "read_off" => Some(read_off),
+        _ => None,
+    }
+}
+
 /// One DDR4 ODT latency, derived from the live tCL/tCWL pair.
 ///
 /// Derived on each call rather than once while the table is built. The two
@@ -1413,16 +1436,9 @@ pub(crate) fn ddr4_odtl_clocks(kind: &str) -> String {
     let (Some(tcl), Some(tcwl)) = (tcl, tcwl) else {
         return "N/A".into();
     };
-    let write = (tcwl as i64 - 2).max(0);
-    let read_off = (tcl as i64 - 2).max(0);
-    let clocks = match kind {
-        "write_on" | "write_off" => write,
-        "read_on" => read_off + 6,
-        "read_off" => read_off,
-        _ => {
-            eprintln!("Error calculating DDR4 ODTL values: '{kind}'");
-            return "N/A".into();
-        }
+    let Some(clocks) = ddr4_nominal_odtl(kind, tcl, tcwl) else {
+        eprintln!("Error calculating DDR4 ODTL values: '{kind}'");
+        return "N/A".into();
     };
     format!("{clocks} Clocks")
 }

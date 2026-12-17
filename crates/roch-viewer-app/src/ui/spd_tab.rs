@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use eframe::egui::{self, Id, Rect, Ui, pos2};
+use eframe::egui::{self, Id, Rect, ScrollArea, Ui, UiBuilder, pos2, vec2};
 
 use rochviewer::display_values::EM_DASH;
 use rochviewer::memory::spd_profiles::{SpdRecord, SpdValue};
@@ -24,6 +24,8 @@ use super::popouts::SpdSource;
 use super::reader::Values;
 use super::selector::{self, SELECTOR_HEIGHT};
 use super::theme::{self, Palette};
+
+const TIMINGS_TABLE_TITLE: &str = "TIMINGS TABLE";
 
 /// Where the read stands.
 #[derive(Clone, Debug, Default)]
@@ -92,21 +94,24 @@ impl SpdTab {
         Self::picks(modules).into_iter().map(|(choice, _)| choice).collect()
     }
 
-    /// Each choice with the module it shows. Keyed by the text, as the
-    /// Python's dict of them was: two modules that read alike are one
-    /// choice, in the first one's place, showing the second.
+    /// Keep every EEPROM selectable even with duplicate firmware labels.
     pub fn picks(modules: &[SpdRecord]) -> Vec<(String, usize)> {
-        let mut picks: Vec<(String, usize)> = Vec::new();
-        for (index, module) in modules.iter().enumerate() {
+        let labels: Vec<_> = modules.iter().enumerate().map(|(index, module)| {
             let slot = module.text("slot").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("DIMM {}", index + 1));
             let part = module.text("part_number").filter(|s| !s.is_empty()).unwrap_or_else(|| "Unknown module".into());
-            let choice = format!("{slot}: {part}");
-            match picks.iter_mut().find(|(existing, _)| *existing == choice) {
-                Some(existing) => existing.1 = index,
-                None => picks.push((choice, index)),
+            format!("{slot}: {part}")
+        }).collect();
+        labels.iter().enumerate().map(|(index, label)| {
+            if labels.iter().filter(|other| *other == label).count() == 1 {
+                return (label.clone(), index);
             }
-        }
-        picks
+            let address = |module: &SpdRecord| module.get("address").and_then(SpdValue::as_int);
+            let suffix = match address(&modules[index]) {
+                Some(addr) if modules.iter().filter(|m| address(m) == Some(addr)).count() == 1 => format!("0x{addr:02X}"),
+                _ => format!("#{}", index + 1),
+            };
+            (format!("{label} [{suffix}]"), index)
+        }).collect()
     }
 }
 
@@ -142,7 +147,7 @@ pub fn spd_field_text(module: &SpdRecord, key: &str, system: &BTreeMap<&'static 
 
 /// One profile cell: the value, or nothing.
 pub fn spd_profile_text(module: &SpdRecord, profile: usize, key: &str) -> String {
-    module.profiles.get(profile).and_then(|p| p.get(key)).and_then(SpdValue::display).unwrap_or_default()
+    module.profile_text(profile, key).unwrap_or_default()
 }
 
 /// Draw the page into `area` (the content frame; its selector sits at the
@@ -151,11 +156,7 @@ pub fn show(ui: &mut Ui, spd: &mut SpdTab, palette: &Palette, platform: Platform
     let state = spd.state();
     let fields = spd_tab_fields(platform);
     let profile_fields = spd_tab_profile_fields(platform);
-    let font = theme::font(theme::FONT_SIZE);
-    let bold = theme::bold(theme::FONT_SIZE);
     let pitch = theme::pitch(theme::ROW_HEIGHT);
-    let painter = ui.painter_at(area);
-    let width = |text: &str, font: &egui::FontId| draw::text_width(&painter, text, font);
 
     let modules = match &state {
         SpdState::Loaded(modules) => modules.clone(),
@@ -175,6 +176,74 @@ pub fn show(ui: &mut Ui, spd: &mut SpdTab, palette: &Palette, platform: Platform
         Some(module) => spd_field_text(module, key, &system),
         None => system.get(key).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| EM_DASH.to_string()),
     };
+
+    let selector_rect = Rect::from_min_max(pos2(area.left(), area.bottom() - 1.0 - SELECTOR_HEIGHT - 2.0), pos2(area.right(), area.bottom() - 1.0));
+    let panels = Rect::from_min_max(area.min, pos2(area.right(), selector_rect.top() - 3.0));
+    let rows = fields.len().div_ceil(2) + profile_fields.len() + 2;
+    let panels_height = rows as f32 * pitch + 4.0 * PANEL_PADY + PANEL_GAP;
+    let profile_edges = profile_column_edges(ui, module, platform);
+    let table_width = profile_edges.last().copied().unwrap_or_default() + 2.0 * PANEL_PADX;
+    let draw_panels = |ui: &mut Ui, area| {
+        draw_spd_panels(ui, area, palette, fields, profile_fields, &profile_edges, module, field_text);
+    };
+    if platform == Platform::Z270Ddr4 && (panels_height > panels.height() || table_width > panels.width()) {
+        let mut body = ui.new_child(UiBuilder::new().max_rect(panels));
+        body.set_clip_rect(body.clip_rect().intersect(panels));
+        ScrollArea::both().id_salt("z270-spd").auto_shrink([false, false]).show(&mut body, |ui| {
+            let size = vec2(ui.available_width().max(table_width), ui.available_height().max(panels_height));
+            let (_, rect) = ui.allocate_space(size);
+            draw_panels(ui, rect);
+        });
+    } else {
+        draw_panels(ui, panels);
+    }
+
+    let (display, choices) = match &state {
+        SpdState::NotStarted => (SPD_NOT_READ.to_string(), vec![SPD_NOT_READ.to_string()]),
+        SpdState::Loading => (SPD_READING.to_string(), vec![SPD_READING.to_string()]),
+        SpdState::Loaded(modules) if modules.is_empty() => (SPD_NONE.to_string(), vec![SPD_NONE.to_string()]),
+        SpdState::Loaded(_) => {
+            let choices: Vec<String> = picks.iter().map(|(choice, _)| choice.clone()).collect();
+            (choices[spd.selected].clone(), choices)
+        }
+    };
+    if let Some(index) = selector::selector(ui, Id::unique("spd-selector"), selector_rect, palette, &display, &choices)
+        && index < picks.len()
+    {
+        spd.selected = index;
+    }
+}
+
+fn profile_column_edges(ui: &Ui, module: Option<&SpdRecord>, platform: Platform) -> Vec<f32> {
+    let Some(module) = module else { return Vec::new() };
+    let fields = spd_tab_profile_fields(platform);
+    let font = theme::font(theme::FONT_SIZE);
+    let bold = theme::bold(theme::FONT_SIZE);
+    let width = |text: &str, font: &egui::FontId| draw::text_width(ui.painter(), text, font);
+    let mut edge = fields.iter().map(|(label, _)| width(label, &font))
+        .fold(width(TIMINGS_TABLE_TITLE, &bold), f32::max);
+    // Each right-aligned profile column is as wide as its widest visible entry.
+    let count = if platform == Platform::Z270Ddr4 { module.profiles.len() } else { module.profiles.len().min(5) };
+    (0..count).map(|profile| {
+        let header = spd_profile_text(module, profile, "name");
+        let widest = fields.iter().map(|(_, key)| width(&spd_profile_text(module, profile, key), &font))
+            .fold(width(&header, &bold), f32::max);
+        edge += widest + COLUMN_GAP;
+        edge
+    }).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_spd_panels(
+    ui: &Ui, area: Rect, palette: &Palette, fields: &[(&str, &str)],
+    profile_fields: &[(&str, &str)], profile_edges: &[f32], module: Option<&SpdRecord>,
+    field_text: impl Fn(&str) -> String,
+) {
+    let font = theme::font(theme::FONT_SIZE);
+    let bold = theme::bold(theme::FONT_SIZE);
+    let pitch = theme::pitch(theme::ROW_HEIGHT);
+    let painter = ui.painter_at(area);
+    let width = |text: &str, font: &egui::FontId| draw::text_width(&painter, text, font);
 
     // The two info halves: names, the 25px gap, values ending on one edge.
     let per_column = fields.len().div_ceil(2);
@@ -206,62 +275,29 @@ pub fn show(ui: &mut Ui, spd: &mut SpdTab, palette: &Palette, platform: Platform
 
     // The timings table and the space below it share one panel, which runs
     // down to the module selector.
-    let selector_rect = Rect::from_min_max(pos2(area.left(), area.bottom() - 1.0 - SELECTOR_HEIGHT - 2.0), pos2(area.right(), area.bottom() - 1.0));
     let table_top = area.top() + info_height + PANEL_GAP;
-    let table = Rect::from_min_max(pos2(area.left(), table_top), pos2(area.right(), selector_rect.top() - 3.0));
+    let table = Rect::from_min_max(pos2(area.left(), table_top), pos2(area.right(), area.bottom()));
     draw::panel(&painter, table, palette);
     let x = area.left() + PANEL_PADX;
     let top = table_top + PANEL_PADY;
-    let profiles = module.map_or(0, |m| m.profiles.len().min(5));
-    let title = "TIMINGS TABLE";
-    let names_w = profile_fields.iter().map(|(label, _)| width(label, &font)).fold(width(title, &bold), f32::max);
-    // Each profile column is its widest entry plus the 25px gap every table
-    // keeps; values are right-aligned, so the gap sits on the column's left.
-    // Columns past the module's profiles take no width.
-    let mut edges = Vec::new();
-    let mut edge = x + names_w;
-    for profile in 0..profiles {
-        let module = module.expect("profiles come from a module");
-        let header = spd_profile_text(module, profile, "name");
-        let widest = profile_fields
-            .iter()
-            .map(|(_, key)| width(&spd_profile_text(module, profile, key), &font))
-            .fold(width(&header, &bold), f32::max);
-        edge += widest + COLUMN_GAP;
-        edges.push(edge);
-    }
     let row_painter = painter.with_clip_rect(table.shrink(1.0));
     let heading = draw::row_rect(x, table.right() - PANEL_PADX, top, pitch, 0);
-    draw::text_in_row(&row_painter, heading, x, Edge::Left, title, &bold, palette.value);
+    draw::text_in_row(&row_painter, heading, x, Edge::Left, TIMINGS_TABLE_TITLE, &bold, palette.value);
     if let Some(module) = module {
-        for (profile, edge) in edges.iter().enumerate() {
-            draw::text_in_row(&row_painter, heading, *edge, Edge::Right, &spd_profile_text(module, profile, "name"), &bold, palette.text);
+        for (profile, edge) in profile_edges.iter().enumerate() {
+            draw::text_in_row(&row_painter, heading, x + edge, Edge::Right, &spd_profile_text(module, profile, "name"), &bold, palette.text);
         }
     }
     for (n, (label, key)) in profile_fields.iter().enumerate() {
         let rect = draw::row_rect(x, table.right() - PANEL_PADX, top, pitch, n + 1);
         draw::text_in_row(&row_painter, rect, x, Edge::Left, label, &font, palette.text);
         if let Some(module) = module {
-            for (profile, edge) in edges.iter().enumerate() {
-                draw::text_in_row(&row_painter, rect, *edge, Edge::Right, &spd_profile_text(module, profile, key), &font, palette.value);
+            for (profile, edge) in profile_edges.iter().enumerate() {
+                draw::text_in_row(&row_painter, rect, x + edge, Edge::Right, &spd_profile_text(module, profile, key), &font, palette.value);
             }
         }
     }
 
-    let (display, choices) = match &state {
-        SpdState::NotStarted => (SPD_NOT_READ.to_string(), vec![SPD_NOT_READ.to_string()]),
-        SpdState::Loading => (SPD_READING.to_string(), vec![SPD_READING.to_string()]),
-        SpdState::Loaded(modules) if modules.is_empty() => (SPD_NONE.to_string(), vec![SPD_NONE.to_string()]),
-        SpdState::Loaded(_) => {
-            let choices: Vec<String> = picks.iter().map(|(choice, _)| choice.clone()).collect();
-            (choices[spd.selected].clone(), choices)
-        }
-    };
-    if let Some(index) = selector::selector(ui, Id::unique("spd-selector"), selector_rect, palette, &display, &choices) {
-        if index < picks.len() {
-            spd.selected = index;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -306,6 +342,23 @@ mod tests {
     }
 
     #[test]
+    fn long_z270_cas_lists_contribute_to_the_timings_table_width() {
+        let mut dimm = module();
+        let mut profile = dimm.profiles.remove(0);
+        profile.insert("cas_options", "14, 16, 18, 20, 22, 24, 26, 28, 30, 32".into());
+        dimm.profiles = vec![profile; 9];
+        super::super::ui_tests::with_ui(|ui| {
+            let edges = profile_column_edges(ui, Some(&dimm), Platform::Z270Ddr4);
+            assert_eq!(edges.len(), 9);
+            assert!(edges.windows(2).all(|w| w[1] > w[0]));
+            assert!(edges[4] + 2.0 * PANEL_PADX > 780.0);
+            let legacy = profile_column_edges(ui, Some(&dimm), Platform::Lga1700Ddr4);
+            assert_eq!(legacy.len(), 5);
+            assert!(legacy[4] + 2.0 * PANEL_PADX < 780.0);
+        });
+    }
+
+    #[test]
     fn choices_name_the_slot_and_part() {
         let mut unnamed = SpdRecord::default();
         unnamed.set("part_number", "");
@@ -313,10 +366,13 @@ mod tests {
     }
 
     #[test]
-    fn modules_that_read_alike_are_one_choice_showing_the_last() {
+    fn modules_that_read_alike_are_selectable_by_address_or_index() {
         let mut second = module();
         second.set("address", 0x52i64);
-        assert_eq!(SpdTab::picks(&[module(), second]), vec![("A1: TMXFL1680838KWK".to_string(), 1)]);
+        assert_eq!(SpdTab::picks(&[module(), second]), vec![
+            ("A1: TMXFL1680838KWK [0x50]".to_string(), 0), ("A1: TMXFL1680838KWK [0x52]".to_string(), 1),
+        ]);
+        assert_eq!(SpdTab::choices(&[module(), module()]), ["A1: TMXFL1680838KWK [#1]", "A1: TMXFL1680838KWK [#2]"]);
     }
 
     #[test]

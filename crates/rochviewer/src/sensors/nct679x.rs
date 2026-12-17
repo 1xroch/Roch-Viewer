@@ -54,6 +54,94 @@ pub const HWM_DATA_OFFSET: u16 = 0x06;
 /// refers to. A sensor address here is (bank << 8) | register.
 pub const BANK_SELECT_REGISTER: u8 = 0x4E;
 
+const HWM_IO_LOCK_REGISTER: u8 = 0x28;
+const HWM_ACTIVATE_REGISTER: u8 = 0x30;
+const MIRROR_BASE_HIGH_REGISTER: u8 = 0x64;
+const MIRROR_BASE_LOW_REGISTER: u8 = 0x65;
+const NUVOTON_VENDOR_ID_REGISTER: u16 = 0x4f;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) enum MonitorAccess {
+    Direct,
+    ReadOnly(Nct6793dMirror),
+    Locked,
+    Inactive,
+    Unresponsive,
+}
+
+impl MonitorAccess {
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct Super I/O",
+            Self::ReadOnly(_) => "Read-only Super I/O",
+            Self::Locked => "Direct I/O locked by firmware",
+            Self::Inactive => "Disabled by firmware",
+            Self::Unresponsive => "Monitor did not respond",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(crate) struct Nct6793dMirror(u16);
+
+impl Nct6793dMirror {
+    fn probe(base: u16) -> Option<Self> {
+        // NCT6793D §9 describes the firmware-assigned 122-byte window.
+        // Use a page-aligned address and verify the three internal 3.3 V
+        // inputs at their observed locations before reading the other data.
+        if !(0x0100..=0x0f00).contains(&base) || base & 0xff != 0 {
+            return None;
+        }
+        let mirror = Self(base);
+        for offset in [0x02, 0x03, 0x07] {
+            if !(188..=225).contains(&mirror.read(offset)?) {
+                return None;
+            }
+        }
+        Some(mirror)
+    }
+
+    fn read(self, offset: u16) -> Option<u8> {
+        hw().inb(self.0 + offset).ok()
+    }
+
+    pub(crate) fn voltage(self, register: u16, volts_per_count: f64) -> Option<f64> {
+        let offset = register.checked_sub(0x480).filter(|&offset| offset <= 0x0e)?;
+        let raw = self.read(offset)?;
+        (raw != u8::MAX).then_some(f64::from(raw) * volts_per_count)
+    }
+
+    pub(crate) fn fan_rpm(self, register: u16) -> Option<u16> {
+        let offset = register.checked_sub(0x4c0).filter(|&index| index <= 10 && index % 2 == 0)?;
+        // The six big-endian pairs start at +0x3a on the STRIX Z270E.
+        // The CPU channel at +0x3c tracked the CPU fan's response to load.
+        let address = 0x3a + offset;
+        for _ in 0..2 {
+            let high = self.read(address)?;
+            let low = self.read(address + 1)?;
+            if high == self.read(address)? {
+                let rpm = u16::from_be_bytes([high, low]);
+                return (rpm != u16::MAX).then_some(rpm);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn fan_duty(self, channel: usize) -> Option<u8> {
+        // The output bytes precede the tachometer counts in the flat window.
+        // SYSFANOUT can be DC, and the mirror has no verified mode bit.
+        (1..NCT6793D_FAN_OUTPUTS.len()).contains(&channel).then_some(())?;
+        self.read(0x22 + channel as u16)
+    }
+
+    /// CPU and motherboard sources used by the STRIX Z270E's BIOS monitor.
+    pub(crate) fn strix_z270e_temperature(self, cpu: bool) -> Option<i32> {
+        let raw = self.read(if cpu { 0x71 } else { 0x20 })?;
+        let celsius = decode_temperature(u32::from(raw));
+        (1..=125).contains(&celsius).then_some(celsius)
+    }
+}
+
 /// Chip IDs using this register model.
 ///
 /// 0xD42B is what the ASUS ROG MAXIMUS Z790 APEX answers on config port 0x2E.
@@ -112,6 +200,10 @@ fn isa_mutex() -> HwResult<NamedMutex> {
 }
 
 fn nct679x_chip_name(chip_id: u16) -> Option<&'static str> {
+    // NCT6793D's low three bits are the chip revision, as in Linux nct6775.
+    if chip_id & 0xfff8 == 0xd120 {
+        return Some("NCT6793D");
+    }
     NCT679X_CHIP_IDS.iter().find(|(id, _)| *id == chip_id).map(|(_, name)| *name)
 }
 
@@ -252,6 +344,42 @@ impl Nct679xReader {
         Ok(false)
     }
 
+    pub(crate) fn monitor_access(&self) -> Option<MonitorAccess> {
+        if self.chip_name != Some("NCT6793D") {
+            return None;
+        }
+        let (port, base) = (self.config_port?, self.hwm_base?);
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _bus = isa_mutex().ok()?;
+        let flags = (|| -> HwResult<(u8, u8, u16)> {
+            Self::enter_config(port)?;
+            let lock = Self::read_config(port, HWM_IO_LOCK_REGISTER)?;
+            Self::select_logical_device(port, LDN_EC_SPACE)?;
+            let enable = Self::read_config(port, HWM_ACTIVATE_REGISTER)?;
+            let high = Self::read_config(port, MIRROR_BASE_HIGH_REGISTER)?;
+            let low = Self::read_config(port, MIRROR_BASE_LOW_REGISTER)?;
+            Ok((lock, enable, u16::from_be_bytes([high, low])))
+        })();
+        Self::exit_config(port).ok()?;
+        let (lock, enable, mirror) = flags.ok()?;
+        if lock == u8::MAX || enable == u8::MAX {
+            return None;
+        }
+        if lock & 0x10 != 0 {
+            return Some(if enable & 1 != 0 {
+                Nct6793dMirror::probe(mirror).map_or(MonitorAccess::Locked, MonitorAccess::ReadOnly)
+            } else {
+                MonitorAccess::Locked
+            });
+        }
+        if enable & 1 == 0 {
+            return Some(MonitorAccess::Inactive);
+        }
+        // Bank zero exposes the low byte of Nuvoton's vendor ID at 0x4f.
+        let vendor = Self::read_locked(base, NUVOTON_VENDOR_ID_REGISTER).ok()?;
+        Some(if vendor == 0xa3 { MonitorAccess::Direct } else { MonitorAccess::Unresponsive })
+    }
+
     // -- sensor registers ---------------------------------------------------
 
     /// Select the bank when needed, then the register, then read the data port.
@@ -321,6 +449,32 @@ impl Nct679xReader {
     }
 }
 
+/// Fan input and output labels in the controller's channel order.
+pub(crate) const NCT6793D_FANS: [(&str, &str); 6] = [
+    ("System Fan Input", "System Fan Duty"),
+    ("CPU Fan Input", "CPU Fan Duty"),
+    ("Aux Fan Input 0", "Aux Fan Duty 0"),
+    ("Aux Fan Input 1", "Aux Fan Duty 1"),
+    ("Aux Fan Input 2", "Aux Fan Duty 2"),
+    ("Aux Fan Input 3", "Aux Fan Duty 3"),
+];
+
+const NCT6793D_FAN_OUTPUTS: [u16; NCT6793D_FANS.len()] = [0x01, 0x03, 0x11, 0x13, 0x15, 0x17];
+
+pub(crate) fn nct6793d_duty(reader: &Nct679xReader, channel: usize) -> Option<u8> {
+    let &register = NCT6793D_FAN_OUTPUTS.get(channel)?;
+    if channel == 0 && reader.read_byte(0x04).ok()? & 1 != 0 {
+        return None;
+    }
+    reader.read_byte(register).ok()
+}
+
+pub(crate) fn nct6793d_rpm(reader: &Nct679xReader, address: u16) -> Option<u16> {
+    let bytes = reader.read_bytes(&[address, address + 1]).ok()?;
+    let rpm = u16::from_be_bytes([bytes[0], bytes[1]]);
+    (rpm != u16::MAX).then_some(rpm)
+}
+
 /// Decode a temperature byte into degrees Celsius.
 ///
 /// Whole degrees, signed: this chip reports the fractional half-degree in a
@@ -347,10 +501,23 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
+    #[test]
+    fn recognizes_only_the_nct6793_revision_range() {
+        assert_eq!(nct679x_chip_name(0xd120), Some("NCT6793D"));
+        assert_eq!(nct679x_chip_name(0xd121), Some("NCT6793D"));
+        assert_eq!(nct679x_chip_name(0xd127), Some("NCT6793D"));
+        assert_eq!(nct679x_chip_name(0xd128), None);
+        assert_eq!(nct679x_chip_name(0xd42b), Some("NCT6798D"));
+    }
+
     struct State {
         writes: Vec<(u16, u8)>,
         answer_on: Option<u16>,
         chip_id: u16,
+        monitor_lock: u8,
+        monitor_enable: u8,
+        mirror_base: u16,
+        mirror_data: HashMap<u16, u8>,
         sensors: HashMap<u16, u8>,
         config_index: Option<u8>,
         bank: u8,
@@ -374,6 +541,10 @@ mod tests {
                     writes: Vec::new(),
                     answer_on: Some(0x2E),
                     chip_id: 0xD42B,
+                    monitor_lock: 0,
+                    monitor_enable: 1,
+                    mirror_base: 0,
+                    mirror_data: HashMap::new(),
                     sensors: sensors.iter().copied().collect(),
                     config_index: None,
                     bank: 0,
@@ -465,6 +636,10 @@ mod tests {
                     Some(REG_CHIP_ID_LOW) => (s.chip_id & 0xFF) as u8,
                     Some(REG_BASE_ADDRESS_HIGH) => (HWM_BASE >> 8) as u8,
                     Some(REG_BASE_ADDRESS_LOW) => (HWM_BASE & 0xFF) as u8,
+                    Some(HWM_IO_LOCK_REGISTER) => s.monitor_lock,
+                    Some(HWM_ACTIVATE_REGISTER) => s.monitor_enable,
+                    Some(MIRROR_BASE_HIGH_REGISTER) => (s.mirror_base >> 8) as u8,
+                    Some(MIRROR_BASE_LOW_REGISTER) => s.mirror_base as u8,
                     _ => 0x00,
                 });
             }
@@ -472,7 +647,7 @@ mod tests {
                 let address = ((s.bank as u16) << 8) | s.index as u16;
                 return Ok(*s.sensors.get(&address).unwrap_or(&0x00));
             }
-            Ok(0x00)
+            Ok(s.mirror_data.get(&port).copied().unwrap_or(0x00))
         }
     }
 
@@ -513,6 +688,74 @@ mod tests {
         let (mut reader, io) = make_reader(FakeIo::new(&[]));
         reader.detect().unwrap();
         assert!(!io.state.lock().unwrap().unlocked);
+    }
+
+    #[test]
+    fn legacy_monitor_status_leaves_firmware_settings_untouched() {
+        let (mut reader, io) = make_reader(FakeIo::new(&[(NUVOTON_VENDOR_ID_REGISTER, 0xa3)]).chip(0xd121));
+        assert!(reader.detect().unwrap());
+        io.state.lock().unwrap().monitor_lock = 0x10;
+        let start = io.sent().len();
+        assert_eq!(reader.monitor_access(), Some(MonitorAccess::Locked));
+        assert!(io.sent()[start..].iter().all(|&(port, _)| port < HWM_BASE));
+        assert!(!io.state.lock().unwrap().unlocked);
+
+        io.state.lock().unwrap().monitor_lock = 0;
+        io.state.lock().unwrap().monitor_enable = 0;
+        assert_eq!(reader.monitor_access(), Some(MonitorAccess::Inactive));
+        io.state.lock().unwrap().monitor_enable = 1;
+        assert_eq!(reader.monitor_access(), Some(MonitorAccess::Direct));
+        io.state.lock().unwrap().sensors.remove(&NUVOTON_VENDOR_ID_REGISTER);
+        assert_eq!(reader.monitor_access(), Some(MonitorAccess::Unresponsive));
+    }
+
+    #[test]
+    fn locked_nct6793d_reads_the_assigned_mirror_without_writes() {
+        let (mut reader, io) = make_reader(FakeIo::new(&[]).chip(0xd121));
+        assert!(reader.detect().unwrap());
+        {
+            let mut state = io.state.lock().unwrap();
+            state.monitor_lock = 0x10;
+            state.mirror_base = 0x0a00;
+            state.mirror_data.extend([
+                (0x0a00, 0x48), (0x0a02, 0xd4), (0x0a03, 0xd1), (0x0a07, 0xd3),
+                (0x0a0c, 0x80), (0x0a22, 0xff), (0x0a23, 0x82), (0x0a24, 0xff),
+                (0x0a20, 0x20), (0x0a71, 0x2a),
+                (0x0a3c, 0x05), (0x0a3d, 0x59), (0x0a3e, 0xff), (0x0a3f, 0xff),
+            ]);
+        }
+        io.state.lock().unwrap().writes.clear();
+        let Some(MonitorAccess::ReadOnly(mirror)) = reader.monitor_access() else {
+            panic!("expected the read-only window on the locked monitor");
+        };
+        let config_writes = io.sent();
+        assert_eq!(
+            config_writes.iter().filter(|&&(port, _)| port == 0x2f).copied().collect::<Vec<_>>(),
+            [(0x2f, LDN_EC_SPACE)],
+        );
+        assert!(config_writes.iter().all(|&(port, _)| port == 0x2e || port == 0x2f));
+        assert_close(mirror.voltage(0x480, 0.008).unwrap(), 0.576, 3);
+        assert_close(mirror.voltage(0x482, 0.016).unwrap(), 3.392, 3);
+        assert_close(mirror.voltage(0x48c, 0.008).unwrap(), 1.024, 3);
+        assert_eq!(mirror.fan_rpm(0x4c2), Some(1369));
+        assert_eq!(mirror.fan_rpm(0x4c4), None);
+        assert_eq!(mirror.fan_rpm(0x4c6), Some(0));
+        assert_eq!(mirror.fan_rpm(0x4cd), None);
+        assert_eq!(mirror.fan_duty(0), None);
+        assert_eq!(mirror.fan_duty(1), Some(130));
+        assert_eq!(mirror.fan_duty(2), Some(255));
+        assert_eq!(mirror.fan_duty(3), Some(0));
+        assert_eq!(mirror.fan_duty(6), None);
+        assert_eq!(mirror.strix_z270e_temperature(true), Some(42));
+        assert_eq!(mirror.strix_z270e_temperature(false), Some(32));
+        io.state.lock().unwrap().mirror_data.insert(0x0a71, 0x80);
+        assert_eq!(mirror.strix_z270e_temperature(true), None);
+        assert_eq!(io.sent(), config_writes);
+
+        io.state.lock().unwrap().mirror_data.insert(0x0a07, u8::MAX);
+        assert_eq!(reader.monitor_access(), Some(MonitorAccess::Locked));
+        io.state.lock().unwrap().mirror_base = 0x0a01;
+        assert_eq!(reader.monitor_access(), Some(MonitorAccess::Locked));
     }
 
     #[test]

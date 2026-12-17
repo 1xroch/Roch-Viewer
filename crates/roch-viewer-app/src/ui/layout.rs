@@ -167,14 +167,27 @@ pub fn summary_system_memory_blocks(available: &BTreeSet<&str>) -> Vec<AboutBloc
     // AM5 above still places Power Down Mode, which is its own reading from
     // its own profile -- the two names are not interchangeable.
     //
-    // FCLK is not in these rows because the Intel backend does not report one
-    // -- it is an AM5 clock, and the AM5 block above places it. Adding a name
-    // here that never resolves would cost a permanent hole in the row.
+    // Z270 reports the memory reference and the System Agent fabric clock.
+    let reference = if available.contains("BCLK") { "BCLK" }
+        else if available.contains("MRC Reference") { "MRC Reference" }
+        else { "QCLK Reference" };
+    let ratio = if available.contains("MRC Multiplier") { "MRC Multiplier" } else { "QCLK Ratio" };
+    let controller_clock = if available.contains("UCLK") { "UCLK" } else { "FCLK" };
     add(&mut blocks, &["Model", "BIOS"]);
     // Three compact columns keep the strip readable in the fixed-width window.
-    add_aligned(&mut blocks, &["DRAM Frequency", "BCLK", "MCLK"]);
-    add_aligned(&mut blocks, &["Memory Capacity", "QCLK Ratio", "Uncore"]);
-    add_aligned(&mut blocks, &["Gear Mode", "Power Down", "UCLK"]);
+    add_aligned(&mut blocks, &["DRAM Frequency", reference, "MCLK"]);
+    add_aligned(&mut blocks, &["Memory Capacity", ratio, "Uncore"]);
+    let mode = if available.contains("MRC Reference") && reference == "BCLK" { "MRC Reference" } else { "Gear Mode" };
+    add_aligned(&mut blocks, &[mode, "Power Down", controller_clock]);
+    // Z270 has separate CPU and DRAM references. Keep the reference
+    // visible even when CPUID supplies BCLK, and preserve fallback rows.
+    if available.contains("QCLK Reference") && available.contains("FCLK") && !available.contains("UCLK") {
+        if available.contains("BCLK") {
+            add_aligned(&mut blocks, &["QCLK Reference", "DRAM Ratio", "QCLK"]);
+        } else {
+            add_aligned(&mut blocks, &["DRAM Ratio", "QCLK"]);
+        }
+    }
     if available.contains("Gear Down Mode") {
         add(&mut blocks, &["Gear Down Mode", "Nitro Rx/Tx/Ctrl"]);
     }
@@ -284,6 +297,7 @@ pub fn paired_section_tabs() -> Vec<&'static str> {
 ///                PHY
 ///   Intel left   Primary, Secondary, Command, Power down
 ///   Intel right  Refresh timings, Tertiary, CAS to CAS, Other Timings
+///   Z270 right   Refresh timings, Precharge delays, Timing Durations, Timing Checks, Tertiary
 /// ```
 ///
 /// Power down follows CAS to CAS for AM5 and precedes Other Timings for
@@ -291,10 +305,14 @@ pub fn paired_section_tabs() -> Vec<&'static str> {
 /// sequence satisfies both layouts. Moving a name means checking every
 /// column, and the tests do.
 pub const TIMINGS_SECTION_ORDER: &[&str] = &[
+    "General",
     "Primary",
     "Secondary",
     "Command",
     "Refresh timings",
+    "Precharge delays",
+    "Timing Durations",
+    "Timing Checks",
     "Tertiary",
     "CAS to CAS",
     "Power down",
@@ -438,7 +456,8 @@ pub fn summary_system_memory_names() -> Vec<&'static str> {
     vec![
         "CPU", "Cores / Threads", "Microcode",
         "Model", "BIOS", "AGESA",
-        "BCLK", "QCLK Ratio", "Uncore", "FCLK", "MCLK", "UCLK",
+        "BCLK", "QCLK Reference", "QCLK Ratio", "Uncore", "FCLK", "MCLK", "UCLK", "DRAM Ratio", "QCLK",
+        "MRC Reference", "MRC Multiplier",
         "DRAM Frequency",
         "UCLK:MCLK", "Gear Mode",
         "Memory Capacity",
@@ -451,7 +470,12 @@ pub fn summary_system_memory_names() -> Vec<&'static str> {
 
 /// The Summary About strip's own short labels; Training keeps the full names.
 pub const SUMMARY_ABOUT_LABELS: &[(&str, &str)] = &[
+    ("QCLK Reference", "QCLK Ref"),
+    ("MRC Reference", "MRC Ref"),
+    ("MRC Multiplier", "MRC Ratio"),
+    ("DRAM Ratio", "DRAM Ratio"),
     ("Uncore", "Ring"),
+    ("FCLK", "FCLK"),
     ("Memory Scrambler", "Mem Scrambler"),
     // Shorter on the strip; Training keeps the full names.
     ("Gear Down Mode", "Gear Down"),
@@ -537,6 +561,61 @@ pub const SPD_FIELDS: &[(&str, &str)] = &[
     ("SPD Address", "address"),
 ];
 
+pub const SPD_Z270_FIELDS: &[(&str, &str)] = &[
+    ("Memory Type", "memory_type"),
+    ("Module Type", "module_type"),
+    ("Channels", "system_channels"),
+    ("Capacity", "system_capacity"),
+    ("Module Size", "capacity"),
+    ("DRAM Organization", "organization"),
+    ("DRAM Package", "package_type"),
+    ("Bank Groups × Banks", "bank_layout"),
+    ("Row / Column Bits", "address_bits"),
+    ("Ranks", "rank"),
+    ("Rank Mix", "rank_mix"),
+    ("Rank Address Wiring", "rank_address_mapping"),
+    ("Controller Geometry", "controller_topology_check"),
+    ("Controller Slot", "controller_slot"),
+    ("Scheduler ×8 Setting", "scheduler_device_width_check"),
+    ("Scheduler Rank Mirroring", "scheduler_rank_mirroring_check"),
+    ("Module Bus Width", "module_bus_width"),
+    ("R0 DQ0–7 → DRAM", "dq_map_0"),
+    ("R0 DQ8–15 → DRAM", "dq_map_1"),
+    ("R0 DQ16–23 → DRAM", "dq_map_2"),
+    ("R0 DQ24–31 → DRAM", "dq_map_3"),
+    ("R0 DQ32–39 → DRAM", "dq_map_4"),
+    ("R0 DQ40–47 → DRAM", "dq_map_5"),
+    ("R0 DQ48–55 → DRAM", "dq_map_6"),
+    ("R0 DQ56–63 → DRAM", "dq_map_7"),
+    ("Raw Card", "raw_card"),
+    ("Nominal Height", "module_height"),
+    ("Front Thickness", "module_thickness_front"),
+    ("Back Thickness", "module_thickness_back"),
+    ("Thermal Sensor", "thermal_sensor"),
+    ("Max Bandwidth", "max_bandwidth"),
+    ("SPD tCK Range", "tck_range"),
+    ("Module Manuf.", "module_manufacturer"),
+    ("DRAM Manuf.", "dram_manufacturer"),
+    ("DRAM Die", "dram_die"),
+    ("DRAM Revision", "dram_revision"),
+    ("SPD Activate Limit", "activate_limit"),
+    ("Post-package Repair", "post_package_repair"),
+    ("SPD Extension", "extension"),
+    ("SPD Revision", "spd_revision"),
+    ("SPD Used / Total", "spd_bytes"),
+    ("SPD 1.20 V Support", "spd_nominal_voltage"),
+    ("Firmware Target", "firmware_target"),
+    ("Firmware Min / Max", "firmware_min_max"),
+    ("Shared DRAM Snapshot", "shared_dram_snapshot"),
+    ("Shared Rail − Target", "shared_vs_target"),
+    ("Base CRC", "spd_base_crc"),
+    ("Module CRC", "spd_module_crc"),
+    ("Part Number", "part_number"),
+    ("Serial Number", "serial_number"),
+    ("Manufactured", "manufacture_date"),
+    ("SPD Address", "address"),
+];
+
 /// On LGA1700 DDR5 the module's makeup reads down MODULE -- size, the dies
 /// it is built from, its ranks -- and IDENTITY opens with the DRAM maker
 /// beside the die, then the module's own PMIC and SPD hub.
@@ -565,15 +644,64 @@ pub const SPD_DDR5_FIELDS: &[(&str, &str)] = &[
 ];
 
 /// The SPD timings table's rows.
-pub const SPD_PROFILE_FIELDS: &[(&str, &str)] = &[
+const SPD_Z270_PROFILE_FIELDS: &[(&str, &str)] = &[
+    ("Primary Match", "primary_match"),
+    ("Secondary Check", "secondary_minima"),
+    ("Configured Voltage", "configured_voltage_check"),
+    ("Shared Rail − Profile", "shared_rail_delta"),
+    ("XMP Profile", "xmp_slot"),
+    ("XMP DIMMs/Channel", "xmp_population"),
+    ("CAS Options", "cas_options"),
+    ("Running CAS", "running_cas_check"),
+    ("All DIMMs CAS", "common_cas"),
+    ("Shared CL-RCD-RP-RAS", "common_primary"),
+    ("Channel vs Shared", "common_running"),
+    ("Shared tRRD_S/L / tFAW", "common_activation"),
+    ("Shared tWR / tWTR_S/L", "common_write"),
+    ("Shared tCCD_L / tRC", "common_cas_delay"),
+    ("Shared tRFC1/2/4", "common_refresh"),
+    ("tXS Min (1×)", "txs"),
+    ("tXSDLL Min (nCK)", "txsdll_nck"),
+    ("tXS Run / Min (1×)", "txs_cycles"),
+    ("tXSDLL Run / Min", "txsdll_cycles"),
+    ("tXS_FAST / tXS_ABORT Min", "txs_fast"),
+    ("tXPR Min (nCK)", "txpr"),
+    ("Shared tXS / Fast (nCK)", "common_exit"),
+    ("Shared Secondary Check", "common_secondary"),
+    ("tCL Run / Profile", "cl_cycles"),
+    ("tRCD Run / Profile", "trcd_cycles"),
+    ("tRP Run / Profile", "trp_cycles"),
+    ("tRAS Run / Profile", "tras_cycles"),
+    ("tRRD_S Run / Min", "trrd_s_cycles"),
+    ("tRRD_L Run / Min", "trrd_l_cycles"),
+    ("tFAW Run / Min", "tfaw_cycles"),
+    ("tWR Run / Min", "twr_cycles"),
+    ("tWR BL8 Est / Min", "twr_bl8_estimate"),
+    ("tWR Fixed BC4 Est / Min", "twr_bc4_estimate"),
+    ("tWTR_S Run / Min", "twtr_s_cycles"),
+    ("tWTR_L Run / Min", "twtr_l_cycles"),
+    ("tCCD_L Run / Min", "tccd_l_cycles"),
+    ("tRFC1 Run / Min", "trfc1_cycles"),
+    ("tRC Bound / Min", "trc_bound"),
     ("Frequency", "frequency"),
     ("CAS Latency", "cl"),
     ("tRCD", "trcd"),
     ("tRP", "trp"),
     ("tRAS", "tras"),
     ("tRC", "trc"),
+    ("tWR", "twr"),
+    ("tRFC1", "trfc1"),
+    ("tRFC2", "trfc2"),
+    ("tRFC4", "trfc4"),
+    ("tRRD_S", "trrd_s"),
+    ("tRRD_L", "trrd_l"),
+    ("tCCD_L", "tccd_l"),
+    ("tFAW", "tfaw"),
+    ("tWTR_S", "twtr_s"),
+    ("tWTR_L", "twtr_l"),
     ("Voltage", "voltage"),
 ];
+pub const SPD_PROFILE_FIELDS: &[(&str, &str)] = SPD_Z270_PROFILE_FIELDS.split_at(38).1;
 
 /// DDR5 profiles also carry tWR, the three refresh cycle times, tRRD_L,
 /// tCCD_L, tCCD_L_WR, tFAW, tRTP, tWTR_L and tWTR_S, and a voltage for each
@@ -611,11 +739,23 @@ pub const SPD_DDR5_PROFILE_FIELDS: &[(&str, &str)] = &[
 pub const DDR5_SPD_PLATFORMS: &[Platform] = &[Platform::Lga1700Ddr5, Platform::Am5, Platform::Lga1851];
 
 pub fn spd_tab_fields(platform: Platform) -> &'static [(&'static str, &'static str)] {
-    if DDR5_SPD_PLATFORMS.contains(&platform) { SPD_DDR5_FIELDS } else { SPD_FIELDS }
+    if platform == Platform::Z270Ddr4 {
+        SPD_Z270_FIELDS
+    } else if DDR5_SPD_PLATFORMS.contains(&platform) {
+        SPD_DDR5_FIELDS
+    } else {
+        SPD_FIELDS
+    }
 }
 
 pub fn spd_tab_profile_fields(platform: Platform) -> &'static [(&'static str, &'static str)] {
-    if DDR5_SPD_PLATFORMS.contains(&platform) { SPD_DDR5_PROFILE_FIELDS } else { SPD_PROFILE_FIELDS }
+    if platform == Platform::Z270Ddr4 {
+        SPD_Z270_PROFILE_FIELDS
+    } else if DDR5_SPD_PLATFORMS.contains(&platform) {
+        SPD_DDR5_PROFILE_FIELDS
+    } else {
+        SPD_PROFILE_FIELDS
+    }
 }
 
 /// Carried at the foot of the Summary signal panel, under the VREF levels.
@@ -1152,6 +1292,39 @@ pub(crate) mod tests {
         assert!(aligned.contains(&vec![Some("DRAM Frequency"), None, Some("MCLK")]));
         assert!(aligned.contains(&vec![Some("Memory Capacity"), None, Some("Uncore")]));
         assert!(aligned.contains(&vec![Some("Gear Mode"), None, Some("UCLK")]));
+
+        let z270 = summary_system_memory_blocks(&set(&[
+            "DRAM Frequency", "QCLK Reference", "MCLK", "QCLK Ratio", "Uncore", "FCLK",
+        ]));
+        assert_eq!(z270, [
+            (vec![Some("DRAM Frequency"), Some("QCLK Reference"), Some("MCLK")], true),
+            (vec![None, Some("QCLK Ratio"), Some("Uncore")], true),
+            (vec![None, None, Some("FCLK")], true),
+        ]);
+    }
+
+    #[test]
+    fn z270_mrc_fallback_keeps_the_reference_and_ratio_with_or_without_bclk() {
+        let mut names = set(&["BCLK", "MRC Reference", "MRC Multiplier", "MCLK", "FCLK"]);
+        for _ in 0..2 {
+            let rows = summary_system_memory_layout(&names);
+            for key in ["MRC Reference", "MRC Multiplier"] {
+                assert_eq!(rows.iter().flatten().filter(|&&n| n == key).count(), 1);
+            }
+            names.remove("BCLK");
+        }
+    }
+
+    #[test]
+    fn z270_summary_keeps_both_clock_references_and_the_dram_multiplier() {
+        let mut names = set(&["BCLK", "QCLK Reference", "QCLK Ratio", "QCLK", "DRAM Ratio", "MCLK", "FCLK"]);
+        let rows = summary_system_memory_layout(&names);
+        assert!(rows.contains(&vec!["BCLK", "MCLK"]));
+        assert!(rows.contains(&vec!["QCLK Reference", "DRAM Ratio", "QCLK"]));
+        names.remove("BCLK");
+        let fallback = summary_system_memory_layout(&names);
+        assert_eq!(fallback.iter().flatten().filter(|&&n| n == "QCLK Reference").count(), 1);
+        assert!(fallback.contains(&vec!["DRAM Ratio", "QCLK"]));
     }
 
     #[test]
@@ -1360,6 +1533,8 @@ pub(crate) mod tests {
     const AM5_RIGHT: &[&str] = &["Refresh timings", "Turnaround", "Read to read", "Write to write", "PHY"];
     const INTEL_LEFT: &[&str] = &["Primary", "Secondary", "Command", "Power down"];
     const INTEL_RIGHT: &[&str] = &["Refresh timings", "Tertiary", "CAS to CAS", "Other Timings"];
+    const Z270_LEFT: &[&str] = &["General", "Primary", "Secondary", "Command", "Power down"];
+    const Z270_RIGHT: &[&str] = &["Refresh timings", "Precharge delays", "Timing Durations", "Timing Checks", "Tertiary"];
     const SKEW_ONLY: &[&str] = &["RTT", "ODT", "Drive Strength"];
 
     fn order(names: &[&str]) -> Vec<String> {
@@ -1394,9 +1569,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn z270_puts_clock_context_before_the_timings_and_keeps_time_units_together() {
+        assert_eq!(order(&reversed(Z270_LEFT)), Z270_LEFT);
+        assert_eq!(order(&reversed(Z270_RIGHT)), Z270_RIGHT);
+    }
+
+    #[test]
     fn every_named_section_belongs_to_a_column_somewhere() {
-        let placed: BTreeSet<&str> =
-            AM5_LEFT.iter().chain(AM5_RIGHT).chain(INTEL_LEFT).chain(INTEL_RIGHT).chain(SKEW_ONLY).copied().collect();
+        let placed: BTreeSet<&str> = [AM5_LEFT, AM5_RIGHT, INTEL_LEFT, INTEL_RIGHT, Z270_LEFT, Z270_RIGHT, SKEW_ONLY]
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
         assert_eq!(TIMINGS_SECTION_ORDER.iter().copied().collect::<BTreeSet<_>>(), placed);
     }
 
@@ -1637,6 +1821,13 @@ pub(crate) mod tests {
         assert_eq!(spd_tab_fields(Platform::Am5), SPD_DDR5_FIELDS);
         assert_eq!(spd_tab_fields(Platform::Lga1700Ddr5), SPD_DDR5_FIELDS);
         assert_eq!(spd_tab_fields(Platform::Lga1700Ddr4), SPD_FIELDS);
+        assert_eq!(spd_tab_fields(Platform::Z270Ddr4), SPD_Z270_FIELDS);
+        assert!(SPD_Z270_FIELDS.contains(&("DRAM Organization", "organization")));
+        assert!(SPD_Z270_FIELDS.contains(&("SPD tCK Range", "tck_range")));
+        assert!(SPD_Z270_FIELDS.contains(&("Module CRC", "spd_module_crc")));
+        assert!(spd_tab_profile_fields(Platform::Z270Ddr4).contains(&("Running CAS", "running_cas_check")));
+        assert!(spd_tab_profile_fields(Platform::Z270Ddr4).contains(&("tCCD_L Run / Min", "tccd_l_cycles")));
+        assert_eq!(SPD_PROFILE_FIELDS[0], ("Frequency", "frequency"));
         assert_eq!(spd_tab_fields(Platform::Lga1851), SPD_DDR5_FIELDS);
         assert_eq!(spd_tab_profile_fields(Platform::Lga1851), SPD_DDR5_PROFILE_FIELDS);
         assert_eq!(spd_tab_profile_fields(Platform::Lga1700Ddr4), SPD_PROFILE_FIELDS);

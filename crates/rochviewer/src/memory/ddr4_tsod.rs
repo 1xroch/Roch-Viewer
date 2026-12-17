@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use super::ddr5_telemetry::{ReaderFactory, SmbusError, SmbusReader, monotonic};
+use crate::intel::intel_pch_smbus::THERMAL_SENSOR_ADDRESSES;
 use crate::memo::Memo;
 
 // Ambient temperature. The other JC-42.4 registers are capability, config and
@@ -71,6 +72,12 @@ pub fn channel_for_address(address: u8, base_address: u8) -> Option<&'static str
 
 /// `{channel letter: celsius}`.
 pub type ChannelTemperatures = BTreeMap<&'static str, f64>;
+type SensorTemperatures = BTreeMap<u8, f64>;
+
+/// The SPD EEPROM and JC-42.4 sensor share the three slot address bits.
+pub(crate) fn sensor_address(spd_address: u8) -> Option<u8> {
+    THERMAL_SENSOR_ADDRESSES.get(usize::from(spd_address.checked_sub(0x50)?)).copied()
+}
 
 // A temperature moves slowly and every read costs a bus transaction taken
 // under a mutex that HWiNFO and friends also want, so a reading is reused for
@@ -81,7 +88,7 @@ pub const CACHE_SECONDS: f64 = 0.75;
 struct TsodState {
     reader: Option<Arc<dyn SmbusReader>>,
     addresses: Option<Vec<u8>>,
-    cached: (ChannelTemperatures, f64),
+    cached: (SensorTemperatures, f64),
     // Highest reading seen per channel since the process started. A memory
     // test runs for hours and the peak is what decides whether the kit is
     // cooled well enough; the instantaneous value at the moment someone
@@ -154,6 +161,28 @@ fn read_dimm_temperatures_at(
     reader_factory: Option<ReaderFactory>,
     monotonic: &dyn Fn() -> f64,
 ) -> ChannelTemperatures {
+    channel_temperatures(&read_sensor_temperatures_at(reader_factory, monotonic))
+}
+
+pub(crate) fn temperature_at_address(address: u8, reader_factory: Option<ReaderFactory>) -> Option<f64> {
+    read_sensor_temperatures_at(reader_factory, &monotonic).get(&address).copied()
+}
+
+fn channel_temperatures(temperatures: &SensorTemperatures) -> ChannelTemperatures {
+    let mut channels = ChannelTemperatures::new();
+    for (&address, &temperature) in temperatures {
+        if let Some(channel) = channel_for_address(address, THERMAL_SENSOR_ADDRESSES[0]) {
+            let hottest = channels.entry(channel).or_insert(temperature);
+            *hottest = hottest.max(temperature);
+        }
+    }
+    channels
+}
+
+fn read_sensor_temperatures_at(
+    reader_factory: Option<ReaderFactory>,
+    monotonic: &dyn Fn() -> f64,
+) -> SensorTemperatures {
     let injected = reader_factory.is_some();
 
     if !injected {
@@ -172,33 +201,26 @@ fn read_dimm_temperatures_at(
         STATE.set(current);
         match resolved {
             Ok(resolved) => resolved,
-            Err(_) => return ChannelTemperatures::new(),
+            Err(_) => return SensorTemperatures::new(),
         }
     };
 
-    let mut temperatures = ChannelTemperatures::new();
-    for address in addresses {
-        let Some(channel) = channel_for_address(address, 0x18) else {
-            continue;
-        };
+    let mut temperatures = SensorTemperatures::new();
+    for address in addresses.into_iter().filter(|address| THERMAL_SENSOR_ADDRESSES.contains(address)) {
         let Ok((high, low)) = reader.read_word_bytes(address, AMBIENT_TEMPERATURE_REGISTER) else {
             continue;
         };
         let Some(celsius) = decode_temperature(high, low) else {
             continue;
         };
-        let previous = temperatures.get(channel).copied();
-        if previous.is_none_or(|previous| celsius > previous) {
-            temperatures.insert(channel, celsius);
-        }
+        temperatures.insert(address, celsius);
     }
 
     let _held = STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut current = state();
-    for (channel, celsius) in &temperatures {
-        if *celsius > current.peaks.get(channel).copied().unwrap_or(f64::NEG_INFINITY) {
-            current.peaks.insert(channel, *celsius);
-        }
+    for (channel, celsius) in channel_temperatures(&temperatures) {
+        let peak = current.peaks.entry(channel).or_insert(celsius);
+        *peak = peak.max(celsius);
     }
 
     if !injected && !temperatures.is_empty() {
@@ -531,6 +553,20 @@ mod tests {
         let second = read_dimm_temperatures_at(None, &clock);
         assert_eq!(second, temps(&[("a", 30.5)]));
         assert_eq!(reader.read_count(), before);
+    }
+
+    #[test]
+    fn individual_temperatures_share_the_channel_reading_cache() {
+        let reader = FakeReader::new(&[(0x18, (0x01, 0xE8)), (0x19, (0x02, 0x00)), (0x1E, (0x02, 0x20))]);
+        let clock = clock(&[0.0, 0.0, 0.1]);
+        install(&reader, &[0x18, 0x19, 0x1E]);
+
+        assert_eq!(read_dimm_temperatures_at(None, &clock), temps(&[("a", 32.0)]));
+        let readings = read_sensor_temperatures_at(None, &clock);
+        assert_eq!(readings, BTreeMap::from([(0x18, 30.5), (0x19, 32.0), (0x1E, 34.0)]));
+        assert_eq!(reader.read_count(), 3);
+        assert_eq!(sensor_address(0x4F), None);
+        assert_eq!(sensor_address(0x58), None);
     }
 
     #[test]

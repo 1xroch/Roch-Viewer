@@ -315,7 +315,7 @@ pub fn advanced_entries(backend: &Arc<Backend>, read: RowRead) -> Vec<Entry> {
             let backend = backend.clone();
             let read = read.clone();
             let paired = row.is_dual();
-            let entry = Entry::new(tab, row.category.clone(), row.name.clone(), paired, move || {
+            let mut entry = Entry::new(tab, row.category.clone(), row.name.clone(), paired, move || {
                 let row = &backend.rows[index];
                 Ok(if paired {
                     Reading::Pair(Some(read(row, Some(Channel::A))), Some(read(row, Some(Channel::B))))
@@ -324,6 +324,9 @@ pub fn advanced_entries(backend: &Arc<Backend>, read: RowRead) -> Vec<Entry> {
                 })
             })
             .with_live(row.live || row.refresh.is_some());
+            if let Some(details) = row.extra_str("advanced_details") {
+                entry.details = details.to_owned();
+            }
             entries.push(entry.with_label(row.label()));
         }
     }
@@ -380,16 +383,7 @@ pub const SPD_DDR5_FIELDS: &[(&str, &str)] = &[
     ("SPD Address", "address"),
 ];
 
-/// The SPD timings table's rows.
-pub const SPD_PROFILE_FIELDS: &[(&str, &str)] = &[
-    ("Frequency", "frequency"),
-    ("CAS Latency", "cl"),
-    ("tRCD", "trcd"),
-    ("tRP", "trp"),
-    ("tRAS", "tras"),
-    ("tRC", "trc"),
-    ("Voltage", "voltage"),
-];
+pub const SPD_PROFILE_FIELDS: &[(&str, &str)] = super::layout::SPD_PROFILE_FIELDS;
 
 /// DDR5 profiles also carry tWR, the three refresh cycle times, tRRD_L,
 /// tCCD_L, tCCD_L_WR, tFAW, tRTP, tWTR_L and tWTR_S, and a voltage for each
@@ -423,7 +417,9 @@ pub const SPD_DDR5_PROFILE_FIELDS: &[(&str, &str)] = &[
 /// cannot disagree about which platforms are DDR5. They had: LGA1851 was
 /// missing from both.
 pub fn spd_tab_fields(platform: Platform) -> (SpdFieldList, SpdFieldList) {
-    if super::layout::DDR5_SPD_PLATFORMS.contains(&platform) {
+    if platform == Platform::Z270Ddr4 {
+        (super::layout::spd_tab_fields(platform), super::layout::spd_tab_profile_fields(platform))
+    } else if super::layout::DDR5_SPD_PLATFORMS.contains(&platform) {
         (SPD_DDR5_FIELDS, SPD_DDR5_PROFILE_FIELDS)
     } else {
         (SPD_FIELDS, SPD_PROFILE_FIELDS)
@@ -489,7 +485,10 @@ impl SpdSource {
             // A read that fails drops the system values with the modules,
             // as the Python's worker did: the page shows dashes throughout.
             let (modules, system_values) = match read {
-                Ok(Ok(modules)) => (modules, read_spd_system_values(&backend)),
+                Ok(Ok(mut modules)) => {
+                    rochviewer::memory::spd_profiles::compare_z270_spd_profiles(&mut modules, &backend);
+                    (modules, read_spd_system_values(&backend))
+                }
                 Ok(Err(error)) => {
                     eprintln!("SPD tab unavailable: {error}");
                     (Vec::new(), HashMap::new())
@@ -602,7 +601,7 @@ pub fn advanced_spd_entries(
             let state = spd.state();
             let [a, b] = place_modules(&state.modules, &channels);
             let text = |module: &Option<SpdRecord>| {
-                let value = module.as_ref().and_then(|m| m.profiles.get(index)).and_then(|p| p.get(key)).and_then(SpdValue::display);
+                let value = module.as_ref().and_then(|m| m.profile_text(index, key));
                 value.filter(|v| !v.is_empty()).unwrap_or_else(|| EM_DASH.to_string())
             };
             Ok(Reading::Pair(Some(text(&a)), Some(text(&b))))
@@ -629,6 +628,79 @@ pub fn advanced_spd_entries(
     entries
 }
 
+// A missing speed grade on either module must leave a blank cell instead
+// of shifting every later JEDEC and XMP profile to the wrong comparison.
+fn paired_profiles(pair: [Option<&SpdRecord>; 2]) -> Vec<[Option<usize>; 2]> {
+    let mut matching = BTreeMap::new();
+    for (side, module) in pair.into_iter().enumerate() {
+        let Some(module) = module else { continue };
+        for (index, profile) in module.profiles.iter().enumerate() {
+            let name = profile.get("name").and_then(SpdValue::as_str).unwrap_or_default();
+            let slot = profile.get("xmp_slot").and_then(SpdValue::as_int);
+            // DDR4 names include the grade. A repeated name can represent
+            // two same-speed XMP profiles. Preserve both even without a slot.
+            let mut occurrence = 0;
+            loop {
+                let indices = matching.entry((name, slot, occurrence)).or_insert([None; 2]);
+                if indices[side].is_none() {
+                    indices[side] = Some(index);
+                    break;
+                }
+                occurrence += 1;
+            }
+        }
+    }
+    matching.into_values().collect()
+}
+
+/// The SPD snapshot is immutable once loaded. Pair verified sockets by
+/// position. An unidentified EEPROM never fills a known socket's column.
+pub(super) fn z270_spd_sections(source: &SpdSource) -> Vec<([String; 2], Vec<Entry>)> {
+    let state = source.state();
+    let (fields, profile_fields) = spd_tab_fields(Platform::Z270Ddr4);
+    let mut sockets = [[None; 2]; 2];
+    let mut pairs = Vec::new();
+    for (i, module) in state.modules.iter().enumerate() {
+        let position = match module.text("verified_slot").as_deref() {
+            Some("A1") => Some((0, 0)), Some("B1") => Some((0, 1)),
+            Some("A2") => Some((1, 0)), Some("B2") => Some((1, 1)),
+            _ => None,
+        };
+        if let Some((slot, ch)) = position && sockets[slot][ch].is_none() {
+            sockets[slot][ch] = Some(module);
+        } else {
+            let address = module.get("address").and_then(SpdValue::as_int)
+                .map(|v| format!("0x{v:02X}")).unwrap_or_else(|| format!("#{}", i + 1));
+            pairs.push(([address, EM_DASH.into()], [Some(module), None]));
+        }
+    }
+    let verified = sockets.into_iter().enumerate()
+        .filter(|(_, pair)| pair.iter().any(Option::is_some))
+        .map(|(i, pair)| ([format!("A{}", i + 1), format!("B{}", i + 1)], pair));
+    verified.chain(pairs).enumerate().map(|(group, (labels, pair))| {
+        let mut entries = Vec::new();
+        let prefix = if labels[1] == EM_DASH { format!("SPD {} #{}", labels[0], group + 1) }
+            else { format!("{}/{}", labels[0], labels[1]) };
+        let mut add = |section: &str, label: &str, [a, b]: [Option<String>; 2]| {
+            let reading = Reading::Pair(a, b);
+            let name = format!("{prefix} {section} {label}");
+            entries.push(Entry::new("SPD", format!("{section} · {}", group + 1), name, true,
+                move || Ok(reading.clone())).with_label(label));
+        };
+        for (position, &(label, key)) in fields.iter().enumerate() {
+            let section = if position < fields.len().div_ceil(2) { "Module" } else { "Identity" };
+            add(section, label, pair.map(|m| m.map(|m| spd_field_text(&state.system_values, m, key))));
+        }
+        for (i, indices) in paired_profiles(pair).into_iter().enumerate() {
+            let section = format!("Profile {}", i + 1);
+            for &(label, key) in std::iter::once(&("Profile", "name")).chain(profile_fields) {
+                add(&section, label, [0, 1].map(|side| pair[side]?.profile_text(indices[side]?, key)));
+            }
+        }
+        (labels, entries)
+    }).collect()
+}
+
 // -- the Telemetry feeder ----------------------------------------------------
 
 /// Sensor Telemetry group order: what the silicon is doing first, then what
@@ -652,6 +724,20 @@ fn sensor_title(row: &Row) -> String {
     if row.category.is_empty() { "Sensors".to_string() } else { row.category.clone() }
 }
 
+// Use the same keys for polling and for revealing a sensor after its first
+// valid reading. A DIMM missing on one channel must not acquire a history.
+fn sensor_targets(row: &Row) -> Vec<(String, String, Option<Channel>)> {
+    let Some(label) = row.extra_str("telemetry_label") else {
+        return vec![(sensor_title(row), row.label().into(), None)];
+    };
+    if let Some(group) = row.extra_str("telemetry_group") {
+        return vec![(group.into(), label.into(), None)];
+    }
+    [("telemetry_group_a", Channel::A), ("telemetry_group_b", Channel::B)].into_iter()
+        .filter_map(|(key, channel)| Some((row.extra_str(key)?.into(), label.into(), Some(channel))))
+        .collect()
+}
+
 /// The live sensor rows grouped by section, for the Telemetry window.
 ///
 /// These are the rows that used to be the Sensors tab. They stay in the
@@ -673,26 +759,29 @@ pub fn sensor_groups(backend: &Arc<Backend>, read: RowRead) -> Vec<SensorGroup> 
         if !WINDOWED_TABS.contains(&row.tab.as_str()) {
             continue;
         }
-        let title = sensor_title(row);
-        if title == "Graphics" {
-            continue;
+        for (title, label, channel) in sensor_targets(row) {
+            if title == "Graphics" { continue }
+            let position = match groups.iter().position(|(name, _)| *name == title) {
+                Some(position) => position,
+                None => {
+                    groups.push((title, Vec::new()));
+                    groups.len() - 1
+                }
+            };
+            let backend = backend.clone();
+            let read = read.clone();
+            groups[position].1.push(SensorReading {
+                label,
+                dram_target_mv: row.extra_int("dram_target_mv"),
+                read: Arc::new(move || read(&backend.rows[index], channel)),
+                parent: row.extra_str(PARENT_ROW_KEY).map(str::to_string),
+            });
         }
-        let position = match groups.iter().position(|(name, _)| *name == title) {
-            Some(position) => position,
-            None => {
-                groups.push((title, Vec::new()));
-                groups.len() - 1
-            }
-        };
-        let backend = backend.clone();
-        let read = read.clone();
-        groups[position].1.push(SensorReading {
-            label: row.label().to_string(),
-            read: Arc::new(move || read(&backend.rows[index], None)),
-            parent: row.extra_str(PARENT_ROW_KEY).map(str::to_string),
-        });
     }
-    let rank = |title: &str| SENSOR_GROUP_ORDER.iter().position(|t| *t == title).unwrap_or(SENSOR_GROUP_ORDER.len());
+    let rank = |title: &str| {
+        let title = if title.starts_with("GPU ") { "Graphics" } else { title };
+        SENSOR_GROUP_ORDER.iter().position(|t| *t == title).unwrap_or(SENSOR_GROUP_ORDER.len())
+    };
     groups.sort_by_key(|(title, _)| rank(title));
     groups
 }
@@ -706,7 +795,8 @@ pub fn sensor_groups(backend: &Arc<Backend>, read: RowRead) -> Vec<SensorGroup> 
 pub fn sensor_reveal_keys(rows: &[Row]) -> HashSet<StatKey> {
     rows.iter()
         .filter(|row| WINDOWED_TABS.contains(&row.tab.as_str()) && row.extra_bool("hide_when_blank"))
-        .map(|row| StatKey::sensor(&sensor_title(row), row.label()))
+        .flat_map(sensor_targets)
+        .map(|(group, label, _)| StatKey::sensor(&group, &label))
         .collect()
 }
 
@@ -1185,6 +1275,7 @@ impl Popouts {
             });
         }
         let mut entries = advanced_entries(&backend, backend_row_read(&backend));
+        let mut pending_spd = None;
         if shared.tab_names.iter().any(|t| t == "SPD") {
             // The SPD rows fill in from an SPD read; start it if it has not
             // been.
@@ -1193,10 +1284,15 @@ impl Popouts {
                 repaint_ctx.request_repaint();
                 repaint_ctx.request_repaint_of(id);
             });
-            let (fields, profile_fields) = spd_tab_fields(backend.platform);
-            entries.extend(advanced_spd_entries(shared.spd, fields, profile_fields, channels.clone()));
+            if backend.platform == Platform::Z270Ddr4 {
+                pending_spd = Some(shared.spd.clone());
+            } else {
+                let (fields, profile_fields) = spd_tab_fields(backend.platform);
+                entries.extend(advanced_spd_entries(shared.spd, fields, profile_fields, channels.clone()));
+            }
         }
-        let window = AdvancedWindow::new(entries, channels, *shared.palette);
+        let mut window = AdvancedWindow::new(entries, channels, *shared.palette);
+        window.pending_spd = pending_spd;
         let position = position_beside(ctx, Side::Right, advanced_window::WINDOW_WIDTH, advanced_window::WINDOW_HEIGHT);
         let builder = with_level(advanced_window::viewport_builder(position), shared.on_top());
         self.advanced = Some(Popout::new("advanced", builder, window).restoring(shared.saved_position("advanced"), ctx.zoom_factor()));
@@ -1213,14 +1309,26 @@ impl Popouts {
             return;
         }
         let backend = shared.backend.clone();
-        let window = DimmTelemetryWindow::new(
+        let ddr4 = backend.platform == Platform::Z270Ddr4;
+        let mut window = DimmTelemetryWindow::new(
             *shared.palette,
-            Arc::new(|| rochviewer::memory::ddr5_telemetry::read_dimm_telemetry(None, None, None, None, None)),
+            Arc::new(move || {
+                if ddr4 { Vec::new() }
+                else { rochviewer::memory::ddr5_telemetry::read_dimm_telemetry(None, None, None, None, None) }
+            }),
             Arc::new(telemetry_modules),
             shared.settings.get_bool("telemetry_auto_open"),
             sensor_groups(&backend, backend_row_read(&backend)),
             sensor_reveal_keys(&backend.rows),
         );
+        if ddr4 {
+            let repaint = ctx.clone();
+            shared.spd.load_async(backend, move || {
+                repaint.request_repaint();
+                repaint.request_repaint_of(ViewportId::from_hash_of("telemetry"));
+            });
+            window.ddr4_source = Some(shared.spd.clone());
+        }
         let position = position_beside(ctx, Side::Left, dimm_telemetry_window::WINDOW_WIDTH, dimm_telemetry_window::WINDOW_HEIGHT);
         let builder = with_level(dimm_telemetry_window::viewport_builder(position), shared.on_top());
         self.telemetry = Some(Popout::new("telemetry", builder, window).restoring(shared.saved_position("telemetry"), ctx.zoom_factor()));
@@ -1660,6 +1768,23 @@ mod tests {
     // -- labels (LabelTest) ----------------------------------------------------
 
     #[test]
+    fn advanced_search_includes_register_details_without_changing_the_entry_name() {
+        let entries = advanced_entries(&backend(vec![
+            row("tCWL (DRAM)", "Timings", "Secondary").with_extra("advanced_details",
+                Extra::Str("Also known as tCWL_MR\nChA  MCHBAR + 0x424C [5:3]\nChB  MCHBAR + 0x464C [5:3]".into())),
+            row("tCWL", "Timings", "Secondary"),
+        ]), named());
+        assert_eq!(entries[0].name, "tCWL (DRAM)");
+        let mut window = AdvancedWindow::new(entries, channel_labels("A2", "B2"), Palette::new(false));
+        for query in ["tCWL_MR", "ChB 0x464c", "MCHBAR [5:3]"] {
+            window.set_search(query);
+            assert_eq!(window.visible(), &[0]);
+        }
+        window.set_search("ChB 0x424c");
+        assert!(window.visible().is_empty());
+    }
+
+    #[test]
     fn the_tab_label_rides_with_the_entry() {
         let entries = advanced_entries(
             &backend(vec![
@@ -1708,6 +1833,39 @@ mod tests {
     }
 
     #[test]
+    fn z270_pairs_by_grade_and_xmp_slot_with_gaps_on_either_side() {
+        let profile = |name: &str, slot: Option<i64>| {
+            let mut p = rochviewer::memory::spd_profiles::SpdProfile::from([("name", SpdValue::text(name))]);
+            if let Some(slot) = slot { p.insert("xmp_slot", slot.into()); }
+            p
+        };
+        let mut a = module("A2", "A");
+        let mut b = module("B2", "B");
+        a.profiles = vec![profile("JEDEC 1600", None), profile("JEDEC 2400", None),
+            profile("XMP-3200", Some(1)), profile("XMP-3200", Some(2))];
+        b.profiles = vec![profile("JEDEC 2133", None), profile("JEDEC 2400", None), profile("XMP-3200", Some(2))];
+        assert_eq!(paired_profiles([Some(&a), Some(&b)]), [
+            [Some(0), None], [None, Some(0)], [Some(1), Some(1)], [Some(2), None], [Some(3), Some(2)],
+        ]);
+    }
+
+    #[test]
+    fn z270_advanced_and_spd_share_profile_clocks_and_row_cycle_bounds() {
+        let mut dimm = module("A2", "KIT-A");
+        dimm.profiles.push(rochviewer::memory::spd_profiles::SpdProfile::from([
+            ("trfc2", "160 ns".into()), ("trfc2_nck", 193i64.into()), ("trc_bound", "50 / 56".into()),
+        ]));
+        let text = super::super::spd_tab::spd_profile_text(&dimm, 0, "trfc2");
+        assert_eq!(text, "160 ns (193 nCK)");
+        let source = SpdSource::with(vec![dimm], HashMap::new());
+        let (fields, profiles) = spd_tab_fields(Platform::Z270Ddr4);
+        let entries = by_label(&advanced_spd_entries(&source, fields, profiles, channel_labels("A2", "B2")));
+        assert_eq!(read(&entries, "Profile 1", "tRFC2"), Reading::pair(&text, "—"));
+        assert_eq!(read(&entries, "Profile 1", "tRC Bound / Min"), Reading::pair("50 / 56", "—"));
+        assert!(!SPD_PROFILE_FIELDS.iter().any(|(_, key)| *key == "trc_bound"));
+    }
+
+    #[test]
     fn each_module_takes_its_slots_column() {
         let profile = |cl: i64| {
             let mut p = rochviewer::memory::spd_profiles::SpdProfile::new();
@@ -1751,6 +1909,9 @@ mod tests {
         assert_eq!(spd_tab_fields(Platform::Lga1851).1.len(), SPD_DDR5_PROFILE_FIELDS.len());
         assert_eq!(spd_tab_fields(Platform::Lga1700Ddr4).1.len(), SPD_PROFILE_FIELDS.len());
         assert_eq!(spd_tab_fields(Platform::Lga1700Ddr4).0.len(), SPD_FIELDS.len());
+        assert_eq!(spd_tab_fields(Platform::Z270Ddr4).0, super::super::layout::SPD_Z270_FIELDS);
+        assert_eq!(spd_tab_fields(Platform::Z270Ddr4).1[0], ("Primary Match", "primary_match"));
+        assert_eq!(spd_tab_fields(Platform::Z270Ddr4).1[1], ("Secondary Check", "secondary_minima"));
     }
 
     // -- sensor groups ---------------------------------------------------------
@@ -1765,6 +1926,203 @@ mod tests {
         let groups = sensor_groups(&backend(vec![sensor("GPU Clock", "Graphics"), sensor("VDDIO", "Voltages")]), named());
         let titles: Vec<&str> = groups.iter().map(|(t, _)| t.as_str()).collect();
         assert_eq!(titles, ["Voltages"]);
+    }
+
+    #[test]
+    fn ddr4_time_series_keep_channels_separate_even_when_a_reading_is_missing() {
+        let row = sensor("DIMM 1 Thermal Throttle Counter", "DRAM Thermal State")
+            .with_sides(RowSide::value(Value::text("0.125 s")), RowSide::value(Value::text("1.250 s")))
+            .with_extra("telemetry_label", Extra::Str("Throttle time".into()))
+            .with_extra("telemetry_group_a", Extra::Str("DDR4 ChA DIMM 1".into()))
+            .with_extra("telemetry_group_b", Extra::Str("DDR4 ChB DIMM 1".into()));
+        let state = sensor("DIMM 0 Thermal State", "DRAM Thermal State")
+            .with_sides(RowSide::value(Value::text("N/A")), RowSide::value(Value::text("Warm")))
+            .with_extra("telemetry_label", Extra::Str("Thermal state".into()))
+            .with_extra("telemetry_group_b", Extra::Str("DDR4 ChB DIMM 0".into()))
+            .with_extra("hide_when_blank", Extra::Bool(true));
+        let backend = backend(vec![row, state]);
+        let groups = sensor_groups(&backend, backend_row_read(&backend));
+        let reveal = sensor_reveal_keys(&backend.rows);
+        let thermal = StatKey::sensor("DDR4 ChB DIMM 0", "Thermal state");
+        assert_eq!(reveal, HashSet::from([thermal.clone()]));
+        assert_eq!(groups.len(), 3);
+        let readings = dimm_telemetry_window::read_sensors(&groups);
+        let mut window = DimmTelemetryWindow::new(Palette::new(false), Arc::new(Vec::new), Arc::new(Vec::new), false, groups, reveal);
+        window.apply_sensors(readings);
+        assert!(!window.is_pending(&thermal));
+        assert_eq!(window.cell(&thermal, 1), Some("Warm"));
+        assert_eq!(window.cell(&thermal, 2), Some(""));
+        let [a, b] = ["DDR4 ChA DIMM 1", "DDR4 ChB DIMM 1"].map(|group| StatKey::sensor(group, "Throttle time"));
+        window.apply_sensors(vec![(a.clone(), "0.375 s".into()), (b.clone(), EM_DASH.into())]);
+        assert_eq!(window.cell(&a, 4), Some("0.250 s"));
+        assert_eq!(window.cell(&b, 4), Some("1.250 s"));
+        assert_eq!(window.statistic(&b).unwrap().count, 1);
+    }
+
+    #[test]
+    #[ignore = "needs Z270 hardware"]
+    fn z270_compensation_history_and_slew_deltas_are_numeric() {
+        let backend = Arc::new(rochviewer::timings::load_active_backend());
+        if backend.platform != Platform::Z270Ddr4 { return }
+        let groups = sensor_groups(&backend, backend_row_read(&backend));
+        let (_, readings) = groups.iter().find(|(title, _)| title == "DDR4 Compensation").unwrap();
+        assert_eq!(readings.len(), 25);
+        for sensor in readings {
+            let text = (sensor.read)();
+            println!("Live compensation {} {text}", sensor.label);
+            if sensor.label.ends_with(" Down Minus Up") {
+                assert!((-63..=63).contains(&text.parse::<i32>().unwrap()));
+            } else {
+                assert!(text.parse::<u32>().is_ok());
+            }
+            assert!(backend.row(&format!("{} Live", sensor.label)).unwrap().live);
+        }
+        println!("Live fixed ODT {}", backend.read_value(backend.row("DQ Fixed ODT Check").unwrap(), None));
+        for signal in ["DQ Drive", "DQ ODT"] {
+            let name = format!("{signal} Byte Down Minus Up");
+            for channel in [Channel::A, Channel::B] {
+                let Some(row) = backend.row(&name) else { continue };
+                let text = backend.read_value(row, Some(channel));
+                println!("Live byte compensation {name} {channel:?} {text}");
+                let trims = ["up", "down"].map(|direction| {
+                    let row = backend.row(&format!("{signal} Pull-{direction} Offset")).unwrap();
+                    backend.read_value(row, Some(channel))
+                });
+                if text == "N/A" { continue }
+                assert_eq!(text.split_whitespace().count(), 8);
+                let mut shared = None;
+                for ((v, up), down) in text.split_whitespace().zip(trims[0].split_whitespace()).zip(trims[1].split_whitespace()) {
+                    if v == "—" { continue }
+                    let delta = v.parse::<i32>().unwrap() + up.parse::<i32>().unwrap() - down.parse::<i32>().unwrap();
+                    assert!((-63..=63).contains(&delta));
+                    assert_eq!(*shared.get_or_insert(delta), delta);
+                }
+                println!("Live inferred shared {signal} {channel:?} {shared:?}");
+            }
+        }
+        for pass in 0..2 {
+            if pass > 0 { std::thread::sleep(std::time::Duration::from_millis(100)); }
+            for signal in ["DQ", "DQ ODT", "Control", "Clock", "Command"] {
+                let row = backend.row(&format!("{signal} Up / Down Change")).unwrap();
+                let text = backend.read_value(row, None);
+                println!("Live drive change {signal} {text}");
+                let (up, down) = text.split_once(" / ").unwrap();
+                for field in [up, down] { assert!((-63..=63).contains(&field.parse::<i32>().unwrap())); }
+            }
+            for signal in ["North", "South"] {
+                let name = format!("{signal} Command Combined Drive Up / Down");
+                let Some(row) = backend.row(&name) else { continue };
+                for channel in [Channel::A, Channel::B] {
+                    let text = backend.read_value(row, Some(channel));
+                    let trim = backend.row(&format!("{signal} Command Drive Trim Pair")).unwrap();
+                    let pair = backend.read_value(trim, Some(channel));
+                    println!("Live drive {signal} {channel:?} trims {pair}, combined {text}");
+                    let Some((a, b)) = pair.split_once(" / ") else { continue };
+                    if a == b {
+                        let (up, down) = text.split_once(" / ").unwrap();
+                        assert!(up.parse::<i32>().is_ok() && down.parse::<i32>().is_ok());
+                    } else {
+                        assert_eq!(text, "Unequal trims");
+                    }
+                }
+            }
+            for signal in ["DQ", "Command", "Control", "Clock"] {
+                if let Some(row) = backend.row(&format!("{signal} BIOS Drive Selection")) {
+                    let text = backend.read_value(row, None);
+                    println!("Live selector {signal} {text}");
+                    let (pair, result) = text.split_once(" → ").unwrap();
+                    let (up, down) = pair.split_once(" / ").unwrap();
+                    let (up, down) = (up.parse::<u32>().unwrap(), down.parse::<u32>().unwrap());
+                    let code = result.split_whitespace().next().unwrap().parse::<u32>().unwrap();
+                    assert_eq!(code, if up > 32 { up.max(down) } else { up.min(down) });
+                }
+                let row = backend.row(&format!("{signal} SComp Code Live")).unwrap();
+                let text = backend.read_value(row, None);
+                println!("Live SComp {signal} {text}");
+                let codes: Vec<i32> = text.split(" / ").map(|s| s.parse().unwrap()).collect();
+                assert_eq!(codes.len(), 3);
+                assert_eq!(codes[0] - codes[1], codes[2]);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Z270 hardware"]
+    fn z270_thermal_and_power_shares_follow_their_own_counters() {
+        let backend = Arc::new(rochviewer::timings::load_active_backend());
+        if backend.platform != Platform::Z270Ddr4 { return }
+        let groups = sensor_groups(&backend, backend_row_read(&backend));
+        let mut shares = Vec::new();
+        for (group, readings) in &groups {
+            for sensor in readings {
+                if matches!(sensor.label.as_str(), "Package Power-limited Share" | "DRAM Power-limited Share" | "Thermal throttle share") {
+                    let _ = (sensor.read)();
+                    shares.push((group, sensor));
+                }
+            }
+        }
+        assert_eq!(shares.len(), 2 + groups.iter().filter(|(title, _)| title.starts_with("DDR4 Ch") && title.contains(" DIMM ")).count());
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        for (group, sensor) in shares {
+            let text = (sensor.read)();
+            println!("Live limiting {group} {} {text}", sensor.label);
+            if sensor.label == "DRAM Power-limited Share" && text == "—" {
+                let counter = backend.row("DRAM Power-limited Time").unwrap();
+                assert_eq!(backend.read_value(counter, None), "—");
+                continue;
+            }
+            let percent: f64 = text.strip_suffix(" %").unwrap().parse().unwrap();
+            assert!((0.0..=100.0).contains(&percent));
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Z270 hardware"]
+    fn z270_dimm_telemetry_reads_each_installed_channel_independently() {
+        let backend = Arc::new(rochviewer::timings::load_active_backend());
+        if backend.platform != Platform::Z270Ddr4 { return }
+        let groups = sensor_groups(&backend, backend_row_read(&backend));
+        let mut populated = 0;
+        for (channel, label) in [(Channel::A, "ChA"), (Channel::B, "ChB")] {
+            for slot in 0..2 {
+                let group = format!("DDR4 {label} DIMM {slot}");
+                let geometry = backend.row(&format!("Controller DIMM {slot}")).unwrap();
+                let installed = backend.read_value(geometry, Some(channel)).contains(" GB");
+                let panel = groups.iter().find(|(title, _)| title == &group);
+                assert_eq!(panel.is_some(), installed);
+                let Some((_, readings)) = panel else { continue };
+                populated += 1;
+                for sensor in readings {
+                    let text = (sensor.read)();
+                    println!("{group} {} = {text}", sensor.label);
+                }
+                assert!(readings.iter().any(|r| r.label == "Throttle time" && (r.read)().ends_with(" s")));
+                assert!(readings.iter().any(|r| r.label == "Rank 0 refresh code"));
+            }
+        }
+        assert!(populated > 0);
+    }
+
+    #[test]
+    fn per_adapter_gpu_telemetry_keeps_card_groups_and_row_names_distinct() {
+        let gpu = |index, address| {
+            sensor(&format!("GPU {index} Temperature"), &format!("GPU {index} ({address})"))
+                .with_display_name("Temperature")
+        };
+        let groups = sensor_groups(
+            &backend(vec![
+                sensor("WHEA Errors", "Errors"),
+                gpu(0, "01:00.0"),
+                sensor("GPU Clock", "Graphics"),
+                gpu(1, "02:00.0"),
+            ]),
+            named(),
+        );
+        let titles: Vec<&str> = groups.iter().map(|(title, _)| title.as_str()).collect();
+        assert_eq!(titles, ["GPU 0 (01:00.0)", "GPU 1 (02:00.0)", "Errors"]);
+        assert_eq!(groups[0].1[0].label, "Temperature");
+        assert_eq!((groups[0].1[0].read)(), "<GPU 0 Temperature>");
+        assert_eq!((groups[1].1[0].read)(), "<GPU 1 Temperature>");
     }
 
     #[test]

@@ -20,6 +20,10 @@ use std::sync::Arc;
 
 use crate::memo::MemoMap;
 
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "smbios.rs"]
+mod smbios;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WmiValue {
     Null,
@@ -205,7 +209,10 @@ pub fn query(class_name: &str) -> Result<Vec<WmiObject>, String> {
         // it runs on.
         return Err("WMI is not stubbed in this test".into());
     }
-    real::query(class_name)
+    let result = real::query(class_name);
+    #[cfg(windows)]
+    let result = smbios::windows::with_fallback(class_name, result);
+    result
 }
 
 /// The first instance of `class_name`, queried now.

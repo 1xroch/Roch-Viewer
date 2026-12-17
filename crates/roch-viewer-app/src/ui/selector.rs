@@ -94,24 +94,31 @@ pub struct ModuleChoices {
     pub choices: Vec<(String, Option<Channel>)>,
     /// What the selector shows while all modules are selected.
     pub all_display: String,
+    sockets: std::collections::BTreeMap<String, String>,
 }
 
 impl ModuleChoices {
     pub fn new(channel_a: &[(String, String)], channel_b: &[(String, String)]) -> Self {
         let mut choices = vec![("All modules".to_string(), None)];
+        let mut sockets = std::collections::BTreeMap::new();
         for (channel, modules) in [(Channel::A, channel_a), (Channel::B, channel_b)] {
             for (slot, detail) in modules {
                 // Keyed by the text, as the Python's dict was: a second
                 // module that reads the same keeps the first one's place
                 // and takes over its channel.
                 let name = format!("{slot}: {detail}");
+                sockets.insert(name.clone(), slot.clone());
                 match choices.iter_mut().find(|(existing, _)| *existing == name) {
                     Some(existing) => existing.1 = Some(channel),
                     None => choices.push((name, Some(channel))),
                 }
             }
         }
-        ModuleChoices { choices, all_display: all_modules_label(channel_a, channel_b) }
+        ModuleChoices { choices, all_display: all_modules_label(channel_a, channel_b), sockets }
+    }
+
+    pub fn socket(&self, choice: Option<&str>) -> Option<&str> {
+        self.sockets.get(choice?).map(String::as_str)
     }
 
     pub fn from_modules(modules: &[DimmModule]) -> Self {

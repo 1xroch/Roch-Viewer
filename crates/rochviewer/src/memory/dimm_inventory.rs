@@ -64,6 +64,10 @@ fn number(digits: &str) -> Option<u64> {
 /// stick, which is worse than admitting the board did not say. A locator or
 /// bank label that is absent is passed as "".
 pub fn parse_slot(device_locator: &str, bank_label: &str) -> Option<String> {
+    parse_slot_with_channel_offset(device_locator, bank_label, 1)
+}
+
+fn parse_slot_with_channel_offset(device_locator: &str, bank_label: &str, channel_offset: u64) -> Option<String> {
     let text = device_locator;
     // Gigabyte AM5 separates the channel and socket into BankLabel and
     // DeviceLocator, AGESA's "P0 CHANNEL A" and "DIMM 1". The firmware's
@@ -83,8 +87,8 @@ pub fn parse_slot(device_locator: &str, bank_label: &str) -> Option<String> {
         return Some(format!("{}{}", found[1].to_uppercase(), number(&found[2])?));
     }
     if let Some(found) = SLOT_CHANNEL_INDEX.captures(text) {
-        // This form numbers the DIMMs within a channel from zero.
-        return Some(format!("{}{}", found[1].to_uppercase(), number(&found[2])? + 1));
+        let index = number(&found[2])?.checked_add(channel_offset)?;
+        return Some(format!("{}{}", found[1].to_uppercase(), index));
     }
     if let Some(found) = SLOT_CONTROLLER_INDEX.captures(text) {
         let controller = number(&found[1])?;
@@ -196,6 +200,28 @@ const METADATA_FIELDS: [&str; 8] =
 
 static CACHE: Memo<Vec<DimmModule>> = Memo::new();
 
+/// Voltage fields reported by SMBIOS Type 17 in millivolts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DimmVoltages {
+    pub configured_mv: Option<u16>,
+    pub minimum_mv: Option<u16>,
+    pub maximum_mv: Option<u16>,
+}
+
+impl DimmVoltages {
+    fn from_firmware(memory: &WmiObject) -> Self {
+        let voltage = |field| {
+            let millivolts = u16::try_from(memory.uint(field)?).ok()?;
+            (millivolts != 0 && millivolts != u16::MAX).then_some(millivolts)
+        };
+        Self {
+            configured_mv: voltage("ConfiguredVoltage"),
+            minimum_mv: voltage("MinVoltage"),
+            maximum_mv: voltage("MaxVoltage"),
+        }
+    }
+}
+
 /// One installed module, as SMBIOS Type 17 describes it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DimmModule {
@@ -213,6 +239,7 @@ pub struct DimmModule {
     pub rank: String,
     pub module_manufacturer: String,
     pub ic: String,
+    pub voltages: DimmVoltages,
 }
 
 impl DimmModule {
@@ -318,7 +345,18 @@ pub fn read_modules(refresh: bool) -> Vec<DimmModule> {
 /// `read_modules(connection)`.
 pub fn query_modules() -> Vec<DimmModule> {
     match wmi_util::query("Win32_PhysicalMemory") {
-        Ok(entries) => decode(&entries),
+        Ok(entries) => {
+            let boards = wmi_util::static_class("Win32_BaseBoard");
+            // STRIX Z270E Type 17 records use ChannelA-DIMM1 and ChannelA-DIMM2
+            // for the printed A1 and A2 sockets, with the same numbering on B.
+            let one_based = boards.first().is_some_and(|board| {
+                let product = board.str_or_empty("Product");
+                let product = trim_spaces(&product);
+                product.eq_ignore_ascii_case("STRIX Z270E GAMING")
+                    || product.eq_ignore_ascii_case("ROG STRIX Z270E GAMING")
+            });
+            decode_with_channel_offset(&entries, if one_based { 0 } else { 1 })
+        }
         Err(e) => {
             eprintln!("Error retrieving memory info: {e}");
             Vec::new()
@@ -328,6 +366,10 @@ pub fn query_modules() -> Vec<DimmModule> {
 
 /// Decode `Win32_PhysicalMemory` records.
 pub fn decode(entries: &[WmiObject]) -> Vec<DimmModule> {
+    decode_with_channel_offset(entries, 1)
+}
+
+fn decode_with_channel_offset(entries: &[WmiObject], channel_offset: u64) -> Vec<DimmModule> {
     let mut modules = Vec::new();
     for memory in entries {
         let capacity_gb = memory
@@ -365,7 +407,7 @@ pub fn decode(entries: &[WmiObject]) -> Vec<DimmModule> {
         );
 
         let device_locator = trim_spaces(&memory.str_or_empty("DeviceLocator")).to_string();
-        let slot = parse_slot(&device_locator, &memory.str_or_empty("BankLabel"));
+        let slot = parse_slot_with_channel_offset(&device_locator, &memory.str_or_empty("BankLabel"), channel_offset);
 
         // Firmware reads this off the module at POST. It is the one identity
         // field SMBIOS carries that no table can be derived from, and on DDR4
@@ -390,6 +432,7 @@ pub fn decode(entries: &[WmiObject]) -> Vec<DimmModule> {
             rank: rank_numeric(ranks),
             module_manufacturer,
             ic: ic_label,
+            voltages: DimmVoltages::from_firmware(memory),
         });
     }
     resolve_duplicate_slots(&mut modules);
@@ -602,6 +645,27 @@ mod tests {
     fn read_with(modules: Vec<WmiObject>) -> Vec<DimmModule> {
         FakeWmi::new().class("Win32_PhysicalMemory", modules).install();
         query_modules()
+    }
+
+    #[test]
+    fn module_voltages_preserve_known_firmware_values() {
+        let a = fake_module(&[
+            ("ConfiguredVoltage", WmiValue::Int(1200)),
+            ("MinVoltage", WmiValue::UInt(0)),
+            ("MaxVoltage", WmiValue::UInt(65535)),
+        ]);
+        let b = fake_module(&[
+            ("ConfiguredVoltage", WmiValue::UInt(1350)),
+            ("MinVoltage", WmiValue::UInt(1200)),
+            ("MaxVoltage", WmiValue::UInt(1400)),
+        ]);
+        let modules = decode(&[a, b]);
+        assert_eq!(modules[0].voltages, DimmVoltages {
+            configured_mv: Some(1200), ..Default::default()
+        });
+        assert_eq!(modules[1].voltages, DimmVoltages {
+            configured_mv: Some(1350), minimum_mv: Some(1200), maximum_mv: Some(1400),
+        });
     }
 
     // --- RankDecodeTest
@@ -887,6 +951,24 @@ mod tests {
         assert_eq!(modules[0].slot.as_deref(), Some("B2"));
         assert_eq!(modules[0].channel.as_deref(), Some("B"));
         assert_eq!(modules[0].device_locator, "Controller1-DIMMB2");
+    }
+
+    #[test]
+    fn strix_z270e_uses_the_reported_one_based_socket_numbers() {
+        let records = vec![
+            fake_module(&[("DeviceLocator", "ChannelA-DIMM2".into()), ("BankLabel", "BANK 1".into())]),
+            fake_module(&[("DeviceLocator", "ChannelB-DIMM2".into()), ("BankLabel", "BANK 3".into())]),
+            fake_module(&[("DeviceLocator", "ChannelB-DIMM1".into()), ("BankLabel", "BANK 2".into())]),
+        ];
+        FakeWmi::new()
+            .class("Win32_BaseBoard", vec![WmiObject::new().with("Product", "STRIX Z270E GAMING")])
+            .class("Win32_PhysicalMemory", records)
+            .install();
+        let modules = query_modules();
+        assert_eq!(modules.iter().filter_map(HasSlot::slot).collect::<Vec<_>>(), ["A2", "B2", "B1"]);
+        assert_eq!(modules[0].device_locator, "ChannelA-DIMM2");
+        assert_eq!(modules[0].channel.as_deref(), Some("A"));
+        assert_eq!(modules[1].channel.as_deref(), Some("B"));
     }
 
     #[test]
