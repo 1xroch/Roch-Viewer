@@ -207,6 +207,64 @@ pub(super) mod windows {
         if objects.is_empty() { result } else { Ok(objects) }
     }
 
+    /// Fast native platform metadata (`(cpu_vendor, cpu_name, smbios_memory_types, board_product)`)
+    /// read directly from CPUID + `GetSystemFirmwareTable(RSMB)` in under 0.5 ms, avoiding cold
+    /// WMI COM startup before the window opens.
+    #[cfg(target_arch = "x86_64")]
+    pub(in super::super) fn fast_platform_metadata() -> Option<(String, String, Vec<i64>, String)> {
+        let (vendor, brand) = cpuid_vendor_and_brand()?;
+        let table = TABLE.get_or_init(read_table).as_ref()?;
+        let mut memory_types = Vec::new();
+        for device in table.iter().filter(|s| s.kind == 17) {
+            if device.word(0x0C).and_then(|size| super::module_capacity(size, device.dword(0x1C))).is_none() {
+                continue;
+            }
+            if let Some(kind) = device.byte(0x12) {
+                memory_types.push(i64::from(kind));
+            }
+        }
+        if memory_types.is_empty() {
+            return None;
+        }
+        let board_product = table
+            .iter()
+            .find(|entry| entry.kind == 2)
+            .and_then(|entry| entry.string(5))
+            .unwrap_or_default();
+        Some((vendor, brand, memory_types, board_product))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn cpuid_vendor_and_brand() -> Option<(String, String)> {
+        use std::arch::x86_64::__cpuid;
+        let leaf0 = __cpuid(0);
+        let mut vendor_bytes = [0u8; 12];
+        vendor_bytes[0..4].copy_from_slice(&leaf0.ebx.to_le_bytes());
+        vendor_bytes[4..8].copy_from_slice(&leaf0.edx.to_le_bytes());
+        vendor_bytes[8..12].copy_from_slice(&leaf0.ecx.to_le_bytes());
+        let vendor = String::from_utf8_lossy(&vendor_bytes).trim().to_string();
+
+        let ext_max = __cpuid(0x8000_0000).eax;
+        if ext_max < 0x8000_0004 {
+            return None;
+        }
+        let mut brand_bytes = [0u8; 48];
+        for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].into_iter().enumerate() {
+            let r = __cpuid(leaf);
+            let base = i * 16;
+            brand_bytes[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
+            brand_bytes[base + 4..base + 8].copy_from_slice(&r.ebx.to_le_bytes());
+            brand_bytes[base + 8..base + 12].copy_from_slice(&r.ecx.to_le_bytes());
+            brand_bytes[base + 12..base + 16].copy_from_slice(&r.edx.to_le_bytes());
+        }
+        let end = brand_bytes.iter().position(|&b| b == 0).unwrap_or(brand_bytes.len());
+        let brand = String::from_utf8_lossy(&brand_bytes[..end]).trim().to_string();
+        if vendor.is_empty() || brand.is_empty() {
+            return None;
+        }
+        Some((vendor, brand))
+    }
+
     fn read_table() -> Option<Vec<SmbiosStructure>> {
         let provider = FIRMWARE_TABLE_PROVIDER(u32::from_be_bytes(*b"RSMB"));
         // SAFETY: the first call queries the size and the second call receives a

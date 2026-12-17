@@ -322,9 +322,14 @@ pub struct Prefs {
     pub refresh_ms: u32,
     pub show_footer_links: bool,
     pub screenshot_to_clipboard: bool,
+    /// Folder where screenshots are saved; empty means the default Pictures/Roch Viewer folder.
+    pub screenshot_dir: String,
 
     /// A hand-made Summary per platform id; none means the built-in one.
     pub summary_layouts: BTreeMap<String, SummaryLayout>,
+    /// Custom window (width, height) in logical pixels per tab; absent means
+    /// the platform preset.
+    pub tab_sizes: BTreeMap<String, (f32, f32)>,
 }
 
 pub const DEFAULT_FONT: &str = "Consolas";
@@ -357,7 +362,9 @@ impl Default for Prefs {
             refresh_ms: 1000,
             show_footer_links: true,
             screenshot_to_clipboard: true,
+            screenshot_dir: String::new(),
             summary_layouts: BTreeMap::new(),
+            tab_sizes: BTreeMap::new(),
         }
     }
 }
@@ -368,6 +375,8 @@ pub const SCALE_RANGE: (f32, f32) = (0.75, 2.0);
 pub const RADIUS_RANGE: (f32, f32) = (0.0, 14.0);
 pub const OPACITY_RANGE: (f32, f32) = (0.3, 1.0);
 pub const REFRESH_RANGE: (u32, u32) = (250, 5000);
+pub const TAB_WIDTH_RANGE: (f32, f32) = (500.0, 2400.0);
+pub const TAB_HEIGHT_RANGE: (f32, f32) = (400.0, 2200.0);
 
 fn number(map: &Map<String, Value>, key: &str, default: f32, range: (f32, f32)) -> f32 {
     map.get(key)
@@ -404,6 +413,26 @@ impl Prefs {
                 }
             }
         }
+        let mut tab_sizes = BTreeMap::new();
+        if let Some(Value::Object(saved)) = map.get("tab_sizes") {
+            for (tab, dims) in saved {
+                let name = tab.trim();
+                if name.is_empty() {
+                    continue;
+                }
+                if let Value::Array(wh) = dims
+                    && let (Some(w), Some(h)) = (
+                        wh.first().and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()),
+                        wh.get(1).and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite()),
+                    )
+                {
+                    tab_sizes.insert(
+                        name.to_string(),
+                        (w.round().clamp(TAB_WIDTH_RANGE.0, TAB_WIDTH_RANGE.1), h.round().clamp(TAB_HEIGHT_RANGE.0, TAB_HEIGHT_RANGE.1)),
+                    );
+                }
+            }
+        }
         Prefs {
             theme: map.get("theme").and_then(Value::as_str).and_then(ThemeMode::from_key).unwrap_or(legacy_theme),
             light: Colors::from_json(map.get("light"), defaults.light),
@@ -433,6 +462,12 @@ impl Prefs {
                 .map_or(defaults.refresh_ms, |v| (v as u32).clamp(REFRESH_RANGE.0, REFRESH_RANGE.1)),
             show_footer_links: flag(map, "show_footer_links", defaults.show_footer_links),
             screenshot_to_clipboard: flag(map, "screenshot_to_clipboard", defaults.screenshot_to_clipboard),
+            screenshot_dir: map
+                .get("screenshot_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string(),
             summary_layouts: map
                 .get("summary_layouts")
                 .and_then(Value::as_object)
@@ -440,12 +475,15 @@ impl Prefs {
                     saved.iter().filter_map(|(platform, layout)| Some((platform.clone(), SummaryLayout::from_json(layout)?))).collect()
                 })
                 .unwrap_or_default(),
+            tab_sizes,
         }
     }
 
     pub fn to_json(&self) -> Value {
         let positions: Map<String, Value> =
             self.positions.iter().map(|(k, (x, y))| (k.clone(), json!([x, y]))).collect();
+        let tab_sizes: Map<String, Value> =
+            self.tab_sizes.iter().map(|(k, (w, h))| (k.clone(), json!([w.round(), h.round()]))).collect();
         json!({
             "theme": self.theme.key(),
             "light": self.light.to_json(),
@@ -467,7 +505,9 @@ impl Prefs {
             "refresh_ms": self.refresh_ms,
             "show_footer_links": self.show_footer_links,
             "screenshot_to_clipboard": self.screenshot_to_clipboard,
+            "screenshot_dir": self.screenshot_dir,
             "summary_layouts": self.summary_layouts.iter().map(|(k, v)| (k.clone(), v.to_json())).collect::<Map<String, Value>>(),
+            "tab_sizes": tab_sizes,
         })
     }
 
@@ -557,10 +597,13 @@ mod tests {
             always_on_top: true,
             opacity: 0.8,
             refresh_ms: 500,
+            screenshot_dir: "C:/Shots".into(),
             ..Prefs::default()
         };
         prefs.dark.accent = rgb(0x123456);
         prefs.positions.insert("main".into(), (-1200, 40));
+        prefs.tab_sizes.insert("Summary".into(), (610.0, 720.0));
+        prefs.tab_sizes.insert("Timings".into(), (820.0, 680.0));
         let mut settings = Map::new();
         settings.insert("preferences".into(), prefs.to_json());
         assert_eq!(Prefs::from_settings(&settings), prefs);
@@ -571,7 +614,17 @@ mod tests {
         let mut settings = Map::new();
         settings.insert(
             "preferences".into(),
-            json!({"ui_scale": 9.0, "text_delta": "big", "light": {"text": "#zzzzzz", "value": "00ff00"}, "refresh_ms": 1}),
+            json!({
+                "ui_scale": 9.0,
+                "text_delta": "big",
+                "light": {"text": "#zzzzzz", "value": "00ff00"},
+                "refresh_ms": 1,
+                "tab_sizes": {
+                    "Summary": [100, 9999],
+                    "Timings": ["wide", 700],
+                    "": [700, 700]
+                }
+            }),
         );
         let prefs = Prefs::from_settings(&settings);
         assert_eq!(prefs.ui_scale, SCALE_RANGE.1);
@@ -579,6 +632,9 @@ mod tests {
         assert_eq!(prefs.light.text, Color32::BLACK);
         assert_eq!(prefs.light.value, rgb(0x00FF00));
         assert_eq!(prefs.refresh_ms, REFRESH_RANGE.0);
+        assert_eq!(prefs.tab_sizes.get("Summary"), Some(&(TAB_WIDTH_RANGE.0, TAB_HEIGHT_RANGE.1)));
+        assert!(!prefs.tab_sizes.contains_key("Timings"));
+        assert!(!prefs.tab_sizes.contains_key(""));
     }
 
     #[test]

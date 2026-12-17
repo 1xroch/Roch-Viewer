@@ -264,9 +264,32 @@ fn pin_generation(smbios_type: i64) {
 // The per-processor clock rows are left out of both sides: their count is the
 // machine's logical processor count, which the stub does not fake.
 
-fn structure(rows: &[Row]) -> Vec<serde_json::Value> {
+/// Graphics identity rows added after the frozen Python 1.1.0 snapshots (to match Roch GPU's
+/// Info window across DDR4, DDR5, and LGA1851), filtered out of legacy Python 1.1.0 fixture checks.
+fn is_newer_than_python_gpu_row(platform: Platform, row: &Row) -> bool {
+    if row.tab != "System Info" || row.category != "Graphics" {
+        return false;
+    }
+    if matches!(
+        row.name.as_str(),
+        "Device ID"
+            | "ROPs / TMUs"
+            | "Base / Boost Clock"
+            | "Pixel / Texture Fill"
+            | "Default Power Limit"
+            | "Bandwidth"
+            | "PCI Bus Address"
+    ) {
+        return true;
+    }
+    platform != DDR5 && matches!(row.name.as_str(), "PCIe Link" | "VBIOS Version")
+}
+
+fn structure(platform: Platform, rows: &[Row]) -> Vec<serde_json::Value> {
     rows.iter()
-        .filter(|row| !row.extra.contains_key(super::sensors::PARENT_ROW_KEY))
+        .filter(|row| {
+            !row.extra.contains_key(super::sensors::PARENT_ROW_KEY) && !is_newer_than_python_gpu_row(platform, row)
+        })
         .map(|row| {
             serde_json::json!([row.tab, row.category, row.column, row.name, row.label(), row.is_dual(), row.live])
         })
@@ -277,7 +300,7 @@ fn assert_structure(platform: Platform, expected: &str) {
     let expected: serde_json::Value = serde_json::from_str(expected).expect("expected structure parses");
     assert_eq!(expected["platform"], platform.id());
     let expected = expected["rows"].as_array().expect("rows").clone();
-    let built = on_fresh_thread(move || structure(&stub_table(platform)));
+    let built = on_fresh_thread(move || structure(platform, &stub_table(platform)));
     for (index, (want, got)) in expected.iter().zip(built.iter()).enumerate() {
         assert_eq!(want, got, "row #{index} differs from the Python table on {}", platform.id());
     }
@@ -338,7 +361,12 @@ fn assert_register_map_parity(platform: Platform, expected: &'static str, memory
             .install();
         memory_hardware(memory);
         let rows = build_timings(platform);
-        let rows: Vec<&Row> = rows.iter().filter(|row| !row.extra.contains_key(super::sensors::PARENT_ROW_KEY)).collect();
+        let rows: Vec<&Row> = rows
+            .iter()
+            .filter(|row| {
+                !row.extra.contains_key(super::sensors::PARENT_ROW_KEY) && !is_newer_than_python_gpu_row(platform, row)
+            })
+            .collect();
         let expected = expected["rows"].as_array().expect("rows");
         for (index, (want, got)) in expected.iter().zip(rows.iter()).enumerate() {
             let shape = serde_json::json!([got.tab, got.category, got.column, got.name, got.label(), got.is_dual(), got.live]);
@@ -679,7 +707,28 @@ fn the_added_system_info_rows_have_their_places() {
     assert_eq!(order[at("Cores / Threads") + 1], "Core Types");
     let names: Vec<&str> = DDR5_GPU_ROWS.iter().map(|(label, _)| *label).collect();
     assert_eq!(names, ["PCIe Link", "VBIOS Version"]);
-    assert_eq!(order[at("Resizable BAR") + 1..at("Driver Version")].to_vec(), names);
+    assert_eq!(order[at("Resizable BAR") + 1..at("PCI Bus Address")].to_vec(), names);
+    assert_eq!(order[at("PCI Bus Address") + 1], "Driver Version");
+    for platform in [DDR4, DDR5, Platform::Lga1851] {
+        let gpu_names: Vec<String> = on_fresh_thread(move || {
+            stub_table(platform)
+                .into_iter()
+                .filter(|r| r.tab == "System Info" && r.category == "Graphics")
+                .map(|r| r.name)
+                .collect()
+        });
+        assert_eq!(
+            gpu_names,
+            [
+                "GPU", "Board Manufacturer", "GPU Code Name", "GPU Revision", "Device ID", "Cores", "ROPs / TMUs",
+                "Base / Boost Clock", "Pixel / Texture Fill", "Default Power Limit", "GPU Technology", "Memory Size",
+                "Memory Type", "Memory Vendor", "Bus Width", "Bandwidth", "Resizable BAR", "PCIe Link",
+                "VBIOS Version", "PCI Bus Address", "Driver Version", "Driver Date",
+            ],
+            "all 22 Graphics rows present in order on {}",
+            platform.id()
+        );
+    }
 }
 
 // --- tests/test_dram_frequency.py
@@ -1211,11 +1260,14 @@ fn spd_identity_is_not_repeated_in_system_info() {
 
 #[test]
 fn no_gpu_row_is_answered_from_the_device_id() {
-    // ROP/TMU counts and a chip's SKU have no entry point to read them
-    // from, so neither is shown: there is no ROPs / TMUs row.
+    // With NVAPI unavailable, ROP/TMU counts and GPU Code Name stay blank (em dash)
+    // rather than being fabricated from the PCI device ID alone.
     on_fresh_thread(|| {
         let rows = stub_table(DDR5);
-        assert!(!names_on(&rows, "System Info").iter().any(|n| n == "ROPs / TMUs"));
+        for name in ["ROPs / TMUs", "GPU Code Name"] {
+            let row = rows.iter().find(|r| r.tab == "System Info" && r.name == name).expect(name);
+            assert_eq!(crate::display_values::read_value(row, None, "—"), "—", "{name}");
+        }
     });
 }
 
@@ -1841,6 +1893,18 @@ fn nct6687d_rows_follow_the_board_map() {
         ["T1", "+12V", "+5V", "VIN3", "VIN7", "+3.3V", "CPU Fan", "CPU Fan Duty", "PUMP1", "PUMP1 Duty", "System 1", "System 1 Duty"]
     );
     on_board("PRO Z790-P WIFI DDR4 (MS-7E06)");
+    let z790p: Vec<&str> = super::sensors::nct6687d_rows().into_iter().map(|row| row.name).collect();
+    assert_eq!(
+        z790p,
+        [
+            "T1", "+12V", "+5V", "VIN3", "VIN7", "+3.3V",
+            "CPU Fan", "CPU Fan Duty", "PUMP1", "PUMP1 Duty",
+            "System 1", "System 1 Duty", "System 2", "System 2 Duty",
+            "System 3", "System 3 Duty", "System 4", "System 4 Duty",
+            "System 5", "System 5 Duty", "System 6", "System 6 Duty",
+        ]
+    );
+    on_board("MAG Z790 TOMAHAWK WIFI (MS-7D91)");
     assert!(super::sensors::nct6687d_rows().is_empty());
 }
 
@@ -3053,7 +3117,9 @@ fn hashed_table(config: &Hashed) -> Vec<serde_json::Value> {
         set_thread_hardware(Some(Arc::new(HashHardware { seed, mode })));
         let rows = build_timings(platform);
         rows.iter()
-            .filter(|row| !row.extra.contains_key(super::sensors::PARENT_ROW_KEY))
+            .filter(|row| {
+                !row.extra.contains_key(super::sensors::PARENT_ROW_KEY) && !is_newer_than_python_gpu_row(platform, row)
+            })
             .map(|got| {
                 // Whatever the row reads from the machine rather than from the
                 // synthetic register map or the WMI inventory: the live

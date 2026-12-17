@@ -153,23 +153,19 @@ pub fn spd_profile_text(module: &SpdRecord, profile: usize, key: &str) -> String
 /// Draw the page into `area` (the content frame; its selector sits at the
 /// foot of it).
 pub fn show(ui: &mut Ui, spd: &mut SpdTab, palette: &Palette, platform: Platform, area: Rect) {
-    let state = spd.state();
+    let (loading, loaded, modules_arc, resolved) = spd.source.snapshot_arc();
     let fields = spd_tab_fields(platform);
     let profile_fields = spd_tab_profile_fields(platform);
     let pitch = theme::pitch(theme::ROW_HEIGHT);
 
-    let modules = match &state {
-        SpdState::Loaded(modules) => modules.clone(),
-        _ => Vec::new(),
-    };
-    let picks = SpdTab::picks(&modules);
+    let modules: &[SpdRecord] = if loaded { &modules_arc } else { &[] };
+    let picks = SpdTab::picks(modules);
     if spd.selected >= picks.len() {
         spd.selected = 0;
     }
     let module = picks.get(spd.selected).map(|(_, index)| &modules[*index]);
     // Before the read every value is a dash; after it, the system values
     // the read resolved fill in even when no module answered.
-    let resolved = spd.source.snapshot().1;
     let system: BTreeMap<&'static str, String> =
         SPD_SYSTEM_ROWS.iter().filter_map(|(_, key)| resolved.get(*key).map(|value| (*key, value.clone()))).collect();
     let field_text = |key: &str| match module {
@@ -198,14 +194,17 @@ pub fn show(ui: &mut Ui, spd: &mut SpdTab, palette: &Palette, platform: Platform
         draw_panels(ui, panels);
     }
 
-    let (display, choices) = match &state {
-        SpdState::NotStarted => (SPD_NOT_READ.to_string(), vec![SPD_NOT_READ.to_string()]),
-        SpdState::Loading => (SPD_READING.to_string(), vec![SPD_READING.to_string()]),
-        SpdState::Loaded(modules) if modules.is_empty() => (SPD_NONE.to_string(), vec![SPD_NONE.to_string()]),
-        SpdState::Loaded(_) => {
+    let (display, choices) = if loaded {
+        if modules.is_empty() {
+            (SPD_NONE.to_string(), vec![SPD_NONE.to_string()])
+        } else {
             let choices: Vec<String> = picks.iter().map(|(choice, _)| choice.clone()).collect();
             (choices[spd.selected].clone(), choices)
         }
+    } else if loading {
+        (SPD_READING.to_string(), vec![SPD_READING.to_string()])
+    } else {
+        (SPD_NOT_READ.to_string(), vec![SPD_NOT_READ.to_string()])
     };
     if let Some(index) = selector::selector(ui, Id::unique("spd-selector"), selector_rect, palette, &display, &choices)
         && index < picks.len()

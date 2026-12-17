@@ -58,22 +58,27 @@ impl TabContext<'_> {
     /// `_read_compact_value`, under the current module selection.
     pub fn compact_value(&self, index: usize) -> String {
         let row = &self.rows()[index];
-        if row.is_dual() {
-            return match self.values.sides(index) {
-                Some((a, b)) => compact_dual_text(row, &a, &b, self.selected),
-                None => self.values.text(index),
-            };
-        }
-        self.values.text(index)
+        self.values
+            .with_row(index, |value| {
+                if row.is_dual()
+                    && let Some((a, b)) = &value.sides
+                {
+                    return compact_dual_text(row, a, b, self.selected);
+                }
+                value.text.clone()
+            })
+            .unwrap_or_else(|| EM_DASH.to_string())
     }
 
     /// One channel of a dual row as read, or the pair when none is chosen:
     /// `_read_compact_side`.
     pub fn side(&self, index: usize, channel: Channel) -> String {
-        match self.values.sides(index) {
-            Some((a, b)) => if channel == Channel::A { a } else { b },
-            None => EM_DASH.to_string(),
-        }
+        self.values
+            .with_row(index, |value| match &value.sides {
+                Some((a, b)) => if channel == Channel::A { a.clone() } else { b.clone() },
+                None => EM_DASH.to_string(),
+            })
+            .unwrap_or_else(|| EM_DASH.to_string())
     }
 
     /// A detailed table value after applying the module choice.
@@ -83,22 +88,30 @@ impl TabContext<'_> {
     /// they differ. Selecting one physical module collapses either table to
     /// that module in the first value column.
     pub fn detail_channel_text(&self, index: usize) -> String {
-        match (self.selected, self.values.sides(index)) {
-            (Some(channel), Some(_)) => self.side(index, channel),
-            (None, Some((a, b))) => module_pair_text(&a, &b),
-            (_, None) => self.values.text(index),
-        }
+        self.values
+            .with_row(index, |value| match (self.selected, &value.sides) {
+                (Some(Channel::A), Some((a, _))) => a.clone(),
+                (Some(Channel::B), Some((_, b))) => b.clone(),
+                (None, Some((a, b))) => module_pair_text(a, b),
+                (_, None) => value.text.clone(),
+            })
+            .unwrap_or_else(|| EM_DASH.to_string())
     }
 
     fn filtered_text(&self, index: usize, filter: &DetailFilter) -> String {
         if let Some(bit) = filter.dq && self.rows()[index].extra_bool("dq_codes") {
-            let Some((a, b)) = self.values.sides(index) else { return EM_DASH.into() };
-            let (a, b) = (dq_code(&a, bit), dq_code(&b, bit));
-            return match self.selected {
-                Some(Channel::A) => a.into(),
-                Some(Channel::B) => b.into(),
-                None => module_pair_text(a, b),
-            }
+            return self
+                .values
+                .with_row(index, |value| {
+                    let Some((a, b)) = &value.sides else { return EM_DASH.into() };
+                    let (a, b) = (dq_code(a, bit), dq_code(b, bit));
+                    match self.selected {
+                        Some(Channel::A) => a.into(),
+                        Some(Channel::B) => b.into(),
+                        None => module_pair_text(a, b),
+                    }
+                })
+                .unwrap_or_else(|| EM_DASH.into());
         }
         self.detail_text(index, filter.show_ns, filter.byte, filter.show_refs)
     }
@@ -107,44 +120,48 @@ impl TabContext<'_> {
         let row = &self.rows()[index];
         if !row.is_dual() { return self.compact_value(index) }
         // A slash already separates the two codes on each channel.
-        if self.selected.is_none() && matches!(row.category.as_str(),
-            "Command Phases (PI 0–1)" | "Command Buffer Drive" | "PI Code Differences")
-            && let Some((a, b)) = self.values.sides(index)
-            && a != b && (a.contains(" / ") || b.contains(" / "))
-        {
-            return format!("A [{a}]  B [{b}]");
-        }
-        if let Some(lane) = byte && row.extra_bool("phy_bytes")
-            && let Some((a, b)) = self.values.sides(index)
-        {
-            let a = phy_bytes(&a)[lane];
-            let b = phy_bytes(&b)[lane];
-            return match self.selected {
-                Some(Channel::A) => a.into(),
-                Some(Channel::B) => b.into(),
-                None => module_pair_text(a, b),
-            };
-        }
-        let rate = row.extra_int("ddr_transfers_per_second").filter(|&v| v > 0);
-        if ((show_ns && rate.is_some()) || (show_refs && row.extra.contains_key("timing_ref_minimum")))
-            && let Some((a, b)) = self.values.sides(index)
-        {
-            let format_side = |mut text: String, key: &str| {
-                let Ok(cycles) = text.strip_suffix(" DCLK").unwrap_or(&text).parse::<u32>() else { return text };
-                if show_ns && let Some(rate) = rate {
-                    text.push_str(&format!(" ({:.2} ns)", f64::from(cycles) * 2e9 / rate as f64));
-                }
-                if show_refs && let Some(value) = row.extra_int(key) {
-                    let kind = if row.extra_bool("timing_ref_minimum") { "min" } else { "ref" };
-                    text.push_str(&format!(" [{kind} {value}]"));
-                }
-                text
-            };
-            return match self.selected {
-                Some(Channel::A) => format_side(a, "timing_ref_a"),
-                Some(Channel::B) => format_side(b, "timing_ref_b"),
-                None => module_pair_text(&format_side(a, "timing_ref_a"), &format_side(b, "timing_ref_b")),
-            };
+        let special = self.values.with_row(index, |value| {
+            let Some((a, b)) = &value.sides else { return None };
+            if self.selected.is_none()
+                && matches!(row.category.as_str(), "Command Phases (PI 0–1)" | "Command Buffer Drive" | "PI Code Differences")
+                && a != b
+                && (a.contains(" / ") || b.contains(" / "))
+            {
+                return Some(format!("A [{a}]  B [{b}]"));
+            }
+            if let Some(lane) = byte && row.extra_bool("phy_bytes") {
+                let a = phy_bytes(a)[lane];
+                let b = phy_bytes(b)[lane];
+                return Some(match self.selected {
+                    Some(Channel::A) => a.into(),
+                    Some(Channel::B) => b.into(),
+                    None => module_pair_text(a, b),
+                });
+            }
+            let rate = row.extra_int("ddr_transfers_per_second").filter(|&v| v > 0);
+            if (show_ns && rate.is_some()) || (show_refs && row.extra.contains_key("timing_ref_minimum")) {
+                let format_side = |src: &str, key: &str| {
+                    let mut text = src.to_string();
+                    let Ok(cycles) = text.strip_suffix(" DCLK").unwrap_or(&text).parse::<u32>() else { return text };
+                    if show_ns && let Some(rate) = rate {
+                        text.push_str(&format!(" ({:.2} ns)", f64::from(cycles) * 2e9 / rate as f64));
+                    }
+                    if show_refs && let Some(value) = row.extra_int(key) {
+                        let kind = if row.extra_bool("timing_ref_minimum") { "min" } else { "ref" };
+                        text.push_str(&format!(" [{kind} {value}]"));
+                    }
+                    text
+                };
+                return Some(match self.selected {
+                    Some(Channel::A) => format_side(a, "timing_ref_a"),
+                    Some(Channel::B) => format_side(b, "timing_ref_b"),
+                    None => module_pair_text(&format_side(a, "timing_ref_a"), &format_side(b, "timing_ref_b")),
+                });
+            }
+            None
+        });
+        if let Some(Some(text)) = special {
+            return text;
         }
         self.detail_channel_text(index)
     }
@@ -391,7 +408,7 @@ fn measure_column(ui: &Ui, ctx: &TabContext, tab: &str, column: &DetailColumn, f
     // strings and overflow the window, so there each section keeps its own
     // widths and only the values' edge is shared; the dense timing tabs
     // share one name width down the whole column.
-    let per_section = tab == "System Info";
+    let per_section = tab == "System Info" || tab == "Training";
     let continuous = CONTINUOUS_SECTION_TABS.contains(&tab);
 
     let all = ctx.all_modules();
@@ -535,6 +552,24 @@ impl DetailGeometry {
         match (self.columns.first(), self.columns.last()) {
             (Some(first), Some(last)) => last.left + last.frame_width + PANEL_PADX - first.panel.left(),
             _ => 0.0,
+        }
+    }
+
+    /// Reposition an already-measured geometry from `from` into `to` (e.g. a ScrollArea's inner
+    /// rect) without re-running layout or text measurement.
+    fn reposition(&mut self, from: Rect, to: Rect) {
+        let dx = to.left() - from.left();
+        let last = self.columns.len().saturating_sub(1);
+        for (index, col) in self.columns.iter_mut().enumerate() {
+            let panel_left = col.panel.left() + dx;
+            let panel_right = if index == last {
+                to.right().max(panel_left)
+            } else {
+                col.panel.right() + dx
+            };
+            col.panel = Rect::from_min_max(pos2(panel_left, to.top()), pos2(panel_right, to.bottom()));
+            col.left += dx;
+            col.value_edge += dx;
         }
     }
 }
@@ -1373,7 +1408,7 @@ pub fn detail_geometry(ui: &Ui, ctx: &TabContext, tab: &str, area: Rect) -> Deta
         // A two-channel column keeps an empty second value column, which
         // took a pixel in the Tk grid.
         let frame_width = (text_width + if column.dual { 1.0 } else { 0.0 }).max(DETAIL_COLUMN_MIN_WIDTH);
-        let panel_right = if index == last { area.right() } else { cell_left + PANEL_PADX + frame_width + PANEL_PADX };
+        let panel_right = if index == last { area.right().max(cell_left) } else { cell_left + PANEL_PADX + frame_width + PANEL_PADX };
         let panel = Rect::from_min_max(pos2(cell_left, area.top()), pos2(panel_right, area.bottom()));
         let left = cell_left + PANEL_PADX;
         columns.push(ColumnGeometry { panel, left, value_edge: left + text_width, frame_width, lines: column.lines });
@@ -1395,24 +1430,32 @@ pub fn show_detail(ui: &mut Ui, ctx: &TabContext, tab: &str, mut area: Rect, sam
         return 0.0;
     }
     let needed = vec2(geometry.needed_width(), geometry.needed_height());
-    if ctx.platform() == Platform::Z270Ddr4 && (needed.y > area.height() || needed.x > area.width()) {
-        return show_scrolled_detail(ui, ctx, tab, area, needed).inner;
+    if needed.y > area.height() + 1.0 || (ctx.platform() == Platform::Z270Ddr4 && needed.x > area.width()) {
+        return show_scrolled_detail_with_geometry(ui, ctx, tab, area, needed, geometry).inner;
     }
     paint_detail(ui, ctx, tab, area, geometry);
     needed.x
 }
 
-pub(super) fn show_scrolled_detail(
-    ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect, needed: eframe::egui::Vec2,
+fn show_scrolled_detail_with_geometry(
+    ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect, needed: eframe::egui::Vec2, mut geometry: DetailGeometry,
 ) -> eframe::egui::scroll_area::ScrollAreaOutput<f32> {
     let mut body = ui.new_child(UiBuilder::new().max_rect(area));
     body.set_clip_rect(body.clip_rect().intersect(area));
     ScrollArea::both().id_salt(("z270-detail", tab)).auto_shrink([false, false]).show(&mut body, |ui| {
         let (_, rect) = ui.allocate_space(needed.max(ui.available_size()));
-        let geometry = detail_geometry(ui, ctx, tab, rect);
+        geometry.reposition(area, rect);
         paint_detail(ui, ctx, tab, rect, geometry);
         needed.x + (area.width() - rect.width()).max(0.0)
     })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn show_scrolled_detail(
+    ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect, needed: eframe::egui::Vec2,
+) -> eframe::egui::scroll_area::ScrollAreaOutput<f32> {
+    let geometry = detail_geometry(ui, ctx, tab, area);
+    show_scrolled_detail_with_geometry(ui, ctx, tab, area, needed, geometry)
 }
 
 fn paint_detail(ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect, geometry: DetailGeometry) {

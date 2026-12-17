@@ -574,24 +574,31 @@ pub fn get_board_model() -> String {
     if value.is_empty() { "Unknown".into() } else { value }
 }
 
-// The card, in the order CPU-Z's Graphics tab reads it: what board it is, what
-// silicon is on it, then the frame buffer attached to that silicon. Names are
-// prefixed where the Processor section already owns the word.
+// The card, matching Roch GPU's Info window: board identity, silicon and unit
+// counts, stock clocks and power, frame buffer, bus interface, firmware, and driver.
 pub const GPU_ROWS: &[(&str, &str)] = &[
     ("Board Manufacturer", "board_manufacturer"),
     ("GPU Code Name", "code_name"),
     ("GPU Revision", "revision"),
+    ("Device ID", "device_id"),
     ("Cores", "cores"),
+    ("ROPs / TMUs", "rops_tmus"),
+    ("Base / Boost Clock", "clocks"),
+    ("Pixel / Texture Fill", "fill_rate"),
+    ("Default Power Limit", "tdp"),
     ("GPU Technology", "technology"),
     ("Memory Size", "memory_size"),
     ("Memory Type", "memory_type"),
     ("Memory Vendor", "memory_vendor"),
     ("Bus Width", "bus_width"),
+    ("Bandwidth", "bandwidth"),
     ("Resizable BAR", "resizable_bar"),
+    ("PCIe Link", "pcie_link"),
+    ("VBIOS Version", "vbios_version"),
+    ("PCI Bus Address", "pci_address"),
     ("Driver Version", "driver_version"),
 ];
-// Shown on LGA1700 DDR5 as well: the link the card and slot settled on, and
-// the card's own firmware, between Resizable BAR and the driver.
+// Retained for compatibility with tests checking the two fields added alongside DDR5.
 pub const DDR5_GPU_ROWS: &[(&str, &str)] = &[("PCIe Link", "pcie_link"), ("VBIOS Version", "vbios_version")];
 
 /// The installed display adapters, skipping Windows' fallback driver.
@@ -666,6 +673,7 @@ fn radeon_field(ids: &[String], field: &str) -> Option<String> {
         // spelling both this project and GPU-Z use for it.
         "cores" => card.cores.map(|cores| format!("{cores} Unified")),
         "revision" => card.text("revision_text"),
+        "device_id" => card.text("pci_device_id"),
         "vbios_version" => card.text("vbios"),
         _ => card.text(field),
     }
@@ -1019,10 +1027,37 @@ pub fn get_gpu_driver_date() -> Option<String> {
 /// The Microsoft Basic Display driver is skipped: Windows installs it before
 /// the vendor driver and it is not the card in the machine.
 pub fn get_gpu_name() -> Option<String> {
+    let adapters = real_display_adapters();
+    let ids: Vec<String> = adapters.iter().map(|adapter| adapter.str_or_empty("PNPDeviceID")).collect();
+    // Prefer the discrete adapter the remaining Graphics rows describe so a board with both an
+    // iGPU and a dGPU does not print two cards above a single card's identity block.
+    if !crate::gpu::nvidia_gpu::read_gpu(false, Some(&ids)).is_empty()
+        && let Some(name) = adapters
+            .iter()
+            .filter(|a| a.str_or_empty("PNPDeviceID").to_ascii_uppercase().contains("VEN_10DE"))
+            .map(|a| stripped(a, "Name"))
+            .find(|name| !name.is_empty())
+    {
+        return Some(name);
+    }
+    if let Some(card) = radeon_card(&ids) {
+        let needle = format!("DEV_{:04X}", card.device_id);
+        if let Some(name) = adapters
+            .iter()
+            .filter(|a| {
+                let pnp = a.str_or_empty("PNPDeviceID").to_ascii_uppercase();
+                pnp.contains("VEN_1002") && pnp.contains(&needle)
+            })
+            .map(|a| stripped(a, "Name"))
+            .find(|name| !name.is_empty())
+        {
+            return Some(name);
+        }
+    }
     let mut names: Vec<String> = Vec::new();
-    for adapter in static_class("Win32_VideoController").iter() {
+    for adapter in adapters.iter() {
         let name = stripped(adapter, "Name");
-        if !name.is_empty() && !name.contains("Basic Display") && !names.contains(&name) {
+        if !name.is_empty() && !names.contains(&name) {
             names.push(name);
         }
     }

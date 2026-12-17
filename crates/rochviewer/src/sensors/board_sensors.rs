@@ -188,20 +188,41 @@ pub const CONFIRMED_RAILS: RailMap = &[
 ///
 /// +12V and +5V sit behind the board's own dividers, so their step is the
 /// sensor LSB times the divider ratio: 6 and 2.5. Indices 9-15 read zero.
-pub const NCT668X_BOARD_RAILS: &[(&str, RailMap)] = &[(
-    "MS-7E01",
-    &[
-        ("plus12v", (0x120, 0.000125 * 6.0)),
-        ("plus5v", (0x122, 0.000125 * 2.5)),
-        ("vcore", (0x124, 0.0000625)),
-        ("vin3", (0x126, 0.0000625)),
-        ("vdd2", (0x128, 0.000125)),
-        ("cpu_sa", (0x12A, 0.0000625)),
-        ("cpu_aux", (0x12C, 0.000125)),
-        ("vin7", (0x12E, 0.0000625)),
-        ("plus3v3", (0x130, 0.0000625)),
-    ],
-)];
+pub const NCT668X_BOARD_RAILS: &[(&str, RailMap)] = &[
+    (
+        "MS-7E01",
+        &[
+            ("plus12v", (0x120, 0.000125 * 6.0)),
+            ("plus5v", (0x122, 0.000125 * 2.5)),
+            ("vcore", (0x124, 0.0000625)),
+            ("vin3", (0x126, 0.0000625)),
+            ("vdd2", (0x128, 0.000125)),
+            ("cpu_sa", (0x12A, 0.0000625)),
+            ("cpu_aux", (0x12C, 0.000125)),
+            ("vin7", (0x12E, 0.0000625)),
+            ("plus3v3", (0x130, 0.0000625)),
+        ],
+    ),
+    // MSI PRO Z790-P WIFI DDR4 (MS-7E06), NCT6687D at 0x4E, window 0x0A20.
+    // Same nine-channel voltage block as MS-7E01, with 0x0128 wired to DRAM
+    // rather than CPU VDD2 (confirmed live on this board alongside HWiNFO and
+    // Roch Monitor: +12V 12.024, +5V 5.000, Vcore 1.308, VIN3 0.778, DRAM
+    // 1.504, CPU SA 1.230, CPU AUX 1.808, VIN7 1.510, +3.3V 3.344 V).
+    (
+        "MS-7E06",
+        &[
+            ("plus12v", (0x120, 0.000125 * 6.0)),
+            ("plus5v", (0x122, 0.000125 * 2.5)),
+            ("vcore", (0x124, 0.0000625)),
+            ("vin3", (0x126, 0.0000625)),
+            ("vdimm", (0x128, 0.000125)),
+            ("cpu_sa", (0x12A, 0.0000625)),
+            ("cpu_aux", (0x12C, 0.000125)),
+            ("vin7", (0x12E, 0.0000625)),
+            ("plus3v3", (0x130, 0.0000625)),
+        ],
+    ),
+];
 
 /// The board's model code, for picking a rail map. The board name is the
 /// Intel timing module's `get_motherboard_display`, as it was in the Python,
@@ -319,18 +340,33 @@ pub const CONFIRMED_TEMPERATURES: AddressMap = &[
 /// further than T0 and T1. T1 is shown. T0 is not: 16.5 C sits well under the
 /// room it is in, the reading an empty header gives, as the MS-7E06's T0 did
 /// at 11 C with nothing attached. That board keeps the five.
-pub const NCT668X_BOARD_TEMPERATURES: &[(&str, AddressMap)] = &[(
-    "MS-7E01",
-    // CONFIRMED_TEMPERATURES plus t1.
-    &[
-        ("cpu", 0x100),
-        ("system", 0x102),
-        ("vrm", 0x104),
-        ("pch", 0x106),
-        ("socket", 0x108),
-        ("t1", 0x10C),
-    ],
-)];
+pub const NCT668X_BOARD_TEMPERATURES: &[(&str, AddressMap)] = &[
+    (
+        "MS-7E01",
+        // CONFIRMED_TEMPERATURES plus t1.
+        &[
+            ("cpu", 0x100),
+            ("system", 0x102),
+            ("vrm", 0x104),
+            ("pch", 0x106),
+            ("socket", 0x108),
+            ("t1", 0x10C),
+        ],
+    ),
+    (
+        "MS-7E06",
+        // CONFIRMED_TEMPERATURES plus t1 (reads live 31.5 C on this board;
+        // t0 at 0x10A reads 11-14 C as an empty header and stays omitted).
+        &[
+            ("cpu", 0x100),
+            ("system", 0x102),
+            ("vrm", 0x104),
+            ("pch", 0x106),
+            ("socket", 0x108),
+            ("t1", 0x10C),
+        ],
+    ),
+];
 
 // --- Board fans.
 //
@@ -348,13 +384,34 @@ pub const NCT668X_BOARD_TEMPERATURES: &[(&str, AddressMap)] = &[(
 /// key -> (row label, min RPM, max RPM). 0 is allowed: a fan the board has
 /// stopped is a reading, not a failure.
 pub const FANS: &[(&str, (&str, i64, i64))] = &[
-    ("cpu_fan", ("CPU Fan", 0, 10000)),
-    ("pump1", ("PUMP1", 0, 10000)),
-    ("system1", ("System 1", 0, 10000)),
+    ("cpu_fan", ("CPU Fan", 0, 20000)),
+    ("pump1", ("PUMP1", 0, 20000)),
+    ("system1", ("System 1", 0, 20000)),
+    ("system2", ("System 2", 0, 20000)),
+    ("system3", ("System 3", 0, 20000)),
+    ("system4", ("System 4", 0, 20000)),
+    ("system5", ("System 5", 0, 20000)),
+    ("system6", ("System 6", 0, 20000)),
 ];
 
-pub const NCT668X_BOARD_FANS: &[(&str, AddressMap)] =
-    &[("MS-7E01", &[("cpu_fan", 0x140), ("pump1", 0x142), ("system1", 0x144)])];
+pub const NCT668X_BOARD_FANS: &[(&str, AddressMap)] = &[
+    ("MS-7E01", &[("cpu_fan", 0x140), ("pump1", 0x142), ("system1", 0x144)]),
+    // All eight NCT6687D tachometer words on MS-7E06 (0x140..0x14E).
+    // Empty headers read 0 RPM and are hidden by the telemetry window until spun.
+    (
+        "MS-7E06",
+        &[
+            ("cpu_fan", 0x140),
+            ("pump1", 0x142),
+            ("system1", 0x144),
+            ("system2", 0x146),
+            ("system3", 0x148),
+            ("system4", 0x14A),
+            ("system5", 0x14C),
+            ("system6", 0x14E),
+        ],
+    ),
+];
 
 /// The fan map for this board; none where no header was confirmed.
 pub fn nct668x_fans() -> AddressMap {
@@ -390,9 +447,8 @@ pub fn read_board_fans() -> BTreeMap<&'static str, i64> {
     values
 }
 
-/// Format one fan for a row, or `None`. No thousands separator: the
-/// telemetry statistics read the first plain number in the text.
-pub fn fan_text(key: &str) -> Option<String> {
+/// One fan's RPM from the shared tick snapshot, or `None` when absent.
+pub fn fan_rpm_cached(key: &str) -> Option<i64> {
     let now = Instant::now();
     let fans = match FAN_SNAPSHOT.get() {
         Some((taken, fans)) if now.duration_since(taken) <= SNAPSHOT_TTL => fans,
@@ -402,7 +458,13 @@ pub fn fan_text(key: &str) -> Option<String> {
             fans
         }
     };
-    fans.get(key).map(|rpm| format!("{rpm} RPM"))
+    fans.get(key).copied()
+}
+
+/// Format one fan for a row, or `None`. No thousands separator: the
+/// telemetry statistics read the first plain number in the text.
+pub fn fan_text(key: &str) -> Option<String> {
+    fan_rpm_cached(key).map(|rpm| format!("{rpm} RPM"))
 }
 
 // --- Board fan duty.
@@ -422,8 +484,22 @@ pub fn fan_text(key: &str) -> Option<String> {
 // is a setting driving nothing.
 //
 // Read only, like the speeds: nothing in this project writes a duty.
-pub const NCT668X_BOARD_FAN_DUTIES: &[(&str, AddressMap)] =
-    &[("MS-7E01", &[("cpu_fan", 0x160), ("pump1", 0x161), ("system1", 0x162)])];
+pub const NCT668X_BOARD_FAN_DUTIES: &[(&str, AddressMap)] = &[
+    ("MS-7E01", &[("cpu_fan", 0x160), ("pump1", 0x161), ("system1", 0x162)]),
+    (
+        "MS-7E06",
+        &[
+            ("cpu_fan", 0x160),
+            ("pump1", 0x161),
+            ("system1", 0x162),
+            ("system2", 0x163),
+            ("system3", 0x164),
+            ("system4", 0x165),
+            ("system5", 0x166),
+            ("system6", 0x167),
+        ],
+    ),
+];
 
 pub const FAN_DUTY_FULL_SCALE: u32 = 255;
 
@@ -1633,10 +1709,25 @@ mod tests {
     // -- OtherBoardTest ----------------------------------------------------
 
     #[test]
-    fn ms_7e06_keeps_its_own_map() {
-        // Same chip, different wiring: T0 there is an unconnected header.
+    fn ms_7e06_has_its_complete_confirmed_map() {
         on_board("PRO Z790-P WIFI DDR4 (MS-7E06)");
         assert_eq!(lookup(nct668x_temperatures(), "t0"), None);
+        assert_eq!(lookup(nct668x_temperatures(), "t1"), Some(0x10C));
+        assert_eq!(lookup(nct668x_rails(), "plus12v"), Some((0x120, 0.000125 * 6.0)));
+        assert_eq!(lookup(nct668x_rails(), "vdimm"), Some((0x128, 0.000125)));
+        assert_eq!(lookup(nct668x_rails(), "vdd2"), None);
+        assert_eq!(lookup(nct668x_rails(), "vin3"), Some((0x126, 0.0000625)));
+        assert_eq!(lookup(nct668x_rails(), "vin7"), Some((0x12E, 0.0000625)));
+        assert_eq!(lookup(nct668x_rails(), "plus3v3"), Some((0x130, 0.0000625)));
+        assert_eq!(nct668x_fans().len(), 8);
+        assert_eq!(nct668x_fan_duties().len(), 8);
+    }
+
+    #[test]
+    fn an_unmapped_msi_board_keeps_the_conservative_fallback() {
+        on_board("MAG Z790 TOMAHAWK WIFI (MS-7D91)");
+        assert_eq!(lookup(nct668x_temperatures(), "t0"), None);
+        assert_eq!(lookup(nct668x_temperatures(), "t1"), None);
         assert_eq!(lookup(nct668x_rails(), "plus12v"), None);
         assert!(nct668x_fans().is_empty());
         assert!(nct668x_fan_duties().is_empty());

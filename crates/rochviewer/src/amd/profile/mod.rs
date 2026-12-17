@@ -2043,21 +2043,19 @@ impl GraphicsCard {
             GraphicsCard::Radeon(card) => match key {
                 "rops_tmus" => crate::gpu::radeon::rops_tmus_text(Some(card.as_ref())),
                 "cores" => card.cores.map(|cores| format!("{cores} Unified")),
+                "device_id" => card.text("pci_device_id"),
                 _ => card.text(key),
             },
             GraphicsCard::Nvidia(card) => {
                 // The rows are keyed the way the Radeon reader names its
-                // fields; the NVIDIA reader spells three of them its own way.
-                // There is no "rops_tmus": no entry point reports either
-                // count on this driver, so that row stays a dash.
+                // fields; the NVIDIA reader spells two of them its own way.
                 let key = match key {
                     "revision_text" => "revision",
                     "vbios" => "vbios_version",
                     other => other,
                 };
                 let value = card.get(key).filter(|value| !value.is_empty())?;
-                // Written the way this tab writes a Radeon's shader count.
-                Some(if key == "cores" { format!("{value} Unified") } else { value.clone() })
+                Some(value.clone())
             }
         }
     }
@@ -3284,9 +3282,10 @@ pub const SYSTEM_INFO_SECTIONS: &[(&str, &str, &[&str])] = &[
         "Graphics",
         "Right",
         &[
-            "GPU", "Board Manufacturer", "GPU Code Name", "GPU Revision", "GPU Technology", "Cores",
-            "ROPs / TMUs", "Memory Size", "Memory Type", "Memory Vendor", "Bus Width", "Resizable BAR",
-            "PCIe Link", "VBIOS", "Driver Version", "Driver Date",
+            "GPU", "Board Manufacturer", "GPU Code Name", "GPU Revision", "Device ID", "GPU Technology", "Cores",
+            "ROPs / TMUs", "Base / Boost Clock", "Pixel / Texture Fill", "Default Power Limit", "Memory Size",
+            "Memory Type", "Memory Vendor", "Bus Width", "Bandwidth", "Resizable BAR", "PCIe Link", "VBIOS",
+            "PCI Bus Address", "Driver Version", "Driver Date",
         ],
     ),
 ];
@@ -3405,15 +3404,20 @@ pub fn build_timings_with(runtime: &Arc<Am5Runtime>) -> Vec<Row> {
         info("Board Manufacturer", lazy(gpu_value("board_manufacturer"))),
         info("GPU Code Name", lazy(gpu_value("code_name"))),
         info("GPU Revision", lazy(gpu_value("revision_text"))),
+        info("Device ID", lazy(gpu_value("device_id"))),
         info("GPU Technology", lazy(gpu_value("technology"))),
         info("Cores", lazy(gpu_value("cores"))),
         info("ROPs / TMUs", lazy(gpu_value("rops_tmus"))),
+        info("Base / Boost Clock", lazy(gpu_value("clocks"))),
+        info("Pixel / Texture Fill", lazy(gpu_value("fill_rate"))),
+        info("Default Power Limit", lazy(gpu_value("tdp"))),
         info("Memory Size", lazy(gpu_value("memory_size"))),
         info("Memory Type", lazy(gpu_value("memory_type"))),
         // Blank, and expected to stay blank: see radeon_gpu on why the memory
         // vendor is not reachable from anything this tool can read.
         info("Memory Vendor", lazy(gpu_value("memory_vendor"))),
         info("Bus Width", lazy(gpu_value("bus_width"))),
+        info("Bandwidth", lazy(gpu_value("bandwidth"))),
         // Read from the card's Resizable BAR capability, which reports the
         // size the BAR is programmed to. Nothing is written: the usual way to
         // size a BAR is to write all ones and read back the mask.
@@ -3422,6 +3426,7 @@ pub fn build_timings_with(runtime: &Arc<Am5Runtime>) -> Vec<Row> {
         // Radeon is the link inside the card's PCIe switch.
         info("PCIe Link", lazy(gpu_value("pcie_link"))),
         info("VBIOS", lazy(gpu_value("vbios"))),
+        info("PCI Bus Address", lazy(gpu_value("pci_address"))),
         info("Driver Version", lazy(gpu_value("driver_version"))),
         info("Driver Date", lazy(gpu_value("driver_date"))),
     ];

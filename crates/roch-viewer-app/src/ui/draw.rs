@@ -27,7 +27,7 @@ pub const PANEL_COLUMN_SPACING: f32 = 25.0 - 2.0 * PANEL_PADX;
 /// against the next. Shorter entries in the same column get more, which is
 /// what a shared column means.
 pub const COLUMN_GAP: f32 = 25.0;
-pub const TRAINING_COLUMN_GAP: f32 = 25.0;
+pub const TRAINING_COLUMN_GAP: f32 = 14.0;
 /// One consistent gutter between whole table columns on every tab.
 pub const DETAIL_COLUMN_GAP: f32 = 25.0;
 

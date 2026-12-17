@@ -7,6 +7,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:opengl32.dll");
+        println!("cargo:rustc-link-lib=delayimp");
+    }
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let file_version = format!("{version}.0");
     let mut parts = [0u64; 4];

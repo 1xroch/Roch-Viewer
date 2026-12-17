@@ -199,6 +199,22 @@ fn thread_source() -> Option<Arc<dyn WmiSource>> {
     THREAD_SOURCE.with(|slot| slot.borrow().clone())
 }
 
+/// Fast CPUID + raw SMBIOS metadata for early platform classification on Windows without starting
+/// WMI COM. Disabled in unit tests or whenever a thread-local WMI test double is installed.
+pub fn fast_platform_metadata() -> Option<(String, String, Vec<i64>, String)> {
+    if cfg!(test) || thread_source().is_some() {
+        return None;
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        return smbios::windows::fast_platform_metadata();
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        None
+    }
+}
+
 /// Every instance of `class_name`, queried now.
 pub fn query(class_name: &str) -> Result<Vec<WmiObject>, String> {
     if let Some(source) = thread_source() {
@@ -305,6 +321,7 @@ mod real {
             let (sender, receiver) = mpsc::channel::<(String, Reply)>();
             std::thread::Builder::new()
                 .name("wmi".into())
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     let mut connection: Option<WMIConnection> = None;
                     for (class_name, reply) in receiver {

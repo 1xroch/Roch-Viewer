@@ -168,6 +168,81 @@ fn utility_buttons_align_with_the_tab_strip() {
     assert_eq!(chrome.tabview.top() + 11.0, 45.0);
 }
 
+#[test]
+fn tab_strip_stays_clear_of_tools_on_compact_and_minimum_widths() {
+    let tabs: Vec<String> =
+        ["Summary", "System Info", "SPD", "Timings", "Training", "IMC", "RTL", "Voltages"].iter().map(|s| s.to_string()).collect();
+    with_ui(|ui| {
+        for width in [super::app::MIN_WINDOW_WIDTH, 600.0, 640.0, 700.0, 775.0] {
+            let chrome = Chrome::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 750.0)), false);
+            let available = (chrome.tabview.right() - 4.0) - (chrome.page.left() + 1.0);
+            let layout = super::app::tab_strip_layout(ui.painter(), &tabs, available);
+            let total = super::app::strip_total_width(ui.painter(), &tabs, layout);
+            assert!(
+                total <= available + 0.5,
+                "width={width}: tab strip needs {total}px but only {available}px is available ({layout:?})"
+            );
+            if width >= 600.0 {
+                assert_eq!(layout.font_size, theme::TAB_FONT_SIZE, "width={width} should keep full tab font size");
+            }
+        }
+    });
+}
+
+#[test]
+fn summary_fits_its_compact_width_on_every_platform() {
+    for platform in [Platform::Lga1700Ddr4, Platform::Lga1700Ddr5, Platform::Lga1851, Platform::Am5] {
+        let rows = std::thread::spawn(move || {
+            if platform == Platform::Am5 { rochviewer::amd::profile::build_timings() } else { intel_table(platform) }
+        })
+        .join()
+        .unwrap();
+        let backend = backend(platform, rows);
+        let values = values_for(&backend);
+        let palette = Palette::new(true);
+        let labels = BTreeMap::new();
+        let ctx = TabContext { backend: &backend, values: &values, palette: &palette, selected: None, socket: None, channel_labels: &labels };
+        let plan = summary::summary_plan(&backend.rows, platform);
+        let (width, height) = window_size_for_tab(platform, "Summary", None);
+        let chrome = Chrome::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height)), false);
+        let area = chrome.content("Summary");
+        with_ui(|ui| {
+            let needed = summary::needed_size(ui, &ctx, &plan);
+            assert!(
+                needed.x <= area.width(),
+                "{platform:?}: Summary needs {}px across but window {width}px leaves {}px",
+                needed.x,
+                area.width()
+            );
+            // The stub driver lights up every optional LGA1851 rail at once;
+            // on the other platforms even the full stub table fits vertically.
+            if platform != Platform::Lga1851 {
+                assert!(
+                    needed.y <= area.height(),
+                    "{platform:?}: Summary needs {}px tall but window {height}px leaves {}px",
+                    needed.y,
+                    area.height()
+                );
+            }
+            for tab in ["Training", "RTL", "Voltages"] {
+                if !tab_names_for(&backend.rows).iter().any(|t| t == tab) {
+                    continue;
+                }
+                let (tw, th) = window_size_for_tab(platform, tab, None);
+                let tchrome = Chrome::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(tw, th)), false);
+                let tarea = tchrome.content(tab);
+                let tgeom = detail_geometry(ui, &ctx, tab, tarea);
+                assert!(
+                    tgeom.needed_width() <= tarea.width(),
+                    "{platform:?}: {tab} needs {}px across but window {tw}px leaves {}px",
+                    tgeom.needed_width(),
+                    tarea.width()
+                );
+            }
+        });
+    }
+}
+
 // --- test_window_fit.py (the parts that are not Tk source inspection)
 
 #[test]

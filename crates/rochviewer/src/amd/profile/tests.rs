@@ -366,11 +366,12 @@ fn system_info_rows_follow_the_requested_order() {
             "BCLK", "MCLK", "FCLK", "UCLK", "DRAM Frequency", "UCLK:MCLK",
             "DRAM Ratio",
             "Temp Limit", "PPT Limit", "TDC Limit", "EDC Limit", "Scalar",
-            "GPU", "Board Manufacturer", "GPU Code Name", "GPU Revision",
-            "GPU Technology", "Cores", "ROPs / TMUs",
+            "GPU", "Board Manufacturer", "GPU Code Name", "GPU Revision", "Device ID",
+            "GPU Technology", "Cores", "ROPs / TMUs", "Base / Boost Clock",
+            "Pixel / Texture Fill", "Default Power Limit",
             "Memory Size", "Memory Type", "Memory Vendor",
-            "Bus Width", "Resizable BAR", "PCIe Link", "VBIOS",
-            "Driver Version", "Driver Date",
+            "Bus Width", "Bandwidth", "Resizable BAR", "PCIe Link", "VBIOS",
+            "PCI Bus Address", "Driver Version", "Driver Date",
         ]
     );
 }

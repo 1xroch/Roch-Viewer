@@ -493,8 +493,9 @@ struct TickResult {
     failure: Option<String>,
 }
 
-struct TickRequest {
-    need_modules: bool,
+enum TickRequest {
+    Poll { need_modules: bool },
+    SetPaused(bool),
 }
 
 fn sample_fast_rows(fast_rows: &[(StatKey, SensorRead)], out: &mut Vec<(StatKey, f64)>) {
@@ -524,9 +525,10 @@ fn worker(
     let fast_interval = Duration::from_millis(FAST_SAMPLE_MS);
     let mut pending_fast: Vec<(StatKey, f64)> = Vec::new();
     let mut next_fast = Instant::now() + fast_interval;
+    let mut paused = false;
 
     loop {
-        let request = if fast_rows.is_empty() {
+        let request = if paused || fast_rows.is_empty() {
             match requests.recv() {
                 Ok(request) => request,
                 Err(_) => break,
@@ -543,6 +545,16 @@ fn worker(
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         };
+        let need_modules = match request {
+            TickRequest::SetPaused(p) => {
+                paused = p;
+                if !paused {
+                    next_fast = Instant::now() + fast_interval;
+                }
+                continue;
+            }
+            TickRequest::Poll { need_modules } => need_modules,
+        };
 
         let mut result = TickResult {
             fast_samples: std::mem::take(&mut pending_fast),
@@ -551,7 +563,7 @@ fn worker(
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let readings = read_sensors(&groups);
             let entries = read_telemetry();
-            let modules = if !entries.is_empty() && request.need_modules { read_modules() } else { Vec::new() };
+            let modules = if !entries.is_empty() && need_modules { read_modules() } else { Vec::new() };
             (readings, entries, modules)
         }));
         match read {
@@ -646,6 +658,7 @@ pub struct DimmTelemetryWindow {
     fast_keys: HashSet<StatKey>,
     requests: Option<Sender<TickRequest>>,
     results: Arc<Mutex<Option<TickResult>>>,
+    minimized: bool,
 }
 
 fn empty_cells(counter: bool) -> [String; 4] {
@@ -714,6 +727,7 @@ impl DimmTelemetryWindow {
             fast_keys,
             requests: None,
             results: Arc::new(Mutex::new(None)),
+            minimized: false,
         }
     }
 
@@ -894,9 +908,12 @@ impl DimmTelemetryWindow {
         let results = self.results.clone();
         let ctx = ctx.clone();
         let viewport = ctx.viewport_id();
-        let spawned = std::thread::Builder::new().name("telemetry-reader".into()).spawn(move || {
-            worker(groups, fast_rows, read_telemetry, read_modules, receiver, results, move || ctx.request_repaint_of(viewport))
-        });
+        let spawned = std::thread::Builder::new()
+            .name("telemetry-reader".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                worker(groups, fast_rows, read_telemetry, read_modules, receiver, results, move || ctx.request_repaint_of(viewport))
+            });
         if let Err(error) = spawned {
             self.report_failure(&error.to_string());
         }
@@ -905,14 +922,27 @@ impl DimmTelemetryWindow {
     /// Run the clock: apply a finished tick, start the next. Called every frame.
     fn run(&mut self, ctx: &egui::Context) {
         self.start_worker(ctx);
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        if minimized != self.minimized {
+            self.minimized = minimized;
+            if let Some(requests) = &self.requests {
+                let _ = requests.send(TickRequest::SetPaused(minimized));
+            }
+            if !minimized {
+                self.next_poll = Instant::now();
+            }
+        }
         if let Some(result) = self.results.lock().ok().and_then(|mut r| r.take()) {
             self.apply_tick(result);
+        }
+        if minimized {
+            return;
         }
         let now = Instant::now();
         if now >= self.next_poll {
             match self.poll_state.poll() {
                 PollStep::StartReader => {
-                    let request = TickRequest { need_modules: !self.panels_built };
+                    let request = TickRequest::Poll { need_modules: !self.panels_built };
                     if self.requests.as_ref().is_none_or(|r| r.send(request).is_err()) {
                         self.poll_state.finished();
                     }
@@ -1964,7 +1994,7 @@ mod tests {
         let mut window = DimmTelemetryWindow::new(Palette::new(false), read, Arc::new(Vec::new), false, Vec::new(), HashSet::new());
         let ctx = egui::Context::default();
         window.start_worker(&ctx);
-        window.requests.as_ref().unwrap().send(TickRequest { need_modules: true }).unwrap();
+        window.requests.as_ref().unwrap().send(TickRequest::Poll { need_modules: true }).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
         let results = window.results.clone();

@@ -7742,7 +7742,7 @@ fn graphics_summary<'a>(names: impl Iterator<Item = &'a str>, integrated: Option
 
 fn graphics_rows(adapters: Vec<NvidiaAdapter>) -> Vec<Row> {
     if adapters.is_empty() {
-        return identity::GPU_ROWS.iter().chain(identity::DDR5_GPU_ROWS)
+        return identity::GPU_ROWS.iter()
             .map(|&(name, field)| {
                 Row::new(format!("Graphics {name}"), "Graphics", "System Info", "Right")
                     .with_display_name(name)
@@ -7770,16 +7770,22 @@ fn graphics_rows(adapters: Vec<NvidiaAdapter>) -> Vec<Row> {
             ("Model", "name"),
             ("Board Manufacturer", "board_manufacturer"),
             ("PCI Address", "pci_address"),
+            ("Device ID", "device_id"),
             ("GPU Code Name", "code_name"),
             ("Architecture", "architecture"),
             ("GPU Revision", "revision"),
             ("GPU Technology", "technology"),
             ("CUDA Cores", "cores"),
+            ("ROPs / TMUs", "rops_tmus"),
+            ("Base / Boost Clock", "clocks"),
+            ("Pixel / Texture Fill", "fill_rate"),
+            ("Default Power Limit", "tdp"),
             ("Memory Size", "memory_size"),
             ("Usable VRAM", "usable_vram"),
             ("Memory Type", "memory_type"),
             ("Memory Vendor", "memory_vendor"),
             ("Bus Width", "bus_width"),
+            ("Bandwidth", "bandwidth"),
             ("VBIOS Version", "vbios_version"),
             ("BAR1 Aperture", "bar1_aperture"),
             ("Resizable BAR", "resizable_bar"),

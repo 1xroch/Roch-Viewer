@@ -429,10 +429,10 @@ pub fn spd_tab_fields(platform: Platform) -> (SpdFieldList, SpdFieldList) {
 /// The SPD modules Advanced lists, read once off the UI thread.
 #[derive(Default)]
 pub struct SpdState {
-    pub modules: Vec<SpdRecord>,
+    pub modules: Arc<Vec<SpdRecord>>,
     /// The system-wide values moved from System Info to the SPD page
     /// (`system_channels`, `system_capacity`).
-    pub system_values: HashMap<String, String>,
+    pub system_values: Arc<HashMap<String, String>>,
     loading: bool,
     loaded: bool,
 }
@@ -447,7 +447,12 @@ impl SpdSource {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn with(modules: Vec<SpdRecord>, system_values: HashMap<String, String>) -> Self {
         SpdSource {
-            inner: Arc::new(Mutex::new(SpdState { modules, system_values, loading: false, loaded: true })),
+            inner: Arc::new(Mutex::new(SpdState {
+                modules: Arc::new(modules),
+                system_values: Arc::new(system_values),
+                loading: false,
+                loaded: true,
+            })),
         }
     }
 
@@ -461,10 +466,16 @@ impl SpdSource {
         (state.loading, state.loaded)
     }
 
+    /// Shared handles to the loaded modules and system values (zero heap clones).
+    pub fn snapshot_arc(&self) -> (bool, bool, Arc<Vec<SpdRecord>>, Arc<HashMap<String, String>>) {
+        let state = self.state();
+        (state.loading, state.loaded, Arc::clone(&state.modules), Arc::clone(&state.system_values))
+    }
+
     /// The modules the read found, and the system-wide values it resolved.
     pub fn snapshot(&self) -> (Vec<SpdRecord>, HashMap<String, String>) {
         let state = self.state();
-        (state.modules.clone(), state.system_values.clone())
+        (state.modules.as_ref().clone(), state.system_values.as_ref().clone())
     }
 
     /// Read SPD once off the UI thread, if it has not been. The SPD tab and
@@ -500,8 +511,8 @@ impl SpdSource {
             };
             {
                 let mut state = source.state();
-                state.modules = modules;
-                state.system_values = system_values;
+                state.modules = Arc::new(modules);
+                state.system_values = Arc::new(system_values);
                 state.loading = false;
                 state.loaded = true;
             }
@@ -843,6 +854,21 @@ struct Popout<T> {
     /// reopened one is looked up again.
     #[cfg(windows)]
     hwnd: Arc<Mutex<Option<isize>>>,
+    /// Last theme mode pushed to winit via `ViewportCommand::SetTheme`.
+    #[cfg(windows)]
+    theme_sent: Arc<Mutex<Option<bool>>>,
+    /// True once the title bar has been verified after the window became visible.
+    #[cfg(windows)]
+    shown_synced: Arc<std::sync::atomic::AtomicBool>,
+    /// Last opacity value pushed to this window so idle frames skip Win32 calls.
+    #[cfg(windows)]
+    applied_opacity: Arc<std::sync::atomic::AtomicU16>,
+    /// Last dark mode verified by `sync_title_bar` after becoming visible.
+    #[cfg(windows)]
+    synced_dark: Arc<Mutex<Option<bool>>>,
+    /// Last outer rect and time we queried `window_tools::position`.
+    #[cfg(windows)]
+    last_pos_check: Arc<Mutex<(Option<egui::Rect>, Option<Instant>)>>,
     /// Off Windows, whether this window has been shown long enough for its
     /// compositor to have decided it floats.
     #[cfg(not(windows))]
@@ -910,11 +936,11 @@ pub fn own_window_titled(title: &str) -> Option<windows::Win32::Foundation::HWND
 #[cfg(windows)]
 pub fn own_window(title: &str, visible_only: bool) -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, InternalGetWindowText, IsWindowVisible};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, InternalGetWindowText, IsWindowVisible};
     use windows::core::BOOL;
 
     struct Search {
-        pid: u32,
         title: Vec<u16>,
         visible_only: bool,
         found: Option<HWND>,
@@ -922,16 +948,11 @@ pub fn own_window(title: &str, visible_only: bool) -> Option<windows::Win32::Fou
     unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
         // SAFETY: lparam is the &mut Search passed below, alive for the call.
         let search = unsafe { &mut *(lparam.0 as *mut Search) };
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != search.pid || (search.visible_only && !unsafe { IsWindowVisible(hwnd) }.as_bool()) {
+        if search.visible_only && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
             return BOOL(1);
         }
         let mut buffer = [0u16; 256];
-        // InternalGetWindowText reads the title without sending WM_GETTEXT:
-        // GetWindowTextW messages each window, and one owned by a thread of
-        // ours that is not pumping messages (WMI's, the reader's) kept the
-        // first frame waiting a tenth of a second.
+        // InternalGetWindowText reads the title without sending WM_GETTEXT.
         let length = unsafe { InternalGetWindowText(hwnd, &mut buffer) }.max(0) as usize;
         if buffer[..length] == search.title[..] {
             search.found = Some(hwnd);
@@ -939,9 +960,10 @@ pub fn own_window(title: &str, visible_only: bool) -> Option<windows::Win32::Fou
         }
         BOOL(1)
     }
-    let mut search = Search { pid: std::process::id(), title: title.encode_utf16().collect(), visible_only, found: None };
-    // SAFETY: the callback only touches `search` for the length of the call.
-    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+    let mut search = Search { title: title.encode_utf16().collect(), visible_only, found: None };
+    // SAFETY: walks only windows belonging to the calling UI thread, avoiding
+    // desktop-wide `EnumWindows` overhead.
+    let _ = unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(visit), LPARAM(&mut search as *mut Search as isize)) };
     search.found
 }
 
@@ -1037,15 +1059,38 @@ pub fn title_bar_dark(hwnd: windows::Win32::Foundation::HWND) -> Option<bool> {
 
 /// Give a native title bar the app's mode, as customtkinter did with
 /// DWMWA_USE_IMMERSIVE_DARK_MODE. True when it had to be changed.
+///
+/// When a visible Windows 11 window changes between dark and light frames,
+/// DWM updates the caption button glyphs immediately but can leave the
+/// caption backdrop painted in the previous mode (e.g. black bar with black
+/// buttons on a Light pop-out). Nudging `DWMWA_CAPTION_COLOR` back to
+/// `DWMWA_COLOR_DEFAULT` and invalidating the non-client frame forces DWM
+/// to recompose the caption bar cleanly without sending synchronous focus
+/// messages.
 #[cfg(windows)]
 pub fn sync_title_bar(hwnd: windows::Win32::Foundation::HWND, dark: bool) -> bool {
-    use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
+    use windows::Win32::Graphics::Gdi::{RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     if title_bar_dark(hwnd) == Some(dark) {
         return false;
     }
     let value: i32 = dark.into();
     // SAFETY: a 4-byte BOOL, as the attribute takes; a stale handle fails.
-    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &value as *const i32 as *const _, 4) }.is_ok()
+    let changed = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &value as *const i32 as *const _, 4) }.is_ok();
+    if changed && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        let nudge: u32 = if dark { 0x0020_2020 } else { 0x00FF_FFFF };
+        let default = DWMWA_COLOR_DEFAULT;
+        // SAFETY: 4-byte COLORREF attributes and async frame invalidation on our own HWND.
+        unsafe {
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &nudge as *const u32 as *const _, 4);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &default as *const u32 as *const _, 4);
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_FRAME | RDW_INVALIDATE);
+        }
+    }
+    changed
 }
 
 impl<T: PopoutWindow> Popout<T> {
@@ -1056,6 +1101,16 @@ impl<T: PopoutWindow> Popout<T> {
             window: Arc::new(Mutex::new(window)),
             #[cfg(windows)]
             hwnd: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            theme_sent: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            shown_synced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(windows)]
+            applied_opacity: Arc::new(std::sync::atomic::AtomicU16::new(u16::MAX)),
+            #[cfg(windows)]
+            synced_dark: Arc::new(Mutex::new(None)),
+            #[cfg(windows)]
+            last_pos_check: Arc::new(Mutex::new((None, None))),
             #[cfg(not(windows))]
             mapped: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             opened: Arc::new(Mutex::new(None)),
@@ -1112,6 +1167,16 @@ impl<T: PopoutWindow> Popout<T> {
         let window = self.window.clone();
         #[cfg(windows)]
         let hwnd = self.hwnd.clone();
+        #[cfg(windows)]
+        let theme_sent = self.theme_sent.clone();
+        #[cfg(windows)]
+        let shown_synced = self.shown_synced.clone();
+        #[cfg(windows)]
+        let applied_opacity = self.applied_opacity.clone();
+        #[cfg(windows)]
+        let synced_dark = self.synced_dark.clone();
+        #[cfg(windows)]
+        let last_pos_check = self.last_pos_check.clone();
         let opened = self.opened.clone();
         let name = self.name.clone();
         #[cfg(windows)]
@@ -1153,28 +1218,57 @@ impl<T: PopoutWindow> Popout<T> {
             }
             #[cfg(windows)]
             {
-            // The native frame follows the app's mode, as customtkinter
-            // darkened (or lightened) the pop-outs' title bars by setting
-            // DWMWA_USE_IMMERSIVE_DARK_MODE. winit's SetTheme did not reach
-            // the caption, and Windows puts the system's dark caption back
-            // when the window is first shown, so it is checked every frame
-            // and set again whenever it has drifted.
+            // Keep both winit's theme (SetWindowTheme / WCA_USEDARKMODECOLORS)
+            // and DWM's DWMWA_USE_IMMERSIVE_DARK_MODE in lockstep with the app's
+            // palette. Look up the HWND including hidden windows (`false`) so
+            // frame 1 updates the title bar BEFORE eframe shows the window —
+            // otherwise a Light pop-out opens with Windows' dark caption and
+            // flipping DWM after ShowWindow leaves a black bar behind light
+            // (black) caption glyphs.
+            {
+                let mut sent = theme_sent.lock().unwrap_or_else(|e| e.into_inner());
+                if *sent != Some(palette.dark) {
+                    let theme = if palette.dark { egui::SystemTheme::Dark } else { egui::SystemTheme::Light };
+                    ui.ctx().send_viewport_cmd(ViewportCommand::SetTheme(theme));
+                    *sent = Some(palette.dark);
+                }
+            }
             let mut found = hwnd.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = *found
+                && !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(windows::Win32::Foundation::HWND(h as *mut _))) }.as_bool()
+            {
+                *found = None;
+                shown_synced.store(false, std::sync::atomic::Ordering::Relaxed);
+                applied_opacity.store(u16::MAX, std::sync::atomic::Ordering::Relaxed);
+                *synced_dark.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             if found.is_none() {
-                *found = own_window_titled(&title).map(|h| h.0 as isize);
+                *found = own_window(&title, false).map(|h| h.0 as isize);
                 if let Some(h) = *found
                     && capped_width
                 {
                     cap_maximized_width(windows::Win32::Foundation::HWND(h as *mut _));
                 }
             }
-            if let Some(h) = *found
-                && sync_title_bar(windows::Win32::Foundation::HWND(h as *mut _), palette.dark)
-            {
-                // Look again shortly: the first show can undo it once more.
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
-            }
             if let Some(h) = *found {
+                let raw_hwnd = windows::Win32::Foundation::HWND(h as *mut _);
+                let dark_already_synced = shown_synced.load(std::sync::atomic::Ordering::Relaxed)
+                    && *synced_dark.lock().unwrap_or_else(|e| e.into_inner()) == Some(palette.dark);
+                if !dark_already_synced {
+                    let visible = unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(raw_hwnd) }.as_bool();
+                    if sync_title_bar(raw_hwnd, palette.dark) {
+                        // Look again shortly: winit's SetTheme / first ShowWindow can touch the frame once more.
+                        *synced_dark.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        ui.ctx().request_repaint_after(Duration::from_millis(60));
+                    } else if !visible {
+                        // Re-verify once right after eframe shows the window.
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    } else if !shown_synced.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        ui.ctx().request_repaint_after(Duration::from_millis(80));
+                    } else {
+                        *synced_dark.lock().unwrap_or_else(|e| e.into_inner()) = Some(palette.dark);
+                    }
+                }
                 let native = window_tools::hwnd(h);
                 let mut restore = restore_to.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(at) = *restore
@@ -1186,10 +1280,24 @@ impl<T: PopoutWindow> Popout<T> {
                     }
                 }
                 drop(restore);
-                window_tools::apply_opacity(native, window_tools::target_opacity());
-                if let Some(at) = window_tools::position(native) {
-                    *position.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                let target_alpha = window_tools::target_opacity();
+                if applied_opacity.load(std::sync::atomic::Ordering::Relaxed) != target_alpha as u16 {
+                    window_tools::apply_opacity(native, target_alpha);
+                    applied_opacity.store(target_alpha as u16, std::sync::atomic::Ordering::Relaxed);
                 }
+                let outer = ui.ctx().input(|i| i.viewport().outer_rect);
+                let mut check = last_pos_check.lock().unwrap_or_else(|e| e.into_inner());
+                let moved = outer != check.0;
+                let due = check.1.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                if moved || due {
+                    *check = (outer, Some(Instant::now()));
+                    drop(check);
+                    if let Some(at) = window_tools::position(native) {
+                        *position.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
+                    }
+                }
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(40));
             }
             drop(found);
             }
@@ -1224,6 +1332,7 @@ pub struct Popouts {
     remembered: HashMap<&'static str, (i32, i32)>,
     capture: Arc<Mutex<Option<Capture>>>,
     auto_open_at: Option<Instant>,
+    pending_select_tab: Option<String>,
 }
 
 impl Default for Popouts {
@@ -1238,6 +1347,7 @@ impl Default for Popouts {
             remembered: HashMap::new(),
             capture: Arc::new(Mutex::new(None)),
             auto_open_at: None,
+            pending_select_tab: None,
         }
     }
 }
@@ -1343,17 +1453,28 @@ impl Popouts {
             existing.focus(ctx);
             return;
         }
+        let tab_defaults = shared
+            .tab_names
+            .iter()
+            .map(|tab| (tab.clone(), super::app::window_size_for_tab(shared.backend.platform, tab, None)))
+            .collect();
         let window = SettingsWindow::new(
             *shared.palette,
             shared.prefs.clone(),
             shared.prefs_revision.clone(),
             shared.settings.get_bool("telemetry_auto_open"),
             Arc::new(summary_context(shared.backend)),
+            tab_defaults,
         );
         let position = position_beside(ctx, Side::Right, settings_window::WINDOW_WIDTH, settings_window::WINDOW_HEIGHT);
         let builder = with_level(settings_window::viewport_builder(position), shared.on_top());
         self.settings = Some(Popout::new("settings", builder, window).restoring(shared.saved_position("settings"), ctx.zoom_factor()));
         ctx.request_repaint();
+    }
+
+    /// The tab Settings asked the main window to show, if any.
+    pub fn take_select_tab(&mut self) -> Option<String> {
+        self.pending_select_tab.take()
     }
 
     /// Give every open window the always-on-top setting.
@@ -1419,10 +1540,10 @@ impl Popouts {
         );
     }
 
-    fn save_capture(&mut self, capture: Capture) {
+    fn save_capture(&mut self, capture: Capture, folder: &std::path::Path) {
         let (width, height, pixels) = screenshot::image_bgra(&capture.image, capture.crop);
         let name = screenshot::screenshot_filename(&capture.tab, screenshot::LocalTime::now());
-        let path = match screenshot::save_png(&screenshot::default_folder(), &name, width, height, &pixels) {
+        let path = match screenshot::save_png(folder, &name, width, height, &pixels) {
             Ok(path) => path,
             Err(error) => {
                 eprintln!("Screenshot failed: {error}");
@@ -1456,7 +1577,8 @@ impl Popouts {
     pub fn show(&mut self, ctx: &egui::Context, shared: &mut Shared) {
         let capture = self.capture.lock().ok().and_then(|mut c| c.take());
         if let Some(capture) = capture {
-            self.save_capture(capture);
+            let folder = screenshot::save_folder(&shared.prefs().screenshot_dir);
+            self.save_capture(capture, &folder);
         }
         if let Some(at) = self.auto_open_at {
             if Instant::now() >= at {
@@ -1502,6 +1624,9 @@ impl Popouts {
                 // Nothing saved means nothing to put back: a window open now
                 // records its place again only once moved.
                 self.remembered.clear();
+            }
+            if let Some(tab) = requests.select_tab {
+                self.pending_select_tab = Some(tab);
             }
         }
         if self.settings.as_ref().is_some_and(|p| !p.is_open()) {
@@ -1621,6 +1746,20 @@ mod tests {
         }
         // SAFETY: the window made above, on this thread.
         let _ = unsafe { DestroyWindow(hwnd) };
+
+        // A newly created pop-out is still hidden on frame 1 (before eframe shows it); `own_window(..., false)`
+        // must find it so the light/dark title bar is applied before ShowWindow.
+        let hidden_title = "RochViewer hidden title bar test";
+        // SAFETY: a plain hidden STATIC window, destroyed below.
+        let hidden = unsafe {
+            CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), w!("RochViewer hidden title bar test"), WS_OVERLAPPEDWINDOW, -3000, -3000, 200, 100, None, None, None, None)
+        }
+        .expect("a hidden test window");
+        assert_eq!(own_window_titled(hidden_title), None, "visible-only skips a not-yet-shown pop-out");
+        assert_eq!(own_window(hidden_title, false), Some(hidden));
+        sync_title_bar(hidden, false);
+        assert_eq!(title_bar_dark(hidden), Some(false));
+        let _ = unsafe { DestroyWindow(hidden) };
     }
 
     #[cfg(windows)]

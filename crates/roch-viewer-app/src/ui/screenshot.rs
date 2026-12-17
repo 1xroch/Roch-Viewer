@@ -137,6 +137,106 @@ pub fn default_folder() -> PathBuf {
     pictures_folder().join(FOLDER_NAME)
 }
 
+/// Where screenshots are saved: the user's chosen directory when set, otherwise
+/// [`default_folder`].
+pub fn save_folder(custom_dir: &str) -> PathBuf {
+    let trimmed = custom_dir.trim();
+    if trimmed.is_empty() { default_folder() } else { PathBuf::from(trimmed) }
+}
+
+/// Ask the desktop for a folder, starting at `initial` when it exists.
+/// Returns `None` if the user cancels or no folder dialog is available.
+#[cfg(windows)]
+pub fn pick_folder(initial: &Path) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, IShellItem,
+        SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+    use windows::core::{HSTRING, w};
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: matches a successful CoInitializeEx on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    // SAFETY: standard COM apartment lifecycle for a modal IFileOpenDialog on
+    // its own worker thread; every returned COM pointer and shell string is
+    // released before returning.
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let _guard = ComGuard(initialized);
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        let _ = dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        let _ = dialog.SetTitle(w!("Choose screenshot folder"));
+        if initial.is_dir() {
+            let folder_str = HSTRING::from(initial.as_os_str());
+            if let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&folder_str, None) {
+                let _ = dialog.SetFolder(&item);
+            }
+        }
+        if dialog.Show(None).is_err() {
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let text = raw.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(raw.0 as *const _));
+        (!text.is_empty()).then(|| PathBuf::from(text))
+    }
+}
+
+/// Ask the desktop for a folder using `zenity` or `kdialog`, starting at
+/// `initial` when it exists.
+#[cfg(not(windows))]
+pub fn pick_folder(initial: &Path) -> Option<PathBuf> {
+    use std::process::Command;
+
+    let mut zenity = Command::new("zenity");
+    zenity.args(["--file-selection", "--directory", "--title=Choose screenshot folder"]);
+    if initial.is_dir() {
+        let mut start = initial.display().to_string();
+        if !start.ends_with('/') {
+            start.push('/');
+        }
+        zenity.arg(format!("--filename={start}"));
+    }
+    if let Ok(out) = zenity.output()
+        && out.status.success()
+    {
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !chosen.is_empty() {
+            return Some(PathBuf::from(chosen));
+        }
+    }
+
+    let mut kdialog = Command::new("kdialog");
+    kdialog.arg("--getexistingdirectory");
+    if initial.is_dir() {
+        kdialog.arg(initial);
+    } else {
+        kdialog.arg(home_directory());
+    }
+    kdialog.args(["--title", "Choose screenshot folder"]);
+    if let Ok(out) = kdialog.output()
+        && out.status.success()
+    {
+        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !chosen.is_empty() {
+            return Some(PathBuf::from(chosen));
+        }
+    }
+    None
+}
+
 /// Encode top-down 32-bit BGRA pixels as an RGB PNG.
 pub fn encode_png(width: u32, height: u32, bgra: &[u8]) -> Result<Vec<u8>, String> {
     let expected = width as usize * height as usize * 4;
@@ -369,6 +469,9 @@ mod tests {
     #[test]
     fn the_default_folder_is_named_for_the_app() {
         assert_eq!(default_folder().file_name().unwrap(), FOLDER_NAME);
+        assert_eq!(save_folder(""), default_folder());
+        assert_eq!(save_folder("   "), default_folder());
+        assert_eq!(save_folder("  C:/Captures  "), PathBuf::from("C:/Captures"));
     }
 
     #[test]

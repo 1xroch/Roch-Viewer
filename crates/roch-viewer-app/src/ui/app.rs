@@ -46,6 +46,7 @@ pub const TITLE_BUTTON_WIDTH: f32 = 44.0;
 pub const TITLE_THEME_WIDTH: f32 = 36.0;
 pub const LOGO_SIZE: u32 = 24;
 /// The Settings button: everything about the look, the theme included.
+#[allow(dead_code)]
 pub const SETTINGS_ICON: &str = "\u{2699}";
 #[allow(dead_code)]
 pub const SCREENSHOT_ICON: &str = "\u{1F4F7}";
@@ -78,10 +79,10 @@ pub const GRIP_SIZE: f32 = 14.0;
 /// hardware is not supported" or "this is broken", and neither is true.
 pub const DRIVER_NOTICE_HEIGHT: f32 = 34.0;
 
-pub const MIN_WINDOW_WIDTH: f32 = 700.0;
-/// 650 so AM5's Timings, Training and Voltages can be the 650 they were
-/// sized to; every other preset is taller.
-pub const MIN_WINDOW_HEIGHT: f32 = 650.0;
+pub const MIN_WINDOW_WIDTH: f32 = super::prefs::TAB_WIDTH_RANGE.0;
+/// Lowered from 650 so users can size any tab down in Settings while every
+/// built-in preset stays well above it.
+pub const MIN_WINDOW_HEIGHT: f32 = super::prefs::TAB_HEIGHT_RANGE.0;
 
 /// Tabs drawn without a scrollbar, because the window is sized to fit them
 /// whole. Anything taller than the window would be cut off unseen here
@@ -105,17 +106,15 @@ pub const MODULE_SELECTOR_TABS: &[&str] = &["Summary", "Timings", "Training"];
 /// whole of a 750px window with nothing to spare, so its right-hand values
 /// ran against the border on a display whose font renders a little wider.
 pub const TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
-    // Larger than the other pages: the Summary's blocks are bordered panels,
-    // which cost 17px of height over the rules that divided them, and the
-    // width gives the three columns room to breathe.
-    ("Summary", (775.0, 775.0)),
-    ("System Info", (780.0, 750.0)),
+    // Compact width and height for the three bordered Summary columns.
+    ("Summary", (640.0, 670.0)),
+    ("System Info", (780.0, 910.0)),
     ("SPD", (750.0, 750.0)),
     ("Timings", (750.0, 750.0)),
-    ("Training", (1010.0, 800.0)),
+    ("Training", (640.0, 800.0)),
     ("IMC", (750.0, 1100.0)),
-    ("RTL", (750.0, 654.0)),
-    ("Voltages", (750.0, 654.0)),
+    ("RTL", (600.0, 654.0)),
+    ("Voltages", (600.0, 654.0)),
 ];
 
 /// LGA1700 DDR5, where the per-channel controller registers, MR2-MR4 and
@@ -127,14 +126,14 @@ pub const TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
 /// wide tables. Training's three column panels need 954px since the
 /// capability rows left it; 975 is the size chosen for them.
 pub const LGA1700_DDR5_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
-    ("Summary", (700.0, 750.0)),
-    ("System Info", (775.0, 750.0)),
+    ("Summary", (640.0, 690.0)),
+    ("System Info", (775.0, 910.0)),
     ("SPD", (700.0, 816.0)),
     ("Timings", (700.0, 750.0)),
-    ("Training", (975.0, 950.0)),
+    ("Training", (800.0, 950.0)),
     ("IMC", (700.0, 750.0)),
-    ("RTL", (700.0, 750.0)),
-    ("Voltages", (700.0, 750.0)),
+    ("RTL", (600.0, 750.0)),
+    ("Voltages", (600.0, 750.0)),
 ];
 
 const Z270_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
@@ -165,26 +164,26 @@ const Z270_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
 /// SPD draws the DDR5 page here as on the other DDR5 platforms, 699px of
 /// content: their 816 of height, at the base width.
 pub const LGA1851_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
-    ("Summary", (775.0, 790.0)),
+    ("Summary", (640.0, 725.0)),
     ("SPD", (750.0, 816.0)),
-    ("Training", (1060.0, 840.0)),
+    ("Training", (860.0, 840.0)),
     ("IMC", (750.0, 660.0)),
+    ("Voltages", (680.0, 654.0)),
 ];
 
 /// Each AM5 page at the least size that holds it, measured on the X870
 /// bench.
 pub const AM5_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
     // The strip has a fourth row Intel's does not (Power Down, Refresh
-    // Mode); 750 tall holds it with the DIMM rails closing the middle column
-    // rather than lengthening the third.
-    ("Summary", (700.0, 750.0)),
+    // Mode); 690 tall holds it cleanly at Summary's compact row pitch.
+    ("Summary", (640.0, 690.0)),
     // Two halves: the OS edition on the left and the graphics names on the
     // right. With an RTX 5070 Ti's names in the graphics rows (they were
     // dashes until NVIDIA was read here) they need 795px across, which 830
     // holds; a longer card name widens the window further (fit_detail). The
     // power limits in the right column make the content 630px tall; 747 is
     // the least.
-    ("System Info", (830.0, 750.0)),
+    ("System Info", (830.0, 940.0)),
     // The DDR5 page, with organization, PMIC, SPD hub and raw card, and
     // tCCD_L_WR, tWTR_L and tWTR_S in the profile table: 699px of content.
     // 700 wide like the Summary. LGA1700 DDR5 draws the same page and takes
@@ -196,12 +195,11 @@ pub const AM5_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
     // off.
     ("Timings", (750.0, 650.0)),
     // With the preambles worded briefly and FGR off the tab, Training's
-    // columns need 450px across and fit the 650 minimum with rows spare; 700
-    // wide matches the Summary and SPD.
-    ("Training", (700.0, 650.0)),
-    // 700 like the Summary, now the "reopen to update" note that was its
-    // widest line is gone: the columns need 441px.
-    ("Voltages", (700.0, 650.0)),
+    // columns need ~465px across and fit the 650 height with rows spare; 640
+    // wide matches Summary.
+    ("Training", (640.0, 650.0)),
+    // Compact width matching RTL/Voltages on Intel: the columns need ~465px.
+    ("Voltages", (600.0, 650.0)),
 ];
 
 /// Every tab's size on `platform`: the base table with the platform's own
@@ -238,12 +236,28 @@ pub fn detail_extra_for(preset: f32, needed: f32) -> f32 {
 
 pub fn window_size_for_tab(platform: Platform, tab: &str, screen_height: Option<f32>) -> (f32, f32) {
     let sizes = tab_window_sizes(platform);
-    let summary = sizes.iter().find(|(t, _)| *t == "Summary").map(|(_, s)| *s).unwrap_or((775.0, 775.0));
+    let summary = sizes.iter().find(|(t, _)| *t == "Summary").map(|(_, s)| *s).unwrap_or((640.0, 670.0));
     let (width, mut height) = sizes.iter().find(|(t, _)| *t == tab).map_or(summary, |(_, s)| *s);
     if let Some(screen) = screen_height {
         height = height.min(MIN_WINDOW_HEIGHT.max(screen - 120.0));
     }
     (width.max(MIN_WINDOW_WIDTH), height.max(MIN_WINDOW_HEIGHT))
+}
+
+/// The window size to apply for `tab`: the user's explicit per-tab size when
+/// configured, otherwise the platform preset. Clamped to valid bounds and (when
+/// known) the active monitor.
+pub fn resolved_tab_size(platform: Platform, tab: &str, custom: Option<(f32, f32)>, screen: Option<Vec2>) -> (f32, f32) {
+    if let Some((w, h)) = custom {
+        let mut w = w.round().clamp(super::prefs::TAB_WIDTH_RANGE.0, super::prefs::TAB_WIDTH_RANGE.1);
+        let mut h = h.round().clamp(super::prefs::TAB_HEIGHT_RANGE.0, super::prefs::TAB_HEIGHT_RANGE.1);
+        if let Some(screen) = screen {
+            w = w.min(screen.x.max(MIN_WINDOW_WIDTH));
+            h = h.min(screen.y.max(MIN_WINDOW_HEIGHT));
+        }
+        return (w, h);
+    }
+    window_size_for_tab(platform, tab, screen.map(|s| s.y))
 }
 
 /// Where the window opens: centred across, and down from the middle by the
@@ -392,6 +406,19 @@ pub struct TimingApp {
     /// What each other tab needs across beyond its preset width; see
     /// `fit_detail`.
     detail_extra: BTreeMap<String, f32>,
+    /// True while the main window is minimized (pauses live reader).
+    minimized: bool,
+    /// True once one-time startup pages have been trimmed from the working set.
+    startup_trimmed: bool,
+    /// When the main window finished creating (used to delay working-set trim so
+    /// the user's first tab click never hits hard page faults).
+    started_at: std::time::Instant,
+    #[cfg(windows)]
+    applied_opacity: Option<u8>,
+    #[cfg(windows)]
+    last_outer_rect: Option<Rect>,
+    #[cfg(windows)]
+    last_pos_check: Option<std::time::Instant>,
 }
 
 /// What a click asked for, carried out after the frame's layout so the
@@ -437,11 +464,91 @@ pub fn reread_rows(rows: &[rochviewer::row::Row], tab: &str) -> Vec<usize> {
         .collect()
 }
 
+/// Background work started before `eframe::run_native` creates the Win32/OpenGL window so
+/// font loading, backend construction, initial row reads and module inventory overlap with GL init.
+pub(crate) struct PreBoot {
+    repaint_ctx: Arc<Mutex<Option<egui::Context>>>,
+    fonts_thread: Option<std::thread::JoinHandle<()>>,
+    backend_thread: Option<std::thread::JoinHandle<(Arc<Backend>, SummaryPlan, Reader, Option<String>)>>,
+    inventory: Option<std::thread::JoinHandle<(ModuleChoices, BTreeMap<String, String>)>>,
+}
+
+impl PreBoot {
+    pub(crate) fn start(prefs: &Prefs) -> Self {
+        let repaint_ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+        let font_family = prefs.font_family.clone();
+        let fonts_thread = std::thread::Builder::new()
+            .name("font-prewarm".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let _ = theme::build_fonts(&font_family);
+            })
+            .ok();
+
+        let prefs_for_backend = prefs.clone();
+        let repaint_reader = repaint_ctx.clone();
+        let backend_thread = std::thread::Builder::new()
+            .name("backend-preboot".into())
+            .spawn(move || {
+                let backend = Arc::new(timing::span("build the table", || {
+                    fixture::backend_from_env().unwrap_or_else(load_active_backend)
+                }));
+                let summary = timing::span("summary plan", || summary_plan_for(&backend, &prefs_for_backend));
+                let reader = Reader::start(backend.clone(), summary.row_indices(), move || {
+                    if let Ok(guard) = repaint_reader.lock()
+                        && let Some(ctx) = guard.as_ref()
+                    {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(1));
+                    }
+                });
+                let driver_notice = driver_notice_text(
+                    hardware::driver_error().as_deref(),
+                    hardware::driver_path::find_driver().is_none(),
+                );
+                #[cfg(not(windows))]
+                let driver_notice = driver_notice.or_else(|| {
+                    hardware::lowlevel_io::superio_owned_by_kernel().map(|driver| {
+                        format!(
+                            "The kernel's {driver} driver is using the Super I/O, so the board's sensors are not read: sharing it could wedge the chip."
+                        )
+                    })
+                });
+                (backend, summary, reader, driver_notice)
+            })
+            .ok();
+
+        let repaint_inv = repaint_ctx.clone();
+        let inventory = std::thread::Builder::new()
+            .name("module inventory".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let found = (
+                    ModuleChoices::from_modules(&read_modules_with_spd_ic(false)),
+                    channel_slot_labels(&read_modules(false)),
+                );
+                timing::took("module inventory", started);
+                if let Ok(guard) = repaint_inv.lock()
+                    && let Some(ctx) = guard.as_ref()
+                {
+                    ctx.request_repaint();
+                }
+                found
+            })
+            .ok();
+
+        Self { repaint_ctx, fonts_thread, backend_thread, inventory }
+    }
+}
+
 impl TimingApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings) -> Self {
+    pub(crate) fn new(cc: &eframe::CreationContext<'_>, settings: Settings, mut preboot: PreBoot) -> Self {
         timing::mark("window created");
         let prefs = Prefs::from_settings(settings.map());
         theme::set_look(theme::Look::from_prefs(&prefs));
+        if let Some(handle) = preboot.fonts_thread.take() {
+            let _ = handle.join();
+        }
         timing::span("install fonts", || theme::install_fonts(&cc.egui_ctx, &prefs.font_family));
         let system_dark = theme::system_is_dark(&cc.egui_ctx);
         let dark = prefs.theme.is_dark(system_dark);
@@ -451,9 +558,6 @@ impl TimingApp {
         super::reader::set_live_refresh(prefs.refresh_ms);
         super::screenshot::COPY_TO_CLIPBOARD.store(prefs.screenshot_to_clipboard, Ordering::Relaxed);
         window_tools::set_target_opacity(prefs.opacity);
-        if prefs.always_on_top {
-            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
-        }
         #[cfg(windows)]
         let restore_main = prefs
             .remember_positions
@@ -461,45 +565,40 @@ impl TimingApp {
             .flatten()
             .filter(|&at| window_tools::on_screen(at));
 
-        let backend = Arc::new(timing::span("build the table", || fixture::backend_from_env().unwrap_or_else(load_active_backend)));
-        let summary = timing::span("summary plan", || summary_plan_for(&backend, &prefs));
-        let ctx = cc.egui_ctx.clone();
-        let reader = Reader::start(backend.clone(), summary.row_indices(), move || ctx.request_repaint());
+        if let Ok(mut guard) = preboot.repaint_ctx.lock() {
+            *guard = Some(cc.egui_ctx.clone());
+        }
+        let (backend, summary, reader, driver_notice) = preboot
+            .backend_thread
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_else(|| {
+                let backend = Arc::new(timing::span("build the table", || {
+                    fixture::backend_from_env().unwrap_or_else(load_active_backend)
+                }));
+                let summary = timing::span("summary plan", || summary_plan_for(&backend, &prefs));
+                let ctx = cc.egui_ctx.clone();
+                let reader = Reader::start(backend.clone(), summary.row_indices(), move || {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(1))
+                });
+                let driver_notice = driver_notice_text(
+                    hardware::driver_error().as_deref(),
+                    hardware::driver_path::find_driver().is_none(),
+                );
+                #[cfg(not(windows))]
+                let driver_notice = driver_notice.or_else(|| {
+                    hardware::lowlevel_io::superio_owned_by_kernel().map(|driver| {
+                        format!(
+                            "The kernel's {driver} driver is using the Super I/O, so the board's sensors are not read: sharing it could wedge the chip."
+                        )
+                    })
+                });
+                (backend, summary, reader, driver_notice)
+            });
         let tab_names = tab_names_for(&backend.rows);
 
-        let driver_notice = driver_notice_text(hardware::driver_error().as_deref(), hardware::driver_path::find_driver().is_none());
-        // Not a problem with access, but it blanks a whole group of rows just the
-        // same, and a page of blanks with no reason is what this strip is for.
-        #[cfg(not(windows))]
-        let driver_notice = driver_notice.or_else(|| {
-            hardware::lowlevel_io::superio_owned_by_kernel().map(|driver| {
-                format!("The kernel's {driver} driver is using the Super I/O, so the board's sensors are not read: sharing it could wedge the chip.")
-            })
-        });
-
         let logo = asset_path::logo_image(LOGO_SIZE).map(|img| cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR));
-
-        // The installed modules, read once: the selector's choices with the
-        // DRAM maker and die the modules' own SPD reports, and the slot
-        // names for the channel columns.
-        //
-        // On a thread of its own: WMI wants COM in the multithreaded
-        // apartment, and the window's thread is already a single-threaded
-        // one (the windowing layer initialises OLE there).
-        //
-        // Read while the window opens rather than before it: the selector
-        // and the column headings take the answer on the frame it arrives.
-        let inventory_ctx = cc.egui_ctx.clone();
-        let inventory = std::thread::Builder::new()
-            .name("module inventory".into())
-            .spawn(move || {
-                let started = std::time::Instant::now();
-                let found = (ModuleChoices::from_modules(&read_modules_with_spd_ic(false)), channel_slot_labels(&read_modules(false)));
-                timing::took("module inventory", started);
-                inventory_ctx.request_repaint();
-                found
-            })
-            .ok();
+        let inventory = preboot.inventory.take();
 
         let current = if prefs.remember_tab { tab_names.iter().position(|t| *t == prefs.last_tab).unwrap_or(0) } else { 0 };
         let spd = SpdTab::default();
@@ -508,7 +607,9 @@ impl TimingApp {
         }
         let saved = prefs.to_json();
         let summary_layout = prefs.summary_layouts.get(backend.platform.id()).cloned();
-        let fit_summary = summary_layout.is_some() || backend.platform == Platform::Z270Ddr4;
+        // `ui/mod.rs` already opened the viewport at the opening tab's exact size, so mark it
+        // sized when at default scale (avoiding a redundant Frame 1 Win32 resize).
+        let already_sized = (prefs.ui_scale - 1.0).abs() < 0.001 && cfg!(windows);
         TimingApp {
             backend,
             reader,
@@ -518,7 +619,7 @@ impl TimingApp {
             palette,
             logo,
             driver_notice,
-            sized_for: None,
+            sized_for: already_sized.then_some(current),
             // A remembered place replaces the opening position.
             #[cfg(windows)]
             positioned: restore_main.is_some(),
@@ -550,10 +651,19 @@ impl TimingApp {
             demo: (fixture::demo_steps(), std::time::Instant::now() + std::time::Duration::from_millis(1500)),
             save_due: None,
             saved,
-            fit_summary,
+            fit_summary: true,
             summary_extra: Vec2::ZERO,
             detail_extra: BTreeMap::new(),
             summary_layout,
+            minimized: false,
+            startup_trimmed: false,
+            started_at: std::time::Instant::now(),
+            #[cfg(windows)]
+            applied_opacity: None,
+            #[cfg(windows)]
+            last_outer_rect: None,
+            #[cfg(windows)]
+            last_pos_check: None,
         }
     }
 
@@ -613,6 +723,17 @@ impl TimingApp {
         super::reader::set_live_refresh(prefs.refresh_ms);
         super::screenshot::COPY_TO_CLIPBOARD.store(prefs.screenshot_to_clipboard, Ordering::Relaxed);
         window_tools::set_target_opacity(prefs.opacity);
+        if previous.tab_sizes != prefs.tab_sizes {
+            if !prefs.tab_sizes.contains_key("Summary") {
+                self.summary_extra = Vec2::ZERO;
+                self.fit_summary = true;
+            }
+            for tab in previous.tab_sizes.keys() {
+                if !prefs.tab_sizes.contains_key(tab) {
+                    self.detail_extra.remove(tab);
+                }
+            }
+        }
         // The text or spacing may have changed how much room each tab needs.
         self.sized_for = None;
         self.save_due = Some(std::time::Instant::now() + std::time::Duration::from_millis(400));
@@ -640,7 +761,7 @@ impl TimingApp {
     /// The main window's native chores: put it where it was, give it the
     /// chosen opacity, and note where it is now.
     #[cfg(windows)]
-    fn follow_native_window(&mut self, _ctx: &egui::Context) {
+    fn follow_native_window(&mut self, ctx: &egui::Context) {
         if self.main_hwnd.is_none() {
             self.main_hwnd = super::popouts::own_window(&format!("{APP_NAME} {VERSION}"), false).map(|h| h.0 as isize);
         }
@@ -656,11 +777,24 @@ impl TimingApp {
                 }
             }
         }
-        window_tools::apply_opacity(native, window_tools::target_opacity());
-        if let Some(at) = window_tools::position(native) {
-            let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
-            if prefs.remember_positions && prefs.positions.get("main") != Some(&at) {
-                prefs.positions.insert("main".into(), at);
+        let target = window_tools::target_opacity();
+        if self.applied_opacity != Some(target) {
+            window_tools::apply_opacity(native, target);
+            self.applied_opacity = Some(target);
+        }
+        if self.applied.remember_positions {
+            let outer = ctx.input(|i| i.viewport().outer_rect);
+            let moved = outer != self.last_outer_rect;
+            let due = self.last_pos_check.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+            if moved || due {
+                self.last_outer_rect = outer;
+                self.last_pos_check = Some(std::time::Instant::now());
+                if let Some(at) = window_tools::position(native) {
+                    let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+                    if prefs.remember_positions && prefs.positions.get("main") != Some(&at) {
+                        prefs.positions.insert("main".into(), at);
+                    }
+                }
             }
         }
     }
@@ -690,10 +824,10 @@ impl TimingApp {
     }
 
     /// Write the preferences out once they have settled.
-    fn save_prefs_when_due(&mut self, ctx: &egui::Context) {
+    fn save_prefs_when_due(&mut self, ctx: &egui::Context, sync: bool) {
         let Some(due) = self.save_due else { return };
         let now = std::time::Instant::now();
-        if now < due {
+        if !sync && now < due {
             ctx.request_repaint_after(due - now);
             return;
         }
@@ -701,9 +835,14 @@ impl TimingApp {
         let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let json = prefs.to_json();
         if json != self.saved {
-            self.settings.save("preferences", json.clone());
             let system_dark = theme::system_is_dark(ctx);
-            self.settings.save("appearance_mode", serde_json::Value::from(prefs.legacy_appearance_mode(system_dark)));
+            let mode = serde_json::Value::from(prefs.legacy_appearance_mode(system_dark));
+            let entries = [("preferences", json.clone()), ("appearance_mode", mode)];
+            if sync {
+                self.settings.save_many(&entries);
+            } else {
+                self.settings.save_many_async(&entries);
+            }
             self.saved = json;
         }
     }
@@ -725,20 +864,26 @@ impl TimingApp {
             return;
         }
         self.sized_for = Some(self.current);
-        let (w, h) = window_size_for_tab(self.backend.platform, self.current_tab(), screen.map(|s| s.y));
-        // Bigger text and roomier rows need a bigger window, in proportion.
-        let (across, down) = theme::size_factor();
-        let (mut w, mut h) = (w * across, h * down);
-        if self.current_tab() == "Summary" {
-            w += self.summary_extra.x;
-            h += self.summary_extra.y;
+        let tab = self.current_tab();
+        let (w, h) = if let Some(custom) = self.applied.tab_sizes.get(tab).copied() {
+            resolved_tab_size(self.backend.platform, tab, Some(custom), screen)
         } else {
-            w += self.detail_extra.get(self.current_tab()).copied().unwrap_or(0.0);
-        }
-        if let Some(screen) = screen {
-            w = w.min(screen.x);
-            h = h.min((screen.y - 120.0).max(MIN_WINDOW_HEIGHT));
-        }
+            let (w, h) = window_size_for_tab(self.backend.platform, tab, screen.map(|s| s.y));
+            // Bigger text and roomier rows need a bigger window, in proportion.
+            let (across, down) = theme::size_factor();
+            let (mut w, mut h) = (w * across, h * down);
+            if tab == "Summary" {
+                w += self.summary_extra.x;
+                h += self.summary_extra.y;
+            } else {
+                w += self.detail_extra.get(tab).copied().unwrap_or(0.0);
+            }
+            if let Some(screen) = screen {
+                w = w.min(screen.x);
+                h = h.min((screen.y - 120.0).max(MIN_WINDOW_HEIGHT));
+            }
+            (w, h)
+        };
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
         // Not while the window still has the fixed size it opened with.
         #[cfg(not(windows))]
@@ -757,11 +902,16 @@ impl TimingApp {
     /// size over; and it only grows, so a reading that changes length cannot
     /// set the window jumping back and forth.
     fn fit_detail(&mut self, ctx: &egui::Context, tab: &str, window: f32) {
+        if self.applied.tab_sizes.contains_key(tab) {
+            return;
+        }
         let preset = window_size_for_tab(self.backend.platform, tab, None).0 * theme::size_factor().0;
         let extra = detail_extra_for(preset, window);
         if extra > self.detail_extra.get(tab).copied().unwrap_or(0.0) + 0.5 {
             self.detail_extra.insert(tab.to_string(), extra);
             self.sized_for = None;
+            // Apply the widened size on the same frame instead of waiting a full extra frame.
+            self.resize_for_current_tab(ctx);
             ctx.request_repaint();
         }
     }
@@ -774,6 +924,10 @@ impl TimingApp {
         }
         self.current = index;
         self.switched_at = Some(std::time::Instant::now());
+        // Issue the viewport resize immediately on the click frame and request a repaint so
+        // tab switches never wait a frame (or stall until pointer movement / next live tick).
+        self.resize_for_current_tab(ctx);
+        ctx.request_repaint();
         let tab = self.current_tab().to_string();
         {
             let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
@@ -840,11 +994,7 @@ impl TimingApp {
         // Settings, where the sun and moon used to be: the theme is one of
         // the things it holds.
         let (settings_rect, response) = button(ui, TITLE_THEME_WIDTH, "title-settings");
-        if cfg!(windows) {
-            title_glyph(&painter, settings_rect, &response, palette.tab_unselected_hover, SETTINGS_ICON, theme::TITLE_THEME_SIZE, palette.text);
-        } else {
-            title_gear(&painter, settings_rect, &response, palette.tab_unselected_hover, palette.text);
-        }
+        title_gear(&painter, settings_rect, &response, palette.tab_unselected_hover, palette.text);
         let response = response.on_hover_text("Settings");
         if response.clicked() {
             self.pending.push(Action::Settings);
@@ -853,11 +1003,7 @@ impl TimingApp {
         // title bar rather than beside Telemetry and Advanced because the tab
         // strip has no room to spare on the 700px presets.
         let (shot, response) = button(ui, TITLE_THEME_WIDTH, "title-screenshot");
-        if cfg!(windows) {
-            title_glyph(&painter, shot, &response, palette.tab_unselected_hover, SCREENSHOT_ICON, theme::TITLE_SCREENSHOT_SIZE, palette.text);
-        } else {
-            title_camera(&painter, shot, &response, palette.tab_unselected_hover, palette.text);
-        }
+        title_camera(&painter, shot, &response, palette.tab_unselected_hover, palette.text);
         if response.clicked() {
             self.pending.push(Action::Screenshot);
         }
@@ -879,16 +1025,21 @@ impl TimingApp {
     fn tab_strip(&mut self, ui: &mut Ui, chrome: &Chrome) {
         let palette = self.palette;
         let painter = ui.painter().clone();
-        let font = theme::bold(theme::TAB_FONT_SIZE);
+        let start_x = chrome.page.left() + 1.0;
+        let end_x = chrome.tabview.right() - 4.0;
+        let available = (end_x - start_x).max(0.0);
+        let strip = tab_strip_layout(&painter, &self.tab_names, available);
+        let font = theme::bold(strip.font_size);
         // The segmented button sits on the tab page's left edge, one pixel
-        // in for its border; each tab is its name and 8px either side.
+        // in for its border; padding adapts when a tab is narrowed so tabs
+        // stay clear of the Telemetry and Advanced buttons.
         let top = chrome.tabview.top() + 11.0;
-        let mut x = chrome.page.left() + 1.0;
+        let mut x = start_x;
         let mut clicked = None;
         for (i, name) in self.tab_names.iter().enumerate() {
-            let width = draw::text_width(&painter, name, &font) + 16.0;
+            let width = draw::text_width(&painter, name, &font) + strip.tab_pad;
             let rect = Rect::from_min_size(pos2(x, top), vec2(width, 24.0));
-            x = rect.right() + 2.0;
+            x = rect.right() + strip.tab_gap;
             let response = ui.interact(rect, Id::unique(("tab", i)), Sense::click());
             let selected = i == self.current;
             let fill = match (selected, response.hovered()) {
@@ -909,21 +1060,19 @@ impl TimingApp {
             self.select_tab(ui.ctx(), i);
         }
 
-        // Four pixels from the right keeps the two tools clear of the tab
-        // strip even on Summary's 700px preset.
-        let mut right = chrome.tabview.right() - 4.0;
+        let mut right = end_x;
         let tool_top = chrome.tabview.top() + 10.0;
         // Every row from the reading tabs in one searchable list. The tabs
         // are laid out for reading a set at a glance, which is the wrong
         // shape when you already know the name of the field you want.
-        if tool_button(ui, &palette, "Advanced", &mut right, tool_top).clicked() {
+        if tool_button(ui, &palette, "Advanced", &font, strip, &mut right, tool_top).clicked() {
             self.pending.push(Action::Advanced);
         }
         right -= TOOL_BUTTON_GAP;
         // Everything that moves, in its own window: it polls and keeps
         // min/max/average, which does not belong on a tab that reads
         // settings.
-        if tool_button(ui, &palette, "Telemetry", &mut right, tool_top).clicked() {
+        if tool_button(ui, &palette, "Telemetry", &font, strip, &mut right, tool_top).clicked() {
             self.pending.push(Action::Telemetry);
         }
     }
@@ -1002,16 +1151,18 @@ impl TimingApp {
             spd_tab::show(ui, &mut self.spd, &self.palette, self.backend.platform, area);
             return;
         }
+        // Snapshot row values once per frame so layout and painting take zero mutex locks.
+        let values = self.reader.values.snapshot();
         let context = TabContext {
             backend: &self.backend,
-            values: &self.reader.values,
+            values: &values,
             palette: &self.palette,
             selected: self.selected,
             socket: if z270 { self.choices.socket(self.selected_choice.as_deref()) } else { None },
             channel_labels: &self.channel_labels,
         };
         if tab == "Summary" {
-            if std::mem::take(&mut self.fit_summary) {
+            if std::mem::take(&mut self.fit_summary) && !self.applied.tab_sizes.contains_key("Summary") {
                 // A hand-made Summary can need more room than the preset
                 // size: the Summary's size becomes the preset plus whatever
                 // it lacks, measured against the scaled preset rather than
@@ -1082,16 +1233,89 @@ fn title_gear(painter: &egui::Painter, rect: Rect, response: &egui::Response, ho
     }
 }
 
+/// Horizontal spacing chosen for the tab strip so tabs and the Telemetry /
+/// Advanced buttons stay cleanly separated on compact and custom widths.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StripLayout {
+    pub(crate) font_size: f32,
+    pub(crate) tab_pad: f32,
+    pub(crate) tab_gap: f32,
+    pub(crate) tool_pad: f32,
+    pub(crate) tool_min_width: f32,
+}
+
+pub(crate) fn strip_total_width(painter: &egui::Painter, tabs: &[String], layout: StripLayout) -> f32 {
+    let font = theme::bold(layout.font_size);
+    let tabs_w: f32 = tabs.iter().map(|name| draw::text_width(painter, name, &font) + layout.tab_pad).sum::<f32>()
+        + layout.tab_gap * tabs.len().saturating_sub(1) as f32;
+    let tool = |label: &str| (draw::text_width(painter, label, &font) + layout.tool_pad).max(layout.tool_min_width);
+    let tools_w = tool("Advanced") + TOOL_BUTTON_GAP + tool("Telemetry");
+    tabs_w + 6.0 + tools_w
+}
+
+pub(crate) fn tab_strip_layout(painter: &egui::Painter, tabs: &[String], available: f32) -> StripLayout {
+    let normal = StripLayout {
+        font_size: theme::TAB_FONT_SIZE,
+        tab_pad: 16.0,
+        tab_gap: 2.0,
+        tool_pad: 18.0,
+        tool_min_width: TOOL_BUTTON_WIDTH,
+    };
+    let normal_w = strip_total_width(painter, tabs, normal);
+    if normal_w <= available {
+        return normal;
+    }
+    let compact = StripLayout {
+        font_size: theme::TAB_FONT_SIZE,
+        tab_pad: 6.0,
+        tab_gap: 2.0,
+        tool_pad: 10.0,
+        tool_min_width: 0.0,
+    };
+    let compact_w = strip_total_width(painter, tabs, compact);
+    if compact_w <= available {
+        let span = (normal_w - compact_w).max(1.0);
+        let t = ((available - compact_w) / span).clamp(0.0, 1.0);
+        return StripLayout {
+            font_size: theme::TAB_FONT_SIZE,
+            tab_pad: (compact.tab_pad + (normal.tab_pad - compact.tab_pad) * t).floor(),
+            tab_gap: 2.0,
+            tool_pad: (compact.tool_pad + (normal.tool_pad - compact.tool_pad) * t).floor(),
+            tool_min_width: (TOOL_BUTTON_WIDTH * t).floor(),
+        };
+    }
+    let mut size = theme::TAB_FONT_SIZE - 0.5;
+    let mut tight = StripLayout {
+        font_size: size,
+        tab_pad: 4.0,
+        tab_gap: 1.0,
+        tool_pad: 6.0,
+        tool_min_width: 0.0,
+    };
+    while size > 8.5 && strip_total_width(painter, tabs, tight) > available {
+        size -= 0.5;
+        tight.font_size = size;
+    }
+    tight
+}
+
 /// One of the two tools on the tab strip, laid right to left from `right`.
-fn tool_button(ui: &mut Ui, palette: &Palette, text: &str, right: &mut f32, top: f32) -> egui::Response {
-    let font = theme::bold(theme::TAB_FONT_SIZE);
-    let width = (draw::text_width(ui.painter(), text, &font) + 18.0).max(TOOL_BUTTON_WIDTH);
+fn tool_button(
+    ui: &mut Ui,
+    palette: &Palette,
+    text: &str,
+    font: &egui::FontId,
+    strip: StripLayout,
+    right: &mut f32,
+    top: f32,
+) -> egui::Response {
+    let width = (draw::text_width(ui.painter(), text, font) + strip.tool_pad).max(strip.tool_min_width);
     let rect = Rect::from_min_max(pos2(*right - width, top), pos2(*right, top + TOOL_BUTTON_HEIGHT));
     *right = rect.left();
     let response = ui.interact(rect, Id::unique(("tool", text)), Sense::click());
     let fill = if response.hovered() { palette.tab_unselected_hover } else { palette.bg };
     ui.painter().rect(rect, theme::radius(8), fill, Stroke::new(1.0, palette.border), egui::StrokeKind::Inside);
-    draw::text_in_row(ui.painter(), rect, rect.center().x, Edge::Center, text, &font, palette.text);
+    draw::text_in_row(ui.painter(), rect, rect.center().x, Edge::Center, text, font, palette.text);
     response
 }
 
@@ -1099,6 +1323,14 @@ impl eframe::App for TimingApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let frame_started = std::time::Instant::now();
         let ctx = ui.ctx().clone();
+        let is_minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        if is_minimized != self.minimized {
+            self.minimized = is_minimized;
+            self.reader.set_paused(is_minimized);
+            if is_minimized {
+                window_tools::trim_working_set();
+            }
+        }
         self.follow_prefs(&ctx);
         self.follow_native_window(&ctx);
         self.follow_demo(&ctx);
@@ -1165,15 +1397,27 @@ impl eframe::App for TimingApp {
             }
         }
         self.popouts.show(&ctx, &mut shared);
-        self.save_prefs_when_due(&ctx);
+        if let Some(tab) = self.popouts.take_select_tab()
+            && let Some(index) = self.tab_names.iter().position(|name| name == &tab)
+        {
+            self.select_tab(&ctx, index);
+            ctx.request_repaint();
+        }
+        self.save_prefs_when_due(&ctx, false);
         if ctx.input(|i| i.viewport().close_requested()) {
-            // Leaving: whatever is pending is written now.
+            // Leaving: whatever is pending is written synchronously before exit.
             self.save_due = Some(std::time::Instant::now());
-            self.save_prefs_when_due(&ctx);
+            self.save_prefs_when_due(&ctx, true);
         }
         if !self.first_frame_drawn {
             self.first_frame_drawn = true;
             timing::took("first frame", frame_started);
+        } else if !self.startup_trimmed
+            && self.inventory.is_none()
+            && self.started_at.elapsed() >= std::time::Duration::from_secs(3)
+        {
+            self.startup_trimmed = true;
+            window_tools::trim_working_set();
         }
         if let Some(at) = self.switched_at.take() {
             timing::took(&format!("switch to {current_tab} (frame {:.1} ms)", frame_started.elapsed().as_secs_f64() * 1000.0), at);
@@ -1190,9 +1434,9 @@ mod tests {
 
     #[test]
     fn sizes_follow_the_platform_and_the_screen() {
-        assert_eq!(window_size_for_tab(Platform::Lga1700Ddr4, "Summary", None), (775.0, 775.0));
+        assert_eq!(window_size_for_tab(Platform::Lga1700Ddr4, "Summary", None), (640.0, 670.0));
         assert_eq!(window_size_for_tab(Platform::Am5, "Timings", None), (750.0, 650.0));
-        assert_eq!(window_size_for_tab(Platform::Lga1700Ddr5, "Training", None), (975.0, 950.0));
+        assert_eq!(window_size_for_tab(Platform::Lga1700Ddr5, "Training", None), (800.0, 950.0));
         let spd_size = window_size_for_tab(Platform::Z270Ddr4, "SPD", None);
         assert_eq!(spd_size, (780.0, 1850.0));
         let spd_body = Chrome::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(spd_size.0, spd_size.1)), false).content("SPD");
@@ -1202,7 +1446,28 @@ mod tests {
         let panels_height = rows_height + 4.0 * draw::PANEL_PADY + draw::PANEL_GAP;
         assert!(spd_body.height() >= panels_height + SELECTOR_HEIGHT + 6.0);
         // An unknown tab takes the platform's Summary size.
-        assert_eq!(window_size_for_tab(Platform::Am5, "Jedec", None), (700.0, 750.0));
+        assert_eq!(window_size_for_tab(Platform::Am5, "Jedec", None), (640.0, 690.0));
+    }
+
+    #[test]
+    fn resolved_tab_size_honors_custom_dimensions_and_clamps() {
+        // Explicit per-tab sizes override presets, including narrower/shorter widths.
+        assert_eq!(resolved_tab_size(Platform::Lga1700Ddr4, "Summary", Some((580.0, 620.0)), None), (580.0, 620.0));
+        // Out-of-range values clamp to the configured tab size bounds.
+        assert_eq!(
+            resolved_tab_size(Platform::Am5, "Timings", Some((200.0, 9000.0)), None),
+            (crate::ui::prefs::TAB_WIDTH_RANGE.0, crate::ui::prefs::TAB_HEIGHT_RANGE.1)
+        );
+        // Capped to the active monitor when known.
+        assert_eq!(
+            resolved_tab_size(Platform::Am5, "Timings", Some((2200.0, 1400.0)), Some(vec2(1920.0, 1080.0))),
+            (1920.0, 1080.0)
+        );
+        // None falls back to the platform preset.
+        assert_eq!(
+            resolved_tab_size(Platform::Lga1700Ddr4, "Summary", None, None),
+            window_size_for_tab(Platform::Lga1700Ddr4, "Summary", None)
+        );
     }
 
     #[test]
@@ -1233,7 +1498,7 @@ mod tests {
         // AM5 has no IMC or RTL page of its own, so those keep the base size.
         let am5 = tab_window_sizes(Platform::Am5);
         assert_eq!(am5.iter().find(|(t, _)| *t == "IMC").unwrap().1, (750.0, 1100.0));
-        assert_eq!(am5.iter().find(|(t, _)| *t == "Training").unwrap().1, (700.0, 650.0));
+        assert_eq!(am5.iter().find(|(t, _)| *t == "Training").unwrap().1, (640.0, 650.0));
         let ddr5 = tab_window_sizes(Platform::Lga1700Ddr5);
         assert_eq!(ddr5, LGA1700_DDR5_TAB_WINDOW_SIZES.to_vec());
         assert_eq!(tab_window_sizes(Platform::Lga1700Ddr4), TAB_WINDOW_SIZES.to_vec());
@@ -1263,13 +1528,13 @@ mod tests {
         // IMC is 1100 tall on DDR4; a 1080p screen leaves 960.
         assert_eq!(window_size_for_tab(Platform::Lga1700Ddr4, "IMC", Some(1080.0)), (750.0, 960.0));
         // Never below the minimum, however small the screen.
-        assert_eq!(window_size_for_tab(Platform::Am5, "Summary", Some(600.0)).1, MIN_WINDOW_HEIGHT);
+        assert_eq!(window_size_for_tab(Platform::Am5, "Summary", Some(450.0)).1, MIN_WINDOW_HEIGHT);
     }
 
     #[test]
     fn the_window_opens_where_the_tallest_tab_fits() {
-        // 1920x1080: Training is the tallest LGA1700 DDR5 tab at 950.
-        assert_eq!(startup_position(Platform::Lga1700Ddr5, vec2(1920.0, 1080.0)), pos2(610.0, 65.0));
+        // 1920x1080: Training is the tallest LGA1700 DDR5 tab at 950, Summary is 640 wide.
+        assert_eq!(startup_position(Platform::Lga1700Ddr5, vec2(1920.0, 1080.0)), pos2(640.0, 65.0));
     }
 
     #[test]
@@ -1320,12 +1585,12 @@ mod tests {
 
     #[test]
     fn the_notice_breaks_where_the_summary_width_puts_it() {
-        // wraplength=self.WINDOW_WIDTH - 40: 735 on the base table, 660 on
-        // LGA1700 DDR5 and AM5, whichever tab is open.
-        assert_eq!(notice_wrap_width(Platform::Lga1700Ddr4), 735.0);
-        assert_eq!(notice_wrap_width(Platform::Lga1851), 735.0);
-        assert_eq!(notice_wrap_width(Platform::Lga1700Ddr5), 660.0);
-        assert_eq!(notice_wrap_width(Platform::Am5), 660.0);
+        // wraplength=self.WINDOW_WIDTH - 40: 600 on the 640px Summary width,
+        // whichever tab is open.
+        assert_eq!(notice_wrap_width(Platform::Lga1700Ddr4), 600.0);
+        assert_eq!(notice_wrap_width(Platform::Lga1851), 600.0);
+        assert_eq!(notice_wrap_width(Platform::Lga1700Ddr5), 600.0);
+        assert_eq!(notice_wrap_width(Platform::Am5), 600.0);
     }
 
     #[test]

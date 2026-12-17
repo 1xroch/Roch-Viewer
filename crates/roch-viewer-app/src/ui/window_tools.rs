@@ -269,6 +269,23 @@ pub fn apply_opacity(window: HWND, alpha: u8) {
     }
 }
 
+/// Ask Windows to trim cold pages out of this process's working set once the
+/// window has settled or been minimized. Zero behavioral impact: any hot page
+/// faults back in immediately, while one-time startup allocations stop sitting
+/// in resident RAM.
+#[cfg(windows)]
+pub fn trim_working_set() {
+    use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: safe query/hint on our own current process pseudo-handle.
+    unsafe {
+        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

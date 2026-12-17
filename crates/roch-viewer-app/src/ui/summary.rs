@@ -22,7 +22,7 @@ use rochviewer::display_values::{module_pair_text, summary_compact_ohm};
 use rochviewer::platform_profiles::Platform;
 use rochviewer::row::Row;
 
-use super::draw::{self, COLUMN_GAP, DETAIL_COLUMN_GAP, Edge, PANEL_GAP, PANEL_PADX, PANEL_PADY};
+use super::draw::{self, Edge, PANEL_PADX};
 use super::layout::{
     AM5_SUMMARY_OMITTED, AM5_SUMMARY_PHY_NAMES, AM5_SUMMARY_TIMING_PRIORITY, INTEL_DDR5_SUMMARY_ADDED,
     INTEL_DDR5_SUMMARY_OMITTED, SUMMARY_ABOUT_LABELS, SUMMARY_BASE_COLUMNS, SUMMARY_COLUMN_TAIL, SUMMARY_DIMM_RAIL_CATEGORIES,
@@ -394,15 +394,29 @@ fn line_value(ctx: &TabContext, line: &Line) -> (String, String, Color32) {
     }
 }
 
+/// Tighter spacing for Summary so its three panels sit snugly inside the
+/// compact Summary window while staying clear and balanced.
+const SUMMARY_ROW_HEIGHT: f32 = 18.0;
+const SUMMARY_PANEL_PADY: f32 = 3.0;
+const SUMMARY_PANEL_GAP: f32 = 5.0;
+const SUMMARY_COLUMN_GAP: f32 = 16.0;
+const SUMMARY_MIN_COLUMN_GAP: f32 = 4.0;
+const SUMMARY_PANEL_SPACING: f32 = 8.0;
+const SUMMARY_MIN_PANEL_SPACING: f32 = 4.0;
+const IDENTITY_PAIR_GAP: f32 = 20.0;
+const IDENTITY_MIN_LABEL_GAP: f32 = 6.0;
+const IDENTITY_MIN_PAIR_GAP: f32 = 10.0;
+
 /// Draw the Summary into `area`, the content rect under the tab strip.
 /// The timing columns' text and where each column starts and its values end.
 struct Columns {
     texts: Vec<Vec<(String, String, Color32)>>,
     edges: Vec<f32>,
     starts: Vec<f32>,
+    panel_spacing: f32,
 }
 
-fn measure(painter: &egui::Painter, ctx: &TabContext, plan: &SummaryPlan, left: f32) -> Columns {
+fn measure(painter: &egui::Painter, ctx: &TabContext, plan: &SummaryPlan, left: f32, available_width: Option<f32>) -> Columns {
     let font = theme::font(theme::FONT_SIZE);
     let width = |text: &str| draw::text_width(painter, text, &font);
     // Each timing column's lines as text.
@@ -443,31 +457,76 @@ fn measure(painter: &egui::Painter, ctx: &TabContext, plan: &SummaryPlan, left: 
             }
         }
     }
-    let edges: Vec<f32> = (0..count).map(|c| (names_w[c] + COLUMN_GAP + values_w[c]).max(headings_w[c])).collect();
+
+    let mut panel_spacing = SUMMARY_PANEL_SPACING;
+    let total_for = |edges: &[f32], spacing: f32| -> f32 {
+        if edges.is_empty() {
+            return 0.0;
+        }
+        let panels: f32 = edges.iter().map(|e| e + 2.0 * PANEL_PADX).sum();
+        panels + spacing * (edges.len().saturating_sub(1)) as f32
+    };
+    let edges_for = |gap: f32| -> Vec<f32> {
+        (0..count).map(|c| (names_w[c] + gap + values_w[c]).max(headings_w[c])).collect()
+    };
+
+    let mut edges = edges_for(SUMMARY_COLUMN_GAP);
+    if let Some(avail) = available_width
+        && count > 0
+    {
+        let natural = total_for(&edges, panel_spacing);
+        if avail > natural {
+            // Distribute spare room evenly across the columns so all panels
+            // stay balanced and column values align cleanly to each panel's
+            // right edge instead of leaving empty space on the last panel.
+            let extra = (avail - natural) / count as f32;
+            for edge in &mut edges {
+                *edge += extra;
+            }
+        } else if avail < natural {
+            // Shrink internal label-to-value gaps first, then inter-panel
+            // spacing, so narrower custom widths fit cleanly without clipping.
+            let min_edges = edges_for(SUMMARY_MIN_COLUMN_GAP);
+            let min_with_normal_spacing = total_for(&min_edges, panel_spacing);
+            if avail >= min_with_normal_spacing {
+                let span = (natural - min_with_normal_spacing).max(1.0);
+                let t = ((avail - min_with_normal_spacing) / span).clamp(0.0, 1.0);
+                let gap = SUMMARY_MIN_COLUMN_GAP + (SUMMARY_COLUMN_GAP - SUMMARY_MIN_COLUMN_GAP) * t;
+                edges = edges_for(gap);
+            } else {
+                edges = min_edges;
+                let min_total = total_for(&edges, SUMMARY_MIN_PANEL_SPACING);
+                let span = (min_with_normal_spacing - min_total).max(1.0);
+                let t = ((avail - min_total) / span).clamp(0.0, 1.0);
+                panel_spacing = SUMMARY_MIN_PANEL_SPACING + (SUMMARY_PANEL_SPACING - SUMMARY_MIN_PANEL_SPACING) * t;
+            }
+        }
+    }
+
+    let gutter = 2.0 * PANEL_PADX + panel_spacing;
     let mut starts = Vec::with_capacity(count);
     let mut x = left + PANEL_PADX;
     for edge in &edges {
         starts.push(x);
-        // Rounded up to an even width; see tabs::even_text_width.
-        x += edge + DETAIL_COLUMN_GAP + ((edge + DETAIL_COLUMN_GAP).round() as i64 % 2) as f32;
+        x += edge + gutter;
     }
-    Columns { texts, edges, starts }
+    Columns { texts, edges, starts, panel_spacing }
 }
 
 /// What the Summary needs: its columns' width at their content's size, and
 /// the height of its panels.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn needed_size(ui: &Ui, ctx: &TabContext, plan: &SummaryPlan) -> egui::Vec2 {
-    let columns = measure(ui.painter(), ctx, plan, 0.0);
+    let columns = measure(ui.painter(), ctx, plan, 0.0, None);
     let width = match (columns.starts.last(), columns.edges.last()) {
         (Some(start), Some(edge)) => start + edge + PANEL_PADX,
         _ => 0.0,
     };
-    let panel = |rows: usize| 2.0 * PANEL_PADY + theme::pitch(theme::ROW_HEIGHT) * rows as f32;
+    let panel = |rows: usize| 2.0 * SUMMARY_PANEL_PADY + theme::pitch(SUMMARY_ROW_HEIGHT) * rows as f32;
     let mut height = panel(plan.columns.iter().map(Vec::len).max().unwrap_or(0));
     for rows in [plan.identity.len(), plan.aligned.len()] {
         if rows > 0 {
-            height += panel(rows) + PANEL_GAP;
+            height += panel(rows) + SUMMARY_PANEL_GAP;
         }
     }
     egui::vec2(width, height)
@@ -479,86 +538,136 @@ pub fn show(ui: &mut Ui, ctx: &TabContext, plan: &SummaryPlan, area: Rect) {
     let font = theme::font(theme::FONT_SIZE);
     let painter = ui.painter_at(area);
     let width = |text: &str| draw::text_width(&painter, text, &font);
-    let pitch = theme::pitch(theme::ROW_HEIGHT);
-    let Columns { texts: columns, edges, starts } = measure(&painter, ctx, plan, area.left());
+    let pitch = theme::pitch(SUMMARY_ROW_HEIGHT);
+    let Columns { texts: columns, edges, starts, panel_spacing } = measure(&painter, ctx, plan, area.left(), Some(area.width()));
     let count = columns.len();
     let about_text = |pair: &AboutPair| (pair.label.clone(), ctx.compact_value(pair.index));
 
     let mut top = area.top();
     let full = |top: f32, rows: usize| {
-        Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), top + 2.0 * PANEL_PADY + pitch * rows as f32))
+        Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), top + 2.0 * SUMMARY_PANEL_PADY + pitch * rows as f32))
     };
 
     // The identity panel: each pair packed after the last, its name pushed
-    // out to the start of the timing column under it when it falls short.
-    // A value already wider than its column -- a long board name -- is left
-    // where it is rather than cut.
+    // out to the start of the timing column under it when the whole row still
+    // fits inside the panel. Narrower windows tighten the row's gaps instead
+    // of cutting off the trailing fields.
     if !plan.identity.is_empty() {
         let panel = full(top, plan.identity.len());
         draw::panel(&painter, panel, palette);
+        let row_painter = painter.with_clip_rect(panel.shrink(1.0));
+        let inner_width = (area.width() - 2.0 * PANEL_PADX).max(0.0);
+        let row_start = starts.first().copied().unwrap_or(area.left() + PANEL_PADX);
         for (n, pairs) in plan.identity.iter().enumerate() {
-            let rect = draw::row_rect(area.left(), area.right(), top + PANEL_PADY, pitch, n);
-            let mut x = starts[0];
-            for (i, pair) in pairs.iter().enumerate() {
-                if i > 0 && i < starts.len() {
+            let rect = draw::row_rect(area.left(), area.right(), top + SUMMARY_PANEL_PADY, pitch, n);
+            let measured: Vec<(String, f32, String, f32)> = pairs
+                .iter()
+                .map(|pair| {
+                    let (label, value) = about_text(pair);
+                    let lw = width(&label);
+                    let vw = width(&value);
+                    (label, lw, value, vw)
+                })
+                .collect();
+            let row_end = |snap: bool, label_gap: f32, pair_gap: f32| -> f32 {
+                let mut x = row_start;
+                for (i, (label, lw, _, vw)) in measured.iter().enumerate() {
+                    if snap && i > 0 && i < starts.len() {
+                        x = x.max(starts[i]);
+                    }
+                    if !label.is_empty() {
+                        x += *lw + label_gap;
+                    }
+                    x += *vw;
+                    if i + 1 < measured.len() {
+                        x += pair_gap;
+                    }
+                }
+                x - row_start
+            };
+            let (snap, label_gap, pair_gap) = if row_end(true, SUMMARY_COLUMN_GAP, IDENTITY_PAIR_GAP) <= inner_width {
+                (true, SUMMARY_COLUMN_GAP, IDENTITY_PAIR_GAP)
+            } else {
+                let packed = row_end(false, SUMMARY_COLUMN_GAP, IDENTITY_PAIR_GAP);
+                if packed <= inner_width {
+                    (false, SUMMARY_COLUMN_GAP, IDENTITY_PAIR_GAP)
+                } else {
+                    let tight = row_end(false, IDENTITY_MIN_LABEL_GAP, IDENTITY_MIN_PAIR_GAP);
+                    let span = (packed - tight).max(1.0);
+                    let t = ((inner_width - tight) / span).clamp(0.0, 1.0);
+                    (
+                        false,
+                        IDENTITY_MIN_LABEL_GAP + (SUMMARY_COLUMN_GAP - IDENTITY_MIN_LABEL_GAP) * t,
+                        IDENTITY_MIN_PAIR_GAP + (IDENTITY_PAIR_GAP - IDENTITY_MIN_PAIR_GAP) * t,
+                    )
+                }
+            };
+            let mut x = row_start;
+            for (i, (label, lw, value, vw)) in measured.iter().enumerate() {
+                if snap && i > 0 && i < starts.len() {
                     x = x.max(starts[i]);
                 }
-                let (label, value) = about_text(pair);
                 if !label.is_empty() {
-                    draw::text_in_row(&painter, rect, x, Edge::Left, &label, &font, palette.text);
-                    x += width(&label) + COLUMN_GAP;
+                    draw::text_in_row(&row_painter, rect, x, Edge::Left, label, &font, palette.text);
+                    x += *lw + label_gap;
                 }
-                draw::text_in_row(&painter, rect, x, Edge::Left, &value, &font, palette.value);
-                x += width(&value) + DETAIL_COLUMN_GAP;
+                draw::text_in_row(&row_painter, rect, x, Edge::Left, value, &font, palette.value);
+                x += *vw + pair_gap;
             }
         }
-        top = panel.bottom() + PANEL_GAP;
+        top = panel.bottom() + SUMMARY_PANEL_GAP;
     }
 
     // The clock block, on the columns.
     if !plan.aligned.is_empty() {
         let panel = full(top, plan.aligned.len());
         draw::panel(&painter, panel, palette);
+        let row_painter = painter.with_clip_rect(panel.shrink(1.0));
         for (n, row) in plan.aligned.iter().enumerate() {
-            let rect = draw::row_rect(area.left(), area.right(), top + PANEL_PADY, pitch, n);
+            let rect = draw::row_rect(area.left(), area.right(), top + SUMMARY_PANEL_PADY, pitch, n);
             for (c, pair) in row.iter().enumerate().take(count) {
                 let Some(pair) = pair else { continue };
                 let (label, value) = about_text(pair);
-                draw::text_in_row(&painter, rect, starts[c], Edge::Left, &label, &font, palette.text);
-                draw::text_in_row(&painter, rect, starts[c] + edges[c], Edge::Right, &value, &font, palette.value);
+                draw::text_in_row(&row_painter, rect, starts[c], Edge::Left, &label, &font, palette.text);
+                draw::text_in_row(&row_painter, rect, starts[c] + edges[c], Edge::Right, &value, &font, palette.value);
             }
         }
-        top = panel.bottom() + PANEL_GAP;
+        top = panel.bottom() + SUMMARY_PANEL_GAP;
     }
 
     // The timing columns, each on its own panel, all as tall as the tallest.
     let rows = columns.iter().map(Vec::len).max().unwrap_or(0);
-    let bottom = top + 2.0 * PANEL_PADY + pitch * rows as f32;
+    let bottom = top + 2.0 * SUMMARY_PANEL_PADY + pitch * rows as f32;
     let bold = theme::bold(theme::FONT_SIZE);
     for (c, (lines, kinds)) in columns.iter().zip(&plan.columns).enumerate() {
         let left = starts[c] - PANEL_PADX;
-        let right = if c + 1 == count { area.right() } else { starts[c + 1] - PANEL_PADX - super::draw::PANEL_COLUMN_SPACING };
+        let right = if c + 1 == count {
+            area.right().max(left)
+        } else {
+            (starts[c + 1] - PANEL_PADX - panel_spacing).max(left)
+        };
         let panel = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
         draw::panel(&painter, panel, palette);
+        let row_painter = painter.with_clip_rect(panel.shrink(1.0));
         let visible = lines.iter().zip(kinds).filter(|(_, line)| match line {
             Line::Row { index, .. } => ctx.matches_socket(&ctx.rows()[*index]),
             _ => true,
         });
         for (n, ((label, value, color), line)) in visible.enumerate() {
-            let rect = draw::row_rect(starts[c], right - PANEL_PADX, top + PANEL_PADY, pitch, n);
+            let rect = draw::row_rect(starts[c], (right - PANEL_PADX).max(starts[c]), top + SUMMARY_PANEL_PADY, pitch, n);
             // Row shading, when it is on; the default band is the
             // background, so this draws nothing unless asked.
-            draw::band(&painter, rect.expand2(vec2(PANEL_PADX - 1.0, 0.0)), palette, n % 2 == 1);
+            draw::band(&row_painter, rect.expand2(vec2(PANEL_PADX - 1.0, 0.0)), palette, n % 2 == 1);
             match line {
                 Line::Heading { .. } => {
-                    draw::text_in_row(&painter, rect, starts[c], Edge::Left, label, &bold, *color);
+                    draw::text_in_row(&row_painter, rect, starts[c], Edge::Left, label, &bold, *color);
                     continue;
                 }
                 Line::Blank => continue,
                 _ => {}
             }
-            draw::text_in_row(&painter, rect, starts[c], Edge::Left, label, &font, palette.text);
-            draw::text_in_row(&painter, rect, starts[c] + edges[c], Edge::Right, value, &font, *color);
+            draw::text_in_row(&row_painter, rect, starts[c], Edge::Left, label, &font, palette.text);
+            draw::text_in_row(&row_painter, rect, starts[c] + edges[c], Edge::Right, value, &font, *color);
         }
     }
 }

@@ -47,19 +47,33 @@ pub fn run() {
 
     let settings = settings::Settings::load();
     let prefs = prefs::Prefs::from_settings(settings.map());
+    theme::set_look(theme::Look::from_prefs(&prefs));
     let restore = prefs
         .remember_positions
         .then(|| prefs.positions.get("main").copied())
         .flatten()
         .filter(|&at| window_tools::on_screen(at));
     let platform = timing::span("detect platform", rochviewer::platform_profiles::active_platform);
-    let (width, height) = app::window_size_for_tab(platform, "Summary", None);
+    // Start font reads, backend table construction, row reader and module inventory BEFORE
+    // eframe creates the Win32/OpenGL window so they overlap with ~75 ms of GL context setup.
+    let preboot = app::PreBoot::start(&prefs);
+    let opening_tab = if prefs.remember_tab { prefs.last_tab.as_str() } else { "Summary" };
+    let (width, height) = if let Some(custom) = prefs.tab_sizes.get(opening_tab).copied() {
+        app::resolved_tab_size(platform, opening_tab, Some(custom), None)
+    } else {
+        let (w, h) = app::window_size_for_tab(platform, opening_tab, None);
+        let (across, down) = theme::size_factor();
+        (w * across, h * down)
+    };
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title(format!("{APP_NAME} {VERSION}"))
         .with_decorations(false)
         .with_inner_size([width, height])
         .with_min_inner_size([app::MIN_WINDOW_WIDTH, app::MIN_WINDOW_HEIGHT])
         .with_resizable(true);
+    if prefs.always_on_top {
+        viewport = viewport.with_window_level(eframe::egui::WindowLevel::AlwaysOnTop);
+    }
     #[cfg(not(windows))]
     {
         viewport = window_tools::floating(viewport).with_app_id(admin::APP_ID);
@@ -82,7 +96,7 @@ pub fn run() {
     let result = eframe::run_native(
         APP_NAME,
         options,
-        Box::new(move |cc| Ok(Box::new(app::TimingApp::new(cc, settings)))),
+        Box::new(move |cc| Ok(Box::new(app::TimingApp::new(cc, settings, preboot)))),
     );
     if let Err(error) = result {
         eprintln!("Could not open the window: {error}");

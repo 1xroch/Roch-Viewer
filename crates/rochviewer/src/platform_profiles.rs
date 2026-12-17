@@ -240,6 +240,12 @@ fn detect_from_os_metadata() -> Platform {
 
 /// Select a platform from OS metadata or the verified Z270 controller.
 pub fn detect_current_platform() -> Platform {
+    if let Some((vendor, cpu_name, types, board_product)) = wmi_util::fast_platform_metadata() {
+        let fast = classify_platform(&vendor, &cpu_name, &types, &board_product);
+        if fast != Platform::Unsupported {
+            return fast;
+        }
+    }
     let platform = detect_from_os_metadata();
     if platform == Platform::Unsupported && crate::intel::z270::detect_ddr4() {
         Platform::Z270Ddr4

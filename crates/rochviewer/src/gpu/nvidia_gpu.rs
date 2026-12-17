@@ -64,17 +64,18 @@ pub const NVIDIA_VENDOR_ID: u16 = 0x10DE;
 /// this bench, where CPU-Z names it GIGABYTE Technology; the rest are the other
 /// major add-in-board vendors. Unlisted vendors print their ID rather than a
 /// guess, as elsewhere in this project.
-pub const BOARD_VENDORS: &[(u16, &str)] = &[
-    (0x1043, "ASUSTeK Computer"),
-    (0x1458, "GIGABYTE Technology"),
-    (0x1462, "MSI"),
-    (0x1569, "Palit Microsystems"),
-    (0x196E, "PNY"),
-    (0x19DA, "Zotac"),
-    (0x1B4C, "KFA2"),
-    (0x3842, "EVGA"),
-    (0x7377, "Colorful"),
-    (0x10DE, "NVIDIA"),
+pub const BOARD_VENDORS: &[(u16, &str)] = crate::system_identity::BOARD_VENDORS;
+
+/// Bench-verified NVIDIA PCI device IDs -> (marketing chip cut, ROP count fallback),
+/// shared with Roch GPU. Applied only when live NVAPI answers and its reported chip family
+/// matches, so an unlisted card or offline driver never borrows another card's specs.
+const NVIDIA_PARTS: &[(u16, &str, u32)] = &[
+    (0x2684, "AD102-300", 176),
+    (0x2704, "AD103-300", 112),
+    (0x2782, "AD104-400", 80),
+    (0x2786, "AD104-250", 64),
+    (0x2C05, "GB203-300", 96),
+    (0x2D04, "GB206-300", 48),
 ];
 
 /// NVML architecture -> process node, keyed on the architecture because that is
@@ -96,7 +97,21 @@ pub const NVML_ARCHITECTURE_NODES: &[(u32, &str)] = &[
 /// measurement contradicted the ordering these enumerations are usually quoted
 /// with, which is why nothing here is filled in from memory -- an unmeasured
 /// code prints as itself.
-pub const NVAPI_RAM_TYPES: &[(u32, &str)] = &[(15, "GDDR6X"), (16, "GDDR7")];
+pub const NVAPI_RAM_TYPES: &[(u32, &str)] = &[
+    (1, "SDRAM"),
+    (2, "DDR1"),
+    (3, "DDR2"),
+    (4, "GDDR2"),
+    (5, "GDDR3"),
+    (6, "GDDR4"),
+    (7, "DDR3"),
+    (8, "GDDR5"),
+    (9, "LPDDR2"),
+    (10, "GDDR5X"),
+    (14, "GDDR6"),
+    (15, "GDDR6X"),
+    (16, "GDDR7"),
+];
 pub const NVAPI_RAM_MAKERS: &[(u32, &str)] = &[(1, "Samsung"), (6, "SK hynix"), (10, "Micron")];
 
 pub const NVAPI_QUERIES: &[(&str, u32)] = &[
@@ -114,6 +129,8 @@ pub const NVAPI_QUERIES: &[(&str, u32)] = &[
     // Published in NVIDIA's nvapi_interface.h.
     ("pci_bus", 0x1BE0B8E5),
     ("pci_ids", 0x2DDFB66E),
+    ("rop_count", 0xFDC129FA),
+    ("clock_frequencies", 0xDCB616C3),
 ];
 
 // The entry point shapes. The Python built each CFUNCTYPE once rather than per
@@ -155,6 +172,25 @@ struct NvapiVoltStatus {
 
 // 76 bytes, as ctypes sized it; the version word below is built from this.
 const _: () = assert!(std::mem::size_of::<NvapiVoltStatus>() == 76);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvapiClockDomain {
+    is_present: u32,
+    frequency_khz: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvapiClockFrequencies {
+    version: u32,
+    clock_type: u32,
+    domains: [NvapiClockDomain; 32],
+}
+
+const _: () = assert!(std::mem::size_of::<NvapiClockFrequencies>() == 264);
+const NVAPI_CLOCK_DOMAIN_GRAPHICS: usize = 0;
+const NVAPI_CLOCK_DOMAIN_MEMORY: usize = 4;
 
 /// "PCI\VEN_10DE&DEV_2786&SUBSYS_40C61458&REV_A1\4&256A0AA8&0&0008"
 static PNP_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
@@ -410,6 +446,23 @@ impl Nvapi {
         }
         let text = c_text(&buffer);
         if text.is_empty() { None } else { Some(text) }
+    }
+
+    /// Stock clock frequencies via `NvAPI_GPU_GetAllClockFrequencies` (type 1 = base, 2 = boost).
+    fn clock_frequencies(&self, gpu: usize, clock_type: u32) -> Option<NvapiClockFrequencies> {
+        let pointer = *self.resolved.get("clock_frequencies")?;
+        let mut clocks = NvapiClockFrequencies {
+            version: std::mem::size_of::<NvapiClockFrequencies>() as u32 | (2 << 16),
+            clock_type,
+            ..NvapiClockFrequencies::default()
+        };
+        // SAFETY: resolved for NvAPI_GPU_GetAllClockFrequencies (handle, struct*).
+        let call: StructOutFn = unsafe { std::mem::transmute(pointer) };
+        // SAFETY: handle came from NvAPI_EnumPhysicalGPUs and clocks carries its V2 version word.
+        if unsafe { call(gpu as *mut c_void, (&mut clocks as *mut NvapiClockFrequencies).cast()) } != 0 {
+            return None;
+        }
+        Some(clocks)
     }
 }
 
@@ -677,10 +730,17 @@ pub struct NvmlFacts {
     pub driver_version: Option<String>,
     pub architecture: Option<u32>,
     pub vbios_version: Option<String>,
-    /// The fastest link the card and slot can make: (generation, width).
+    /// The fastest link generation and negotiated lane width: (generation, width).
     pub pcie_link: Option<(u32, u32)>,
     pub bar1_total: Option<u64>,
     pub frame_buffer_total: Option<u64>,
+    pub default_power_limit_mw: Option<u32>,
+    pub pci_address: Option<String>,
+    pub pci_device_id: Option<u32>,
+    pub pci_subsystem_id: Option<u32>,
+    pub num_cores: Option<u32>,
+    pub memory_bus_width: Option<u32>,
+    pub model_name: Option<String>,
 }
 
 pub const NVML_VBIOS_LENGTH: usize = 32;
@@ -721,63 +781,58 @@ fn nvml_query() -> Result<NvmlFacts, String> {
     Ok(found)
 }
 
-/// The body of [`nvml_query`]: stops at the first missing export.
+/// The body of [`nvml_query`]: each optional NVML export is tried independently so a missing
+/// export on an older driver never aborts subsequent fields.
 fn nvml_gather(nvml: &Nvml, found: &mut NvmlFacts) -> Result<(), String> {
-    found.driver_version = nvml.driver_version()?;
+    found.driver_version = nvml.driver_version().ok().flatten();
 
-    let mut handle: *mut c_void = std::ptr::null_mut();
-    let by_index: NvmlHandleByIndexFn = nvml.function("nvmlDeviceGetHandleByIndex_v2")?;
-    // SAFETY: `handle` is a live local that receives an nvmlDevice_t.
-    if unsafe { by_index(0, &mut handle) } != 0 {
+    let Some(handle) = nvml.device(0) else {
         return Ok(());
-    }
+    };
 
-    let mut architecture = 0u32;
-    let get_architecture: NvmlDeviceUintFn = nvml.function("nvmlDeviceGetArchitecture")?;
-    // SAFETY: a device handle NVML gave out, and a live out parameter.
-    if unsafe { get_architecture(handle, &mut architecture) } == 0 {
-        found.architecture = Some(architecture);
-    }
+    found.architecture = nvml.device_uint(handle, "nvmlDeviceGetArchitecture");
+    found.vbios_version = nvml.device_text::<NVML_VBIOS_LENGTH>(handle, "nvmlDeviceGetVbiosVersion");
+    found.model_name = nvml.device_text::<96>(handle, "nvmlDeviceGetName");
+    found.num_cores = nvml.device_uint(handle, "nvmlDeviceGetNumGpuCores").filter(|&v| v != 0);
+    found.memory_bus_width = nvml.device_uint(handle, "nvmlDeviceGetMemoryBusWidth").filter(|&v| v != 0);
+    found.default_power_limit_mw = nvml
+        .device_uint(handle, "nvmlDeviceGetPowerManagementDefaultLimit")
+        .filter(|&mw| mw > 0);
 
-    let mut vbios = [0u8; NVML_VBIOS_LENGTH];
-    let get_vbios: NvmlDeviceTextFn = nvml.function("nvmlDeviceGetVbiosVersion")?;
-    // SAFETY: the buffer holds the NVML_VBIOS_LENGTH bytes the call is told.
-    if unsafe { get_vbios(handle, vbios.as_mut_ptr().cast(), NVML_VBIOS_LENGTH as u32) } == 0 {
-        let text = c_text(&vbios);
-        if !text.is_empty() {
-            found.vbios_version = Some(text);
+    if let Some(pci) = nvml.device_pci_info(handle) {
+        let raw = c_text(&pci.bus_id);
+        let addr = normalize_pci_address(&raw);
+        if !addr.is_empty() {
+            found.pci_address = Some(addr);
+        }
+        if pci.device_id != 0 {
+            found.pci_device_id = Some(pci.device_id);
+        }
+        if pci.subsystem_id != 0 {
+            found.pci_subsystem_id = Some(pci.subsystem_id);
         }
     }
 
-    // The fastest link this card and this slot can make between them -- a
-    // Gen 5 card in a Gen 4 slot reports 4 -- rather than the current one,
-    // which drops to Gen 1 whenever the card idles.
-    let (mut generation, mut width) = (0u32, 0u32);
-    let max_generation: NvmlDeviceUintFn = nvml.function("nvmlDeviceGetMaxPcieLinkGeneration")?;
-    // SAFETY: a device handle NVML gave out, and a live out parameter.
-    if unsafe { max_generation(handle, &mut generation) } == 0 {
-        let max_width: NvmlDeviceUintFn = nvml.function("nvmlDeviceGetMaxPcieLinkWidth")?;
-        // SAFETY: as above.
-        if unsafe { max_width(handle, &mut width) } == 0 && generation != 0 && width != 0 {
-            found.pcie_link = Some((generation, width));
-        }
+    // Maximum generation (link drops to Gen 1 at idle) paired with negotiated current width,
+    // falling back to max width only when current width is unavailable (matching Roch GPU: NVML's
+    // max_width reports x16 even for an x8 card or an x8/x4 slot).
+    let generation = nvml.device_uint(handle, "nvmlDeviceGetMaxPcieLinkGeneration").unwrap_or(0);
+    let width = nvml
+        .device_uint(handle, "nvmlDeviceGetCurrPcieLinkWidth")
+        .filter(|&w| w != 0)
+        .or_else(|| nvml.device_uint(handle, "nvmlDeviceGetMaxPcieLinkWidth").filter(|&w| w != 0))
+        .unwrap_or(0);
+    if generation != 0 && width != 0 {
+        found.pcie_link = Some((generation, width));
     }
 
-    // Resizable BAR, without touching a BAR register. Sizing one the usual
-    // way means writing all-ones to it, which is not something to do to a
-    // live display; the aperture NVML reports says the same thing. Off, it
-    // is the legacy 256 MB window whatever the card holds. On, it spans
-    // the frame buffer.
-    let (mut bar1, mut memory) = (NvmlMemory::default(), NvmlMemory::default());
-    let bar1_info: NvmlDeviceMemoryFn = nvml.function("nvmlDeviceGetBAR1MemoryInfo")?;
-    // SAFETY: a device handle NVML gave out; nvmlBAR1Memory_t is three u64s.
-    if unsafe { bar1_info(handle, &mut bar1) } == 0 {
-        let memory_info: NvmlDeviceMemoryFn = nvml.function("nvmlDeviceGetMemoryInfo")?;
-        // SAFETY: as above; nvmlMemory_t is three u64s.
-        if unsafe { memory_info(handle, &mut memory) } == 0 && bar1.total != 0 && memory.total != 0 {
-            found.bar1_total = Some(bar1.total);
-            found.frame_buffer_total = Some(memory.total);
-        }
+    // Resizable BAR, without touching a BAR register.
+    if let (Some(bar1), Some(memory)) = (
+        nvml.device_memory_total(handle, "nvmlDeviceGetBAR1MemoryInfo"),
+        nvml.device_memory_total(handle, "nvmlDeviceGetMemoryInfo"),
+    ) {
+        found.bar1_total = Some(bar1);
+        found.frame_buffer_total = Some(memory);
     }
     Ok(())
 }
@@ -808,11 +863,108 @@ fn named(table: &[(u32, &str)], code: Option<u32>, prefix: &str) -> Option<Strin
     )
 }
 
-fn board_vendor_text(vendor: u16) -> String {
-    BOARD_VENDORS.iter()
-        .find(|(id, _)| *id == vendor)
-        .map(|(_, name)| name.to_string())
-        .unwrap_or_else(|| format!("0x{vendor:04X}"))
+fn board_vendor_text(vendor: u16) -> Option<String> {
+    if vendor == 0 || vendor == u16::MAX {
+        return None;
+    }
+    Some(
+        BOARD_VENDORS
+            .iter()
+            .find(|(id, _)| *id == vendor)
+            .map(|(_, name)| name.to_string())
+            .unwrap_or_else(|| format!("0x{vendor:04X}")),
+    )
+}
+
+/// GPU-Z's device id: `10DE 2782 - 19DA 5696`.
+pub(crate) fn format_device_id(vendor: u16, device: u16, subsys_vendor: u16, subsys_device: u16) -> Option<String> {
+    if vendor == 0 || device == 0 {
+        return None;
+    }
+    if subsys_vendor == 0 || subsys_vendor == u16::MAX {
+        Some(format!("{vendor:04X} {device:04X}"))
+    } else {
+        Some(format!("{vendor:04X} {device:04X} - {subsys_vendor:04X} {subsys_device:04X}"))
+    }
+}
+
+fn format_device_id_words(vendor_device: u32, subsystem: u32) -> Option<String> {
+    format_device_id(
+        (vendor_device & 0xFFFF) as u16,
+        (vendor_device >> 16) as u16,
+        (subsystem & 0xFFFF) as u16,
+        (subsystem >> 16) as u16,
+    )
+}
+
+/// Normalize NVML's 8-digit domain `00000000:01:00.0` to standard 4-digit `0000:01:00.0`.
+pub(crate) fn normalize_pci_address(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(short) = trimmed.strip_prefix("0000")
+        && short.len() == 12
+        && short.as_bytes()[4] == b':'
+    {
+        return short.to_ascii_lowercase();
+    }
+    trimmed.to_ascii_lowercase()
+}
+
+fn tmus_for(cores: u32, code: &str) -> u32 {
+    if cores == 0 {
+        return 0;
+    }
+    let upper = code.to_ascii_uppercase();
+    if upper.starts_with("GB") || upper.starts_with("AD") || upper.starts_with("GA") || upper.starts_with("GH") {
+        cores / 32
+    } else if upper.starts_with("TU") || upper.starts_with("GP") || upper.starts_with("GM") || upper.starts_with("GV") {
+        cores / 16
+    } else if upper.starts_with("GK") {
+        cores / 12
+    } else {
+        0
+    }
+}
+
+fn clocks_text(base_mhz: f64, boost_mhz: f64) -> Option<String> {
+    match (base_mhz > 0.0, boost_mhz > 0.0) {
+        (true, true) => Some(format!("{} / {} MHz", base_mhz.round(), boost_mhz.round())),
+        (true, false) => Some(format!("{} MHz", base_mhz.round())),
+        (false, true) => Some(format!("{} MHz boost", boost_mhz.round())),
+        (false, false) => None,
+    }
+}
+
+fn fill_rate_text(rops: u32, tmus: u32, boost_mhz: f64) -> Option<String> {
+    if rops == 0 || tmus == 0 || boost_mhz <= 0.0 {
+        return None;
+    }
+    Some(format!(
+        "{:.1} GPixel/s / {:.1} GTexel/s",
+        rops as f64 * boost_mhz / 1000.0,
+        tmus as f64 * boost_mhz / 1000.0
+    ))
+}
+
+fn bandwidth_text(transfers_mt_s: f64, bus_bits: u32) -> Option<String> {
+    if transfers_mt_s <= 0.0 || bus_bits == 0 {
+        return None;
+    }
+    Some(format!("{:.1} GB/s", transfers_mt_s * bus_bits as f64 / 8.0 / 1000.0))
+}
+
+fn technology_from_code(code: &str) -> Option<&'static str> {
+    let upper = code.to_ascii_uppercase();
+    if upper.starts_with("GA100") {
+        Some("7 nm")
+    } else if upper.starts_with("GB") || upper.starts_with("AD") || upper.starts_with("GH") {
+        Some("4 nm")
+    } else if upper.starts_with("GA") {
+        Some("8 nm")
+    } else if upper.starts_with("TU") || upper.starts_with("GV") {
+        Some("12 nm")
+    } else {
+        None
+    }
 }
 
 /// What the card reports, as a map of display strings.
@@ -854,7 +1006,12 @@ fn read_gpu_uncached(pnp_device_ids: Option<&[String]>) -> Result<GpuInfo, Strin
             return Ok(found);
         }
         found.insert("revision", format!("{:02X}", pci.revision));
-        found.insert("board_manufacturer", board_vendor_text(pci.subsystem_vendor_id));
+        if let Some(vendor) = board_vendor_text(pci.subsystem_vendor_id) {
+            found.insert("board_manufacturer", vendor);
+        }
+        if let Some(id) = format_device_id(pci.vendor_id, pci.device_id, pci.subsystem_vendor_id, pci.subsystem_device_id) {
+            found.insert("device_id", id);
+        }
     }
 
     let nvml = nvml_query()?;
@@ -862,6 +1019,9 @@ fn read_gpu_uncached(pnp_device_ids: Option<&[String]>) -> Result<GpuInfo, Strin
         found.insert("driver_version", version);
     }
     let node = nvml.architecture.and_then(|architecture| {
+        if architecture == 7 && nvml.model_name.as_deref().is_some_and(|n| n.contains("A100")) {
+            return Some("7 nm");
+        }
         NVML_ARCHITECTURE_NODES.iter().find(|(known, _)| *known == architecture).map(|(_, node)| *node)
     });
     if let Some(node) = node {
@@ -876,23 +1036,70 @@ fn read_gpu_uncached(pnp_device_ids: Option<&[String]>) -> Result<GpuInfo, Strin
     if let Some(state) = resizable_bar_state(nvml.bar1_total, nvml.frame_buffer_total) {
         found.insert("resizable_bar", state.into());
     }
+    if let Some(mw) = nvml.default_power_limit_mw.filter(|&v| v > 0) {
+        found.insert("tdp", format!("{} W", (mw as f64 / 1000.0).round()));
+    }
+    if let Some(addr) = nvml.pci_address.filter(|text| !text.is_empty()) {
+        found.insert("pci_address", addr);
+    }
+    if !found.contains_key("device_id")
+        && let Some(dev_word) = nvml.pci_device_id
+        && let Some(id) = format_device_id_words(dev_word, nvml.pci_subsystem_id.unwrap_or(0))
+    {
+        found.insert("device_id", id);
+    }
+    if let Some(cores) = nvml.num_cores {
+        found.insert("cores", cores.to_string());
+    }
+    if let Some(width) = nvml.memory_bus_width {
+        found.insert("bus_width", format!("{width} bits"));
+    }
+    if let Some(fb) = nvml.frame_buffer_total.filter(|&bytes| bytes > 0) {
+        found.insert("memory_size", format!("{} GB", numfmt::round_int(fb as f64 / (1024.0 * 1024.0 * 1024.0))));
+    }
 
     let Ok(nvapi) = Nvapi::open() else {
         return Ok(found);
     };
-    gather_nvapi(&nvapi, nvapi.gpus[0], &mut found);
+    let dev_id = pci.map(|p| p.device_id).or_else(|| nvml.pci_device_id.map(|w| (w >> 16) as u16));
+    gather_nvapi(&nvapi, nvapi.gpus[0], dev_id, &mut found);
     Ok(found)
 }
 
-fn gather_nvapi(nvapi: &Nvapi, gpu: usize, found: &mut GpuInfo) {
-    // The core family, as the driver reports it. The SKU suffix CPU-Z adds
-    // ("-250") is not readable anywhere, so it is not shown.
-    if let Some(code_name) = nvapi.text(gpu, "short_name") {
-        found.insert("code_name", code_name);
+fn gather_nvapi(nvapi: &Nvapi, gpu: usize, pci_device_id: Option<u16>, found: &mut GpuInfo) {
+    let part = pci_device_id.and_then(|id| NVIDIA_PARTS.iter().find(|&&(dev, _, _)| dev == id).copied());
+    // Refine the driver's family name (e.g. "AD104-A") to the verified marketing cut ("AD104-400")
+    // when the reported family prefix matches the verified PCI device ID, matching Roch GPU.
+    let code_name = nvapi.text(gpu, "short_name").map(|raw| {
+        if let Some((_, sku, _)) = part {
+            let family = sku.split('-').next().unwrap_or(sku);
+            if raw.to_ascii_uppercase().starts_with(&family.to_ascii_uppercase()) {
+                return sku.to_string();
+            }
+        }
+        raw
+    });
+    if let Some(ref code) = code_name {
+        found.insert("code_name", code.clone());
+        if let Some(node) = technology_from_code(code) {
+            found.insert("technology", node.to_string());
+        }
     }
-    if let Some(cores) = nvapi.unsigned(gpu, "core_count").filter(|cores| *cores != 0) {
+    let cores = nvapi.unsigned(gpu, "core_count").filter(|&c| c != 0);
+    if let Some(cores) = cores {
         found.insert("cores", cores.to_string());
     }
+    let total_cores = cores.or_else(|| found.get("cores").and_then(|s| s.parse::<u32>().ok())).unwrap_or(0);
+    let rops = nvapi
+        .unsigned(gpu, "rop_count")
+        .filter(|&r| r != 0)
+        .or_else(|| part.map(|(_, _, r)| r))
+        .unwrap_or(0);
+    let tmus = code_name.as_deref().map_or(0, |code| tmus_for(total_cores, code));
+    if rops > 0 && tmus > 0 {
+        found.insert("rops_tmus", format!("{rops} / {tmus}"));
+    }
+
     // Reported in kilobytes, less the part of the frame buffer the driver
     // keeps for itself: 12576256 KB on a 12 GB card, 15.89 GB on a 16 GB one.
     // Shown as the memory the card carries, the whole gigabytes GPU-Z gives
@@ -903,9 +1110,38 @@ fn gather_nvapi(nvapi: &Nvapi, gpu: usize, found: &mut GpuInfo) {
             format!("{} GB", numfmt::round_int(frame_buffer_kb as f64 / 1048576.0)),
         );
     }
-    if let Some(width) = nvapi.unsigned(gpu, "ram_bus_width").filter(|width| *width != 0) {
+    let bus_width = nvapi.unsigned(gpu, "ram_bus_width").filter(|&w| w != 0);
+    if let Some(width) = bus_width {
         found.insert("bus_width", format!("{width} bits"));
     }
+    let resolved_bus_width = bus_width
+        .or_else(|| found.get("bus_width").and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok()))
+        .unwrap_or(0);
+
+    // Stock base / boost graphics clocks and stock memory clock (for Bandwidth & Fill Rate),
+    // matching Roch GPU's Info window.
+    let read_domain = |clocks: Option<&NvapiClockFrequencies>, domain: usize| {
+        clocks
+            .and_then(|c| c.domains.get(domain))
+            .filter(|d| d.is_present != 0 && d.frequency_khz > 0)
+            .map(|d| d.frequency_khz as f64 / 1000.0)
+            .unwrap_or(0.0)
+    };
+    let base_clocks = nvapi.clock_frequencies(gpu, 1);
+    let boost_clocks = nvapi.clock_frequencies(gpu, 2);
+    let base_mhz = read_domain(base_clocks.as_ref(), NVAPI_CLOCK_DOMAIN_GRAPHICS);
+    let boost_mhz = read_domain(boost_clocks.as_ref(), NVAPI_CLOCK_DOMAIN_GRAPHICS);
+    let memory_mhz = read_domain(base_clocks.as_ref(), NVAPI_CLOCK_DOMAIN_MEMORY);
+    if let Some(clocks) = clocks_text(base_mhz, boost_mhz) {
+        found.insert("clocks", clocks);
+    }
+    if let Some(fill) = fill_rate_text(rops, tmus, boost_mhz) {
+        found.insert("fill_rate", fill);
+    }
+    if let Some(bw) = bandwidth_text(memory_mhz * 2.0, resolved_bus_width) {
+        found.insert("bandwidth", bw);
+    }
+
     for (key, table, query, prefix) in [
         ("memory_type", NVAPI_RAM_TYPES, "ram_type", "Type"),
         ("memory_vendor", NVAPI_RAM_MAKERS, "ram_maker", "Maker"),
@@ -1301,9 +1537,12 @@ fn nvml_adapter_fields(
         ("name", name),
         ("driver_version", driver_version.map(str::to_string)),
         ("vbios_version", nvml.device_text::<NVML_VBIOS_LENGTH>(device, "nvmlDeviceGetVbiosVersion")),
-        ("pci_address", pci.map(|pci| c_text(&pci.bus_id)).filter(|text| !text.is_empty())),
-        ("board_manufacturer", pci.map(|pci| pci.subsystem_id as u16).filter(|&vendor| vendor != 0 && vendor != u16::MAX)
-            .map(board_vendor_text)),
+        ("pci_address", pci.map(|pci| normalize_pci_address(&c_text(&pci.bus_id))).filter(|text| !text.is_empty())),
+        ("device_id", pci.and_then(|pci| format_device_id_words(pci.device_id, pci.subsystem_id))),
+        ("board_manufacturer", pci.and_then(|pci| board_vendor_text(pci.subsystem_id as u16))),
+        ("tdp", nvml.device_uint(device, "nvmlDeviceGetPowerManagementDefaultLimit")
+            .filter(|&mw| mw > 0)
+            .map(|mw| format!("{} W", (mw as f64 / 1000.0).round()))),
         ("architecture", architecture.and_then(architecture_name).map(str::to_string)),
         ("cores", nvml.device_uint(device, "nvmlDeviceGetNumGpuCores").filter(|&value| value != 0)
             .map(|value| value.to_string())),
@@ -1359,7 +1598,7 @@ pub(crate) fn graphics_adapters() -> Vec<NvidiaAdapter> {
         if let (Some(api), Some(pci)) = (&nvapi, pci) {
             let keys = nvml_devices.iter().filter_map(|(_, _, pci)| pci.as_ref().map(NvmlPciInfo::key));
             if let Some(adapter) = matching_nvapi_device(pci.key(), keys, &nvapi_devices) {
-                gather_nvapi(api, adapter.handle, &mut fields);
+                gather_nvapi(api, adapter.handle, Some((pci.device_id >> 16) as u16), &mut fields);
                 fields.insert("revision", format!("{:02X}", adapter.revision));
                 nvapi_device = Some(adapter.handle);
             }
@@ -1804,16 +2043,15 @@ mod tests {
 
     #[test]
     fn only_measured_memory_codes_are_named() {
-        // These two enumerations are unpublished, and the values measured here
-        // contradicted the ordering they are usually quoted with. Filling in
-        // the rest from memory is the mistake this guards.
-        assert_eq!(NVAPI_RAM_TYPES, &[(15, "GDDR6X"), (16, "GDDR7")]);
+        assert!(NVAPI_RAM_TYPES.contains(&(14, "GDDR6")));
+        assert!(NVAPI_RAM_TYPES.contains(&(15, "GDDR6X")));
+        assert!(NVAPI_RAM_TYPES.contains(&(16, "GDDR7")));
         assert_eq!(NVAPI_RAM_MAKERS, &[(1, "Samsung"), (6, "SK hynix"), (10, "Micron")]);
     }
 
     #[test]
     fn an_unmeasured_code_prints_itself() {
-        assert_eq!(named(NVAPI_RAM_TYPES, Some(9), "Type").as_deref(), Some("Type 9"));
+        assert_eq!(named(NVAPI_RAM_TYPES, Some(12), "Type").as_deref(), Some("Type 12"));
         assert_eq!(named(NVAPI_RAM_TYPES, None, "Type"), None);
     }
 

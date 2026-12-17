@@ -78,16 +78,23 @@ static PNP_IDENTITY: LazyLock<Regex> = LazyLock::new(|| {
 pub const BOARD_VENDORS: &[(u16, &str)] = &[
     (0x1002, "AMD"),
     (0x1043, "ASUSTeK Computer"),
+    (0x10B0, "Gainward"),
     (0x1458, "GIGABYTE Technology"),
     (0x1462, "MSI"),
     (0x148C, "PowerColor"),
     (0x1569, "Palit Microsystems"),
+    (0x1682, "XFX"),
     (0x174B, "Sapphire Technology"),
+    (0x1849, "ASRock"),
     (0x196E, "PNY"),
     (0x19DA, "Zotac"),
+    (0x19F1, "Inno3D"),
+    (0x1B4C, "KFA2"),
     (0x1DA2, "Sapphire Technology"),
     (0x1EAE, "XFX"),
     (0x3842, "EVGA"),
+    (0x7377, "Colorful"),
+    (0x8086, "Intel"),
     (0x10DE, "NVIDIA"),
 ];
 
@@ -269,7 +276,7 @@ pub(crate) fn parse_pnp_identity(pattern: &Regex, pnp_device_id: &str) -> Option
 
 /// Who assembled the board, or its ID when the table does not name it.
 pub fn board_vendor(subsystem_vendor_id: Option<u16>) -> Option<String> {
-    let vendor = subsystem_vendor_id?;
+    let vendor = subsystem_vendor_id.filter(|&id| id != 0 && id != u16::MAX)?;
     Some(
         BOARD_VENDORS
             .iter()

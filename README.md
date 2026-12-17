@@ -4,6 +4,14 @@ A read-only tool for memory timings, hardware details and live telemetry on Inte
 
 ![Roch Viewer 1.2.0 showing DDR4-2400 timings on a STRIX Z270E GAMING](assets/screenshots/z270-summary.png)
 
+## What's new in 1.2.0
+
+- **Intel Z270 DDR4 support:** controller timings, SPD comparison, rank/byte training, DDR4 MR2/MR6 comparisons, board voltages, rail history, and multi-GPU NVIDIA readings.
+- **Per-tab window sizes & tighter defaults:** set custom width and height per tab in Settings, with more compact default layouts for Summary, Training, RTL, and Voltages.
+- **Configurable screenshot folder:** choose, open, or reset the screenshot save directory in Settings.
+- **Motherboard-focused Telemetry & titlebar fix:** Telemetry cleanly shows all motherboard sensors (leaving full GPU/system monitoring to Roch Monitor), and fixed the dark/light titlebar flash when opening Telemetry or Advanced windows.
+- **GPU Info parity & performance:** aligned GPU System Info rows with Roch GPU, made startup and tab switching significantly faster (instant same-frame resize/repaint, lock-free snapshots, CPUID+SMBIOS detection), and trimmed idle CPU/RAM usage and binary size.
+
 ## Supported platforms
 
 | Platform | Memory | Windows | Linux |

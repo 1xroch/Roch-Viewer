@@ -73,9 +73,49 @@ impl Settings {
     }
 
     pub fn save_to(&mut self, path: &std::path::Path, key: &str, value: Value) {
+        self.save_many_to(path, &[(key, value)]);
+    }
+
+    /// Merge several settings into the file in a single read-modify-write.
+    pub fn save_many(&mut self, entries: &[(&str, Value)]) {
+        self.save_many_to(&Self::path(), entries);
+    }
+
+    /// Update in-memory settings immediately and write the file on a background
+    /// thread so tab clicks and preference saves never stall the UI thread.
+    pub fn save_many_async(&mut self, entries: &[(&str, Value)]) {
+        for (key, value) in entries {
+            self.values.insert((*key).to_string(), value.clone());
+        }
+        let path = Self::path();
+        let owned: Vec<(String, Value)> = entries.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
+        let _ = std::thread::Builder::new()
+            .name("settings-save".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                static FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let mut current = Self::load_from(&path);
+                for (key, value) in owned {
+                    current.values.insert(key, value);
+                }
+                let result = path
+                    .parent()
+                    .map(std::fs::create_dir_all)
+                    .unwrap_or(Ok(()))
+                    .and_then(|_| std::fs::write(&path, Value::Object(current.values).to_string()));
+                if let Err(error) = result {
+                    eprintln!("Could not save settings: {error}");
+                }
+            });
+    }
+
+    pub fn save_many_to(&mut self, path: &std::path::Path, entries: &[(&str, Value)]) {
         // Re-read first: another window of this program may have saved since.
         let mut current = Self::load_from(path);
-        current.values.insert(key.to_string(), value);
+        for (key, value) in entries {
+            current.values.insert((*key).to_string(), value.clone());
+        }
         self.values = current.values.clone();
         let result = path
             .parent()
@@ -83,7 +123,7 @@ impl Settings {
             .unwrap_or(Ok(()))
             .and_then(|_| std::fs::write(path, Value::Object(current.values).to_string()));
         if let Err(error) = result {
-            eprintln!("Could not save setting {key}: {error}");
+            eprintln!("Could not save settings: {error}");
         }
     }
 

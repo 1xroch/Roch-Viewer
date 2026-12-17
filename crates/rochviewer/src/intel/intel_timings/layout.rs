@@ -15,7 +15,7 @@ use super::build::Build;
 use super::dict::{DUAL_KEYS, T, V, bits, is_dual_timing, lazy, partition};
 use super::formulas::Table;
 use super::identity::{
-    DDR5_GPU_ROWS, GPU_ROWS, dimm_field, get_bios_date, get_chipset_name, get_core_types, get_cpu_codename,
+    GPU_ROWS, dimm_field, get_bios_date, get_chipset_name, get_core_types, get_cpu_codename,
     get_cpu_package, get_cpu_signature, get_cpu_technology, get_gpu_driver_date, get_gpu_name, get_lpcio_name,
     get_memory_type, get_motherboard_version, get_os_edition, get_os_version, get_platform_name, get_slots_used,
     get_southbridge_name, gpu_field,
@@ -219,9 +219,10 @@ pub const SYSTEM_INFO_SECTIONS: &[(&str, &str, &[&str])] = &[
         "Graphics",
         "Right",
         &[
-            "GPU", "Board Manufacturer", "GPU Code Name", "GPU Revision", "Cores", "GPU Technology", "Memory Size",
-            "Memory Type", "Memory Vendor", "Bus Width", "Resizable BAR", "PCIe Link", "VBIOS Version",
-            "Driver Version", "Driver Date",
+            "GPU", "Board Manufacturer", "GPU Code Name", "GPU Revision", "Device ID", "Cores", "ROPs / TMUs",
+            "Base / Boost Clock", "Pixel / Texture Fill", "Default Power Limit", "GPU Technology", "Memory Size",
+            "Memory Type", "Memory Vendor", "Bus Width", "Bandwidth", "Resizable BAR", "PCIe Link", "VBIOS Version",
+            "PCI Bus Address", "Driver Version", "Driver Date",
         ],
     ),
 ];
@@ -1071,14 +1072,6 @@ impl Build {
             // Enabled cores by type, under the count they make up. Placed here;
             // SYSTEM_INFO_SECTIONS puts every row in its final order.
             self.place_system_info_rows("Cores / Threads", vec![row("Core Types", lazy(get_core_types), None)], true);
-            let ddr5_gpu: Vec<T> = DDR5_GPU_ROWS
-                .iter()
-                .map(|(label, field)| {
-                    let field: &'static str = field;
-                    row(label, lazy(move || gpu_field(field)), None)
-                })
-                .collect();
-            self.place_system_info_rows("GPU", ddr5_gpu, true);
         }
         // Beside the firmware version it dates, and the socket count beside the
         // modules filling them.

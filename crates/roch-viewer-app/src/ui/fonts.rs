@@ -176,17 +176,24 @@ fn system_fonts_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into())).join("Fonts")
 }
 
-/// Every family installed for this machine or this user.
+/// Every family installed for this machine or this user, cached for the life
+/// of the process so repeated font lookups and opening Settings never re-scan
+/// the registry or re-spawn `fc-list`.
 #[cfg(not(windows))]
 pub fn installed_families() -> Vec<Family> {
-    let listing = std::process::Command::new("fc-list")
-        .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default();
-    families_from_fc_list(&listing)
+    static CACHE: std::sync::OnceLock<Vec<Family>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let listing = std::process::Command::new("fc-list")
+                .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            families_from_fc_list(&listing)
+        })
+        .clone()
 }
 
 /// Group `fc-list --format '%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n'` into
@@ -235,12 +242,19 @@ pub fn matched_face(pattern: &str) -> Option<PathBuf> {
     (out.status.success() && is_font_file(&path) && path.is_file()).then_some(path)
 }
 
-/// Every family installed for this machine or this user.
+/// Every family installed for this machine or this user, cached for the life
+/// of the process so repeated font lookups and opening Settings never re-scan
+/// the Windows Fonts registry keys.
 #[cfg(windows)]
 pub fn installed_families() -> Vec<Family> {
-    let mut entries = read_values(HKEY_LOCAL_MACHINE);
-    entries.extend(read_values(HKEY_CURRENT_USER));
-    families_from_entries(&entries, &system_fonts_dir())
+    static CACHE: std::sync::OnceLock<Vec<Family>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut entries = read_values(HKEY_LOCAL_MACHINE);
+            entries.extend(read_values(HKEY_CURRENT_USER));
+            families_from_entries(&entries, &system_fonts_dir())
+        })
+        .clone()
 }
 
 /// One family by name, or `None` when it is not installed.

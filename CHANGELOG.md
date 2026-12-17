@@ -7,6 +7,9 @@
 - Added Intel Z270 DDR4 monitoring. Compare controller timings with SPD limits, inspect training by rank and byte, and track board voltages and temperatures.
 - Added DDR4 mode register comparisons with separate labels for the MR2 shadow, retained commands, BIOS references and calculated values. See the [Z270 guide](docs/z270.md) for hardware validation and limits.
 - Added separate readings for multiple NVIDIA adapters on Z270, including PCIe link state and board power.
+- Added per-tab width and height controls in Settings, tightened default dimensions for Summary, Training, RTL and Voltages, and added a configurable screenshot save directory with browse/open/default controls.
+- Scoped the Telemetry window to motherboard sensors, fixed the Windows DWM dark/light titlebar flash when opening Telemetry or Advanced popout windows, and aligned GPU System Info fields with Roch GPU.
+- Optimized startup, tab switching, idle CPU/RAM usage and release binary size (CPUID+SMBIOS platform detection, same-frame tab resize/repaint, lock-free value snapshots, async batched settings writes).
 
 - AM5 Telemetry: each core's temperature, folded under the hottest (Core Temp (max)), each core's power, folded under their sum (Core Power (sum)), and the SVI3 rails' current and power (VDDCR_VDD, VDDCR_SOC, VDD_MISC and their sum), read from the same PM-table transfer as the rows already there. Located on the X870 AORUS TACHYON ICE with a Ryzen 7 9850X3D by the table's own arithmetic (each rail's power is its voltage times its current) and by loading one core at a time, and checked against HWiNFO 8.52's "(SVI3 TFN)" and "Core Temperatures" rows. A six-core part's two empty slots stay hidden.
 - X870 AORUS TACHYON ICE: the IT8696E's two remaining CPU rails are shown as CPU VCORE SoC (board) and CPU VCORE MISC (board), the names HWiNFO 8.52 gives them, with the SMU's own VDDCR_SOC and VDD_MISC telemetry agreeing on which is which.

@@ -382,6 +382,7 @@ pub struct AdvancedWindow {
     /// list costs a filtered read.
     wanted: Arc<Mutex<Vec<usize>>>,
     wake: Option<Sender<()>>,
+    paused: Arc<std::sync::atomic::AtomicBool>,
     dump_result: Arc<Mutex<Option<String>>>,
     focused: bool,
     refresh: Duration,
@@ -433,6 +434,7 @@ impl AdvancedWindow {
             values: Arc::new(Mutex::new(vec![None; count])),
             wanted: Arc::new(Mutex::new(Vec::new())),
             wake: None,
+            paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             dump_result: Arc::new(Mutex::new(None)),
             focused: false,
             refresh: Duration::from_millis(REFRESH_MS),
@@ -525,38 +527,49 @@ impl AdvancedWindow {
         let entries = self.entries.clone();
         let wanted = self.wanted.clone();
         let values = self.values.clone();
+        let paused = self.paused.clone();
         let ctx = ctx.clone();
         let viewport = ctx.viewport_id();
         let refresh = self.refresh;
-        let spawned = std::thread::Builder::new().name("advanced-reader".into()).spawn(move || {
-            loop {
-                let rows = wanted.lock().map(|w| w.clone()).unwrap_or_default();
-                let mut changed = false;
-                for index in rows {
-                    if !entries[index].live {
-                        let already_read = values.lock().unwrap_or_else(|e| e.into_inner())[index].is_some();
-                        if already_read {
-                            continue;
+        let spawned = std::thread::Builder::new()
+            .name("advanced-reader".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                loop {
+                    if paused.load(std::sync::atomic::Ordering::Relaxed) {
+                        if receiver.recv().is_err() {
+                            return;
+                        }
+                        while receiver.try_recv().is_ok() {}
+                        continue;
+                    }
+                    let rows = wanted.lock().map(|w| w.clone()).unwrap_or_default();
+                    let mut changed = false;
+                    for index in rows {
+                        if !entries[index].live {
+                            let already_read = values.lock().unwrap_or_else(|e| e.into_inner())[index].is_some();
+                            if already_read {
+                                continue;
+                            }
+                        }
+                        let shown = shown_text(entries[index].reading());
+                        let mut values = values.lock().unwrap_or_else(|e| e.into_inner());
+                        if values[index].as_ref() != Some(&shown) {
+                            values[index] = Some(shown);
+                            changed = true;
                         }
                     }
-                    let shown = shown_text(entries[index].reading());
-                    let mut values = values.lock().unwrap_or_else(|e| e.into_inner());
-                    if values[index].as_ref() != Some(&shown) {
-                        values[index] = Some(shown);
-                        changed = true;
+                    if changed {
+                        ctx.request_repaint_of(viewport);
                     }
+                    match receiver.recv_timeout(refresh) {
+                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                    // Collapse a burst of keystrokes into one pass.
+                    while receiver.try_recv().is_ok() {}
                 }
-                if changed {
-                    ctx.request_repaint_of(viewport);
-                }
-                match receiver.recv_timeout(refresh) {
-                    Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return,
-                }
-                // Collapse a burst of keystrokes into one pass.
-                while receiver.try_recv().is_ok() {}
-            }
-        });
+            });
         if let Err(error) = spawned {
             eprintln!("Advanced window cannot read: {error}");
         }
@@ -572,7 +585,7 @@ impl AdvancedWindow {
         let result = self.dump_result.clone();
         let ctx = ctx.clone();
         let viewport = ctx.viewport_id();
-        let _ = std::thread::Builder::new().name("advanced-dump".into()).spawn(move || {
+        let _ = std::thread::Builder::new().name("advanced-dump".into()).stack_size(256 * 1024).spawn(move || {
             let path = desktop_directory().join(DUMP_NAME);
             // The file is written with Windows line endings, as the Python
             // opened it with newline="\r\n".
@@ -595,6 +608,13 @@ impl AdvancedWindow {
         }
         self.finish_spd(&ctx);
         self.start_worker(&ctx);
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        let was_paused = self.paused.swap(minimized, std::sync::atomic::Ordering::Relaxed);
+        if was_paused && !minimized {
+            if let Some(wake) = &self.wake {
+                let _ = wake.send(());
+            }
+        }
         if let Some(message) = self.dump_result.lock().ok().and_then(|mut r| r.take()) {
             self.count = message;
         }

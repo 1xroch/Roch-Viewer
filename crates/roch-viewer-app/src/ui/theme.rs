@@ -19,7 +19,9 @@ pub const TAB_FONT_SIZE: f32 = 13.0;
 pub const IMC_FONT_SIZE: f32 = 11.0;
 pub const TITLE_CLOSE_SIZE: f32 = 20.0;
 pub const TITLE_MINIMIZE_SIZE: f32 = 18.0;
+#[allow(dead_code)]
 pub const TITLE_THEME_SIZE: f32 = 18.0;
+#[allow(dead_code)]
 pub const TITLE_SCREENSHOT_SIZE: f32 = 14.0;
 
 pub const ROW_HEIGHT: f32 = 20.0;
@@ -310,10 +312,15 @@ struct DefaultFaces {
 #[cfg(windows)]
 fn default_faces(chosen: bool) -> DefaultFaces {
     let fallback = |files: &[&str]| files.iter().find_map(|file| system_font(file));
+    // Consolas itself covers every non-ASCII symbol drawn as text (×, −, —, °,
+    // Ω, µ, ·, …, →, ▸, ▾), while the title-bar gear and camera are vector-painted,
+    // so we never load the 2.4 MiB `seguisym.ttf` font into RAM. When the user
+    // picks a custom font that may lack `▸`/`▾`, keep Consolas as a compact
+    // symbol fallback.
     DefaultFaces {
         regular: fallback(&["consola.ttf", "cour.ttf", "arial.ttf"]),
         bold: if chosen { None } else { fallback(&["consolab.ttf", "courbd.ttf", "arialbd.ttf"]) },
-        symbol: fallback(&["seguisym.ttf", "segoeui.ttf"]),
+        symbol: if chosen { fallback(&["consola.ttf", "segoeui.ttf"]) } else { None },
     }
 }
 
@@ -356,7 +363,20 @@ fn default_faces(chosen: bool) -> DefaultFaces {
 /// behind everything, since there may be no fontconfig to ask. A stand-in is drawn
 /// at the size that gives it Consolas' proportions and spaced onto Consolas' grid,
 /// so the columns land where they do on Windows.
-pub fn install_fonts(ctx: &egui::Context, family: &str) {
+/// Build and cache font definitions for `family`. Safe to invoke on a pre-boot
+/// thread before the egui context exists so disk font reads overlap with OpenGL
+/// context creation.
+pub fn build_fonts(family: &str) -> FontDefinitions {
+    static CACHE: std::sync::Mutex<Option<(String, u32, FontDefinitions)>> = std::sync::Mutex::new(None);
+    if !cfg!(test)
+        && let Ok(guard) = CACHE.lock()
+        && let Some((cached_family, adv_bits, defs)) = guard.as_ref()
+        && cached_family.eq_ignore_ascii_case(family)
+    {
+        DEFAULT_ADVANCE.store(*adv_bits, std::sync::atomic::Ordering::Relaxed);
+        return defs.clone();
+    }
+
     let mut fonts = FontDefinitions::empty();
     let chosen = if family.eq_ignore_ascii_case(prefs::DEFAULT_FONT) { None } else { super::fonts::find_family(family) };
     let (regular, bold) = match &chosen {
@@ -409,7 +429,16 @@ pub fn install_fonts(ctx: &egui::Context, family: &str) {
     // The default families too, so stray widgets match.
     fonts.families.insert(FontFamily::Monospace, regular.clone());
     fonts.families.insert(FontFamily::Proportional, regular);
-    ctx.set_fonts(fonts);
+    if !cfg!(test)
+        && let Ok(mut guard) = CACHE.lock()
+    {
+        *guard = Some((family.to_string(), DEFAULT_ADVANCE.load(std::sync::atomic::Ordering::Relaxed), fonts.clone()));
+    }
+    fonts
+}
+
+pub fn install_fonts(ctx: &egui::Context, family: &str) {
+    ctx.set_fonts(build_fonts(family));
 }
 
 /// The built-in monospace, in egui's own font list.

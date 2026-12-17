@@ -10,7 +10,7 @@
 //! The rows carry a callable rather than a value, so the one-second refresh in
 //! the window re-reads them instead of showing whatever was true at startup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -741,21 +741,40 @@ fn nct6798d_sensor_rows() -> Vec<SensorRow> {
     ]
 }
 
-/// Read one board fan, importing that path only when it is used.
-fn board_fan(key: &str) -> Option<String> {
-    crate::sensors::board_sensors::fan_text(key)
+/// Fan headers observed spinning (> 0 RPM) at least once this session. Empty headers stay
+/// hidden in the Telemetry window until they report a non-zero speed, matching Roch Monitor.
+static SPUN_FANS: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+
+fn spun_fans() -> &'static Mutex<HashSet<&'static str>> {
+    SPUN_FANS.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-/// Read one board fan's duty, importing that path only when it is used.
-fn board_fan_duty(key: &str, refresh: bool) -> Option<String> {
-    crate::sensors::board_sensors::fan_duty_text(key, refresh)
+/// Read one board fan, returning `None` for an unconnected header that has never spun.
+fn board_fan(key: &'static str) -> Option<String> {
+    let rpm = crate::sensors::board_sensors::fan_rpm_cached(key)?;
+    let mut spun = spun_fans().lock().unwrap_or_else(|e| e.into_inner());
+    if rpm > 0 {
+        spun.insert(key);
+        Some(format!("{rpm} RPM"))
+    } else if spun.contains(key) {
+        Some("0 RPM".to_string())
+    } else {
+        None
+    }
+}
+
+/// Read one board fan's duty, refreshing the shared snapshot when `refresh` is set, and hiding
+/// duties whose paired fan header has never reported a non-zero RPM.
+fn board_fan_duty(key: &'static str, refresh: bool) -> Option<String> {
+    let duty = crate::sensors::board_sensors::fan_duty_text(key, refresh);
+    let spun = spun_fans().lock().unwrap_or_else(|e| e.into_inner());
+    if spun.contains(key) { duty } else { None }
 }
 
 // The NCT6687D's own inputs beyond the common rows, as HWiNFO lists them on
-// the MSI Z790MPOWER. Each carries the board-sensor key it reads; a row is
-// installed only when this board's map has that key, so the same chip on
-// another board -- whose inputs are wired differently -- does not gain rows
-// it has no confirmed reading for.
+// MSI Z790 boards (MS-7E01, MS-7E06). Each carries the board-sensor key it
+// reads; a row is installed only when this board's map has that key, so the
+// same chip on an unmapped board does not gain unconfirmed rows.
 fn nct6687d_sensor_rows() -> Vec<(SensorRow, &'static str)> {
     vec![
         (sensor("T0", "Thermal & Power", "Right", || board_temperature("t0")), "t0"),
@@ -766,12 +785,22 @@ fn nct6687d_sensor_rows() -> Vec<(SensorRow, &'static str)> {
         (sensor("VIN7", "Voltages", "Left", || board_rail("vin7")), "vin7"),
         (sensor("+3.3V", "Voltages", "Left", || board_rail("plus3v3")), "plus3v3"),
         (sensor("CPU Fan", "Fans", "Left", || board_fan("cpu_fan")), "cpu_fan"),
-        // The first duty row refreshes all three; see fan_duty_text.
+        // The first duty row refreshes every mapped header; see fan_duty_text.
         (sensor("CPU Fan Duty", "Fans", "Left", || board_fan_duty("cpu_fan", true)), "duty:cpu_fan"),
         (sensor("PUMP1", "Fans", "Left", || board_fan("pump1")), "pump1"),
         (sensor("PUMP1 Duty", "Fans", "Left", || board_fan_duty("pump1", false)), "duty:pump1"),
         (sensor("System 1", "Fans", "Left", || board_fan("system1")), "system1"),
         (sensor("System 1 Duty", "Fans", "Left", || board_fan_duty("system1", false)), "duty:system1"),
+        (sensor("System 2", "Fans", "Left", || board_fan("system2")), "system2"),
+        (sensor("System 2 Duty", "Fans", "Left", || board_fan_duty("system2", false)), "duty:system2"),
+        (sensor("System 3", "Fans", "Left", || board_fan("system3")), "system3"),
+        (sensor("System 3 Duty", "Fans", "Left", || board_fan_duty("system3", false)), "duty:system3"),
+        (sensor("System 4", "Fans", "Left", || board_fan("system4")), "system4"),
+        (sensor("System 4 Duty", "Fans", "Left", || board_fan_duty("system4", false)), "duty:system4"),
+        (sensor("System 5", "Fans", "Left", || board_fan("system5")), "system5"),
+        (sensor("System 5 Duty", "Fans", "Left", || board_fan_duty("system5", false)), "duty:system5"),
+        (sensor("System 6", "Fans", "Left", || board_fan("system6")), "system6"),
+        (sensor("System 6 Duty", "Fans", "Left", || board_fan_duty("system6", false)), "duty:system6"),
     ]
 }
 
@@ -820,8 +849,8 @@ pub fn sensor_rows_for_chip(chip_name: Option<&str>, platform: Platform) -> Vec<
             "T0", "T1", "CPU Package Power", "CPU Cores Power",
         ];
         let voltage_order = [
-            "+12V", "+5V", "DLVR Vcore", "VIN3", "VDD2", "CPU SA (VRM)",
-            "CPU AUX", "VIN7", "+3.3V",
+            "+12V", "+5V", "DLVR Vcore", "VIN3", "VDD2", "DRAM", "CPU SA (VRM)",
+            "VDDQ TX", "CPU AUX", "VIN7", "+3.3V",
         ];
         let mut out = of_category(&rows, "Clocks");
         out.extend(ordered(&rows, "Thermal & Power", &thermal_order));
@@ -1265,6 +1294,9 @@ impl Build {
                 .s("Column", row.column)
                 .s("read_type", "standard")
                 .with("live", V::Bool(true));
+            if row.category == "Fans" {
+                timing = timing.with("hide_when_blank", V::Bool(true));
+            }
             if label != row.name {
                 timing.set_str("display_name", &label);
             }

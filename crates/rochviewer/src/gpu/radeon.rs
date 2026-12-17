@@ -118,6 +118,8 @@ pub struct RadeonGpu {
     pub driver_date: Option<String>,
     pub memory_vendor: Option<String>,
     pub memory_bytes: Option<i64>,
+    pub pci_device_id: Option<String>,
+    pub pci_address: Option<String>,
     /// Where the card sits, (bus, device, function), when the walk found it:
     /// what its sensors are read from, so they come from this card too.
     pub location: Option<crate::system_identity::PciLocation>,
@@ -151,6 +153,9 @@ impl RadeonGpu {
             "driver_date" => text(&self.driver_date),
             "memory_vendor" => text(&self.memory_vendor),
             "memory_bytes" => number(self.memory_bytes),
+            "pci_device_id" => text(&self.pci_device_id),
+            "pci_address" => text(&self.pci_address),
+            "rops_tmus" => rops_tmus_text(Some(self)),
             _ => None,
         }
     }
@@ -359,6 +364,12 @@ pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, 
         revision: identity.revision,
         // GPU-Z spells the revision as the bare hex byte the card reports.
         revision_text: format!("{:02X}", identity.revision),
+        pci_device_id: crate::gpu::nvidia_gpu::format_device_id(
+            identity.vendor_id,
+            identity.device_id,
+            identity.subsystem_vendor_id,
+            identity.subsystem_device_id,
+        ),
         ..RadeonGpu::default()
     };
     found.board_manufacturer = board_vendor(Some(identity.subsystem_vendor_id));
@@ -405,6 +416,7 @@ pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, 
     let path = find_display_path_for(AMD_VENDOR_ID, Some(identity.device_id), 0, 0);
     let location = path.as_ref().and_then(|path| path.last().copied());
     found.location = location;
+    found.pci_address = location.map(|(bus, dev, func)| format!("0000:{bus:02x}:{dev:02x}.{func}"));
     if let Some(bar) = resizable_bar_text(resizable_bar_megabytes(location)) {
         found.resizable_bar = Some(bar);
     }

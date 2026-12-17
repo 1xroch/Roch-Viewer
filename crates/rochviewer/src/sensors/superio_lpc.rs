@@ -40,6 +40,9 @@ use crate::sensors::voltage_rails::{rail_by_key, validate_voltage};
 
 /// The mutex mainstream monitoring tools take before driving LPC.
 pub const ISA_MUTEX_NAME: &str = "Global\\Access_ISABUS.HTP.Method";
+/// The mutex shared with EC-backed tools (Roch CPU, MSI Dragon Power, HWiNFO).
+/// Always acquired before `ISA_MUTEX_NAME` to match the universal lock order.
+pub const EC_MUTEX_NAME: &str = "Global\\Access_EC";
 
 /// Super I/O configuration windows. Boards use one or the other.
 pub const CONFIG_PORTS: [u16; 2] = [0x2E, 0x4E];
@@ -213,6 +216,11 @@ fn isa_mutex() -> HwResult<NamedMutex> {
     NamedMutex::acquire(&bus_mutex_name(ISA_MUTEX_NAME), DEFAULT_MUTEX_TIMEOUT_MS)
 }
 
+/// Take the EC bus mutex with the default timeout. Always take this before `isa_mutex()`.
+fn ec_mutex() -> HwResult<NamedMutex> {
+    NamedMutex::acquire(&bus_mutex_name(EC_MUTEX_NAME), DEFAULT_MUTEX_TIMEOUT_MS)
+}
+
 /// What one pass over the configuration ports found.
 struct Probe {
     found: Option<(u16, u16, &'static str, u16)>,
@@ -376,13 +384,19 @@ impl SuperIoReader {
     ///
     /// The data port does not auto-increment on this chip, so every byte is
     /// addressed individually. The 0xFF preamble on the page register is
-    /// required; without it every read returns the same byte.
+    /// required; without it every read returns the same byte. Writing 0xFF
+    /// back after the read releases the page register so tools that wait for
+    /// a free EC page (Roch CPU, MSI Dragon Power) do not see it stuck busy.
     fn read_ec_byte_locked(base: u16, address: u16) -> HwResult<u8> {
         let io = hw();
-        io.outb(base + EC_PAGE_OFFSET, EC_PAGE_SELECT)?;
-        io.outb(base + EC_PAGE_OFFSET, ((address >> 8) & 0xFF) as u8)?;
-        io.outb(base + EC_INDEX_OFFSET, (address & 0xFF) as u8)?;
-        io.inb(base + EC_DATA_OFFSET)
+        let value = (|| -> HwResult<u8> {
+            io.outb(base + EC_PAGE_OFFSET, EC_PAGE_SELECT)?;
+            io.outb(base + EC_PAGE_OFFSET, ((address >> 8) & 0xFF) as u8)?;
+            io.outb(base + EC_INDEX_OFFSET, (address & 0xFF) as u8)?;
+            io.inb(base + EC_DATA_OFFSET)
+        })();
+        let _ = io.outb(base + EC_PAGE_OFFSET, EC_PAGE_SELECT);
+        value
     }
 
     pub fn read_bytes(&self, address: u16, count: usize) -> Result<Vec<u8>, SuperIoError> {
@@ -390,6 +404,7 @@ impl SuperIoReader {
             return Err(SuperIoError::Unavailable("Super I/O has not been detected".into()));
         };
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ec = ec_mutex()?;
         let _bus = isa_mutex()?;
         (0..count)
             .map(|offset| Self::read_ec_byte_locked(base, address.wrapping_add(offset as u16)))
@@ -409,6 +424,7 @@ impl SuperIoReader {
             return Err(SuperIoError::Unavailable("Super I/O has not been detected".into()));
         };
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ec = ec_mutex()?;
         let _bus = isa_mutex()?;
         let mut values = BTreeMap::new();
         for &address in addresses {
@@ -431,6 +447,7 @@ impl SuperIoReader {
             return Err(SuperIoError::Unavailable("Super I/O has not been detected".into()));
         };
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ec = ec_mutex()?;
         let _bus = isa_mutex()?;
         let mut values = BTreeMap::new();
         for &address in addresses {
@@ -793,6 +810,7 @@ mod tests {
             .collect();
         assert_eq!(page_writes[0], EC_PAGE_SELECT);
         assert_eq!(page_writes[1], 0x01);
+        assert_eq!(*page_writes.last().unwrap(), EC_PAGE_SELECT);
     }
 
     #[test]

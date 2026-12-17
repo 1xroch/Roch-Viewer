@@ -42,7 +42,17 @@ pub(super) fn is_newer_than_the_python(name: &str) -> bool {
         || name == CORE_POWER_ROW
         || name == SVI3_TOTAL_ROW
         || SVI3_ROWS.iter().any(|(label, ..)| *label == name)
-        || ["CPU VCORE SoC (board)", "CPU VCORE MISC (board)"].contains(&name)
+        || [
+            "CPU VCORE SoC (board)",
+            "CPU VCORE MISC (board)",
+            "Device ID",
+            "Base / Boost Clock",
+            "Pixel / Texture Fill",
+            "Default Power Limit",
+            "Bandwidth",
+            "PCI Bus Address",
+        ]
+        .contains(&name)
 }
 
 #[test]
@@ -169,6 +179,8 @@ fn gpu_card() -> RadeonGpu {
         driver_date: Some("2026-01-15".into()),
         memory_vendor: None,
         memory_bytes: None,
+        pci_device_id: None,
+        pci_address: None,
         location: None,
     }
 }
@@ -519,7 +531,10 @@ fn the_system_info_sections_match_the_python() {
     let fixture = fixture();
     let rust: Vec<Json> = SYSTEM_INFO_SECTIONS
         .iter()
-        .map(|(title, column, names)| json!([title, column, names]))
+        .map(|(title, column, names)| {
+            let legacy: Vec<&str> = names.iter().copied().filter(|name| !is_newer_than_the_python(name)).collect();
+            json!([title, column, legacy])
+        })
         .collect();
     assert_eq!(Json::Array(rust), fixture["system_info_sections"]);
 }

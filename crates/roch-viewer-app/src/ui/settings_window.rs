@@ -5,7 +5,9 @@
 //! there is no Apply button. The preferences are saved a moment later.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{self, RichText, Ui, vec2};
@@ -15,7 +17,7 @@ use super::summary_layout::{Item, ItemKind, MAX_COLUMNS, SummaryLayout};
 use super::popouts;
 use super::prefs::{
     self, COLOR_ROLES, Colors, OPACITY_RANGE, Prefs, REFRESH_RANGE, RADIUS_RANGE, ROW_DELTA_RANGE, SCALE_RANGE,
-    TEXT_DELTA_RANGE, ThemeMode,
+    TAB_HEIGHT_RANGE, TAB_WIDTH_RANGE, TEXT_DELTA_RANGE, ThemeMode,
 };
 use super::theme::{self, Palette};
 
@@ -87,6 +89,8 @@ pub struct Requests {
     pub auto_open: Option<bool>,
     /// Forget every saved window position.
     pub forget_positions: bool,
+    /// Switch the main window to this tab (so a size edit can be previewed live).
+    pub select_tab: Option<String>,
 }
 
 pub struct SettingsWindow {
@@ -105,8 +109,10 @@ pub struct SettingsWindow {
     hex: HashMap<String, String>,
     confirm_reset: bool,
     summary: Arc<SummaryContext>,
+    tab_defaults: Vec<(String, (f32, f32))>,
     part: Part,
     row_filter: String,
+    folder_pick: Option<Receiver<Option<PathBuf>>>,
 }
 
 impl SettingsWindow {
@@ -116,6 +122,7 @@ impl SettingsWindow {
         revision: Arc<AtomicU64>,
         auto_open: bool,
         summary: Arc<SummaryContext>,
+        tab_defaults: Vec<(String, (f32, f32))>,
     ) -> Self {
         SettingsWindow {
             open: true,
@@ -131,8 +138,10 @@ impl SettingsWindow {
             hex: HashMap::new(),
             confirm_reset: false,
             summary,
+            tab_defaults,
             part: Part::Column(0),
             row_filter: String::new(),
+            folder_pick: None,
         }
     }
 
@@ -147,6 +156,20 @@ impl SettingsWindow {
         let palette = self.palette;
         let mut prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let before = prefs.clone();
+        if let Some(rx) = &self.folder_pick {
+            match rx.try_recv() {
+                Ok(chosen) => {
+                    self.folder_pick = None;
+                    if let Some(path) = chosen {
+                        prefs.screenshot_dir = path.display().to_string();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.folder_pick = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
 
         let style = ui.style_mut();
         style.spacing.item_spacing = vec2(8.0, 6.0);
@@ -200,6 +223,8 @@ impl SettingsWindow {
         if prefs != before {
             *self.prefs.lock().unwrap_or_else(|e| e.into_inner()) = prefs;
             self.revision.fetch_add(1, Ordering::SeqCst);
+            ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+        } else if self.requests.select_tab.is_some() {
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
     }
@@ -650,6 +675,65 @@ impl SettingsWindow {
         if !prefs.remember_tab {
             hint(ui, &palette, "Otherwise the viewer opens on Summary.");
         }
+
+        section(ui, &palette, "Tab sizes");
+        hint(ui, &palette, "Width and height for each tab in pixels. Drag a number or click to type; the main window switches to that tab and resizes live.");
+        ui.add_space(4.0);
+        egui::Grid::new("tab-sizes").num_columns(4).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+            ui.label(RichText::new("Tab").small().color(palette.disabled_text));
+            ui.label(RichText::new("Width").small().color(palette.disabled_text));
+            ui.label(RichText::new("Height").small().color(palette.disabled_text));
+            ui.label("");
+            ui.end_row();
+            for (tab, (default_w, default_h)) in &self.tab_defaults {
+                let default_w = default_w.round();
+                let default_h = default_h.round();
+                let custom = prefs.tab_sizes.get(tab).copied();
+                let (mut width, mut height) = custom.unwrap_or((default_w, default_h));
+                if ui.selectable_label(false, tab).on_hover_text(format!("Show {tab} tab")).clicked() {
+                    self.requests.select_tab = Some(tab.clone());
+                }
+                let width_changed = ui
+                    .add_sized(
+                        [92.0, 22.0],
+                        egui::DragValue::new(&mut width)
+                            .range(TAB_WIDTH_RANGE.0..=TAB_WIDTH_RANGE.1)
+                            .speed(2.0)
+                            .fixed_decimals(0)
+                            .suffix(" px"),
+                    )
+                    .changed();
+                let height_changed = ui
+                    .add_sized(
+                        [92.0, 22.0],
+                        egui::DragValue::new(&mut height)
+                            .range(TAB_HEIGHT_RANGE.0..=TAB_HEIGHT_RANGE.1)
+                            .speed(2.0)
+                            .fixed_decimals(0)
+                            .suffix(" px"),
+                    )
+                    .changed();
+                if width_changed || height_changed {
+                    let w = width.round().clamp(TAB_WIDTH_RANGE.0, TAB_WIDTH_RANGE.1);
+                    let h = height.round().clamp(TAB_HEIGHT_RANGE.0, TAB_HEIGHT_RANGE.1);
+                    if (w - default_w).abs() < 0.5 && (h - default_h).abs() < 0.5 {
+                        prefs.tab_sizes.remove(tab);
+                    } else {
+                        prefs.tab_sizes.insert(tab.clone(), (w, h));
+                    }
+                    self.requests.select_tab = Some(tab.clone());
+                }
+                if ui.add_enabled(custom.is_some(), egui::Button::new("Default")).clicked() {
+                    prefs.tab_sizes.remove(tab);
+                    self.requests.select_tab = Some(tab.clone());
+                }
+                ui.end_row();
+            }
+        });
+        ui.add_space(6.0);
+        if ui.add_enabled(!prefs.tab_sizes.is_empty(), egui::Button::new("Reset all tab sizes")).clicked() {
+            prefs.tab_sizes.clear();
+        }
     }
 
     fn behavior(&mut self, ui: &mut Ui, prefs: &mut Prefs) {
@@ -679,6 +763,44 @@ impl SettingsWindow {
 
         section(ui, &palette, "Screenshots");
         ui.checkbox(&mut prefs.screenshot_to_clipboard, "Copy each screenshot to the clipboard as well as saving it");
+        ui.add_space(4.0);
+        let default_dir = super::screenshot::default_folder();
+        let default_display = default_dir.display().to_string();
+        let active_dir = super::screenshot::save_folder(&prefs.screenshot_dir);
+        ui.label("Save folder");
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut prefs.screenshot_dir)
+                    .desired_width(275.0)
+                    .hint_text(&default_display),
+            );
+            let picking = self.folder_pick.is_some();
+            if ui.add_enabled(!picking, egui::Button::new("Browse…")).clicked() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.folder_pick = Some(rx);
+                let start = if active_dir.is_dir() {
+                    active_dir.clone()
+                } else {
+                    active_dir.parent().filter(|p| p.is_dir()).map(PathBuf::from).unwrap_or_else(|| active_dir.clone())
+                };
+                let ctx = ui.ctx().clone();
+                let viewport = ctx.viewport_id();
+                let _ = std::thread::Builder::new().name("screenshot-folder-picker".into()).spawn(move || {
+                    let chosen = super::screenshot::pick_folder(&start);
+                    let _ = tx.send(chosen);
+                    ctx.request_repaint_of(viewport);
+                    ctx.request_repaint();
+                });
+            }
+            if ui.button("Open").on_hover_text("Open the current screenshot folder").clicked() {
+                let _ = std::fs::create_dir_all(&active_dir);
+                super::admin::shell_open(&active_dir.display().to_string());
+            }
+            if ui.add_enabled(!prefs.screenshot_dir.trim().is_empty(), egui::Button::new("Default")).clicked() {
+                prefs.screenshot_dir.clear();
+            }
+        });
+        hint(ui, &palette, &format!("Saving to: {}", active_dir.display()));
     }
 }
 

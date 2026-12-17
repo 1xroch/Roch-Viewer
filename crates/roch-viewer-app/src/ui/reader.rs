@@ -13,7 +13,6 @@
 //! module selector, whether to show one of them or the slashed pair, so a
 //! change of selection redraws at once from what is already read.
 
-use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -51,6 +50,8 @@ enum Request {
     Show(Vec<usize>),
     /// Show one channel of dual rows, or both.
     Select(Option<Channel>),
+    /// Pause periodic live polling while the main window is minimized.
+    SetPaused(bool),
     Stop,
 }
 
@@ -68,15 +69,54 @@ pub struct RowValue {
     pub dimmed: bool,
 }
 
+#[derive(Clone)]
+enum ValuesBacking {
+    Live(Arc<Mutex<Arc<Vec<Option<RowValue>>>>>),
+    Snapshot(Arc<Vec<Option<RowValue>>>),
+}
+
 /// Row values by index into `Backend::rows`.
-#[derive(Clone, Default)]
+///
+/// Backed by a copy-on-write flat `Vec` indexed directly by row number so the
+/// UI thread can take a single O(1) `snapshot()` per frame and read every row
+/// with zero mutex locks and zero intermediate `RowValue` clones.
+#[derive(Clone)]
 pub struct Values {
-    inner: Arc<Mutex<HashMap<usize, RowValue>>>,
+    backing: ValuesBacking,
+}
+
+impl Default for Values {
+    fn default() -> Self {
+        Self { backing: ValuesBacking::Live(Arc::new(Mutex::new(Arc::new(Vec::new())))) }
+    }
 }
 
 impl Values {
+    /// Capture an immutable per-frame snapshot (one short lock + `Arc::clone`).
+    /// Subsequent reads on the returned `Values` take zero locks.
+    pub fn snapshot(&self) -> Self {
+        match &self.backing {
+            ValuesBacking::Live(live) => {
+                let guard = live.lock().unwrap_or_else(|e| e.into_inner());
+                Self { backing: ValuesBacking::Snapshot(Arc::clone(&guard)) }
+            }
+            ValuesBacking::Snapshot(snap) => Self { backing: ValuesBacking::Snapshot(Arc::clone(snap)) },
+        }
+    }
+
+    /// Borrow one row without cloning. On a `snapshot()` this takes no lock at all.
+    pub fn with_row<R>(&self, index: usize, f: impl FnOnce(&RowValue) -> R) -> Option<R> {
+        match &self.backing {
+            ValuesBacking::Snapshot(vec) => vec.get(index)?.as_ref().map(f),
+            ValuesBacking::Live(live) => {
+                let guard = live.lock().ok()?;
+                guard.get(index)?.as_ref().map(f)
+            }
+        }
+    }
+
     pub fn get(&self, index: usize) -> Option<String> {
-        self.row(index).map(|value| value.text)
+        self.with_row(index, |value| value.text.clone())
     }
 
     /// The value, or an em dash while it has not been read yet.
@@ -85,34 +125,40 @@ impl Values {
     }
 
     /// Everything known about one row.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn row(&self, index: usize) -> Option<RowValue> {
-        self.inner.lock().ok()?.get(&index).cloned()
+        self.with_row(index, Clone::clone)
     }
 
     /// Each channel of a dual row.
     pub fn sides(&self, index: usize) -> Option<(String, String)> {
-        self.row(index).and_then(|value| value.sides)
+        self.with_row(index, |value| value.sides.clone()).flatten()
     }
 
     /// Whether a row is shown dimmed (false until read).
     pub fn dimmed(&self, index: usize) -> bool {
-        self.row(index).is_some_and(|value| value.dimmed)
+        self.with_row(index, |value| value.dimmed).unwrap_or(false)
     }
 
     pub(crate) fn set(&self, index: usize, mut value: RowValue) -> bool {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let ValuesBacking::Live(live) = &self.backing else {
+            return false;
+        };
+        let mut guard = live.lock().unwrap_or_else(|e| e.into_inner());
         // The Python chose a label's colour once, when it built the label,
         // and every later read changed its text only.
-        if let Some(old) = map.get(&index) {
+        if let Some(Some(old)) = guard.get(index) {
             value.dimmed = old.dimmed;
-        }
-        match map.get(&index) {
-            Some(old) if *old == value => false,
-            _ => {
-                map.insert(index, value);
-                true
+            if *old == value {
+                return false;
             }
         }
+        let vec = Arc::make_mut(&mut guard);
+        if index >= vec.len() {
+            vec.resize_with(index + 1, || None);
+        }
+        vec[index] = Some(value);
+        true
     }
 }
 
@@ -157,6 +203,7 @@ impl Reader {
         let worker_values = values.clone();
         std::thread::Builder::new()
             .name("row-reader".into())
+            .stack_size(256 * 1024)
             .spawn(move || worker(backend, first, worker_values, receiver, repaint))
             .expect("spawning the reader thread");
         Reader { values, sender }
@@ -176,6 +223,11 @@ impl Reader {
     /// Narrow dual rows to one channel, or show both, and read them again.
     pub fn select_channel(&self, channel: Option<Channel>) {
         let _ = self.sender.send(Request::Select(channel));
+    }
+
+    /// Pause or resume background live ticks (e.g. while minimized).
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.sender.send(Request::SetPaused(paused));
     }
 }
 
@@ -253,6 +305,9 @@ fn worker(backend: Arc<Backend>, first: Vec<usize>, values: Values, receiver: Re
     let changed = std::thread::scope(|scope| {
         let beside = scope.spawn(|| read_all(&mut slow.into_iter(), channel));
         let here = read_all(&mut quick.into_iter(), channel);
+        if here {
+            repaint();
+        }
         here | beside.join().unwrap_or(true)
     });
     if changed {
@@ -264,15 +319,35 @@ fn worker(backend: Arc<Backend>, first: Vec<usize>, values: Values, receiver: Re
     let started = Instant::now();
     let mut retried_blanks = false;
     let mut next_live = Instant::now() + live_refresh();
+    let mut paused = false;
 
     loop {
-        let now = Instant::now();
-        let mut wake = next_live;
-        if !retried_blanks {
-            wake = wake.min(started + BLANK_RETRY);
-        }
-        match receiver.recv_timeout(wake.saturating_duration_since(now)) {
+        let message = if paused {
+            match receiver.recv() {
+                Ok(msg) => Ok(msg),
+                Err(_) => Err(RecvTimeoutError::Disconnected),
+            }
+        } else {
+            let now = Instant::now();
+            let mut wake = next_live;
+            if !retried_blanks {
+                wake = wake.min(started + BLANK_RETRY);
+            }
+            receiver.recv_timeout(wake.saturating_duration_since(now))
+        };
+        match message {
             Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Request::SetPaused(p)) => {
+                if paused != p {
+                    paused = p;
+                    if !paused {
+                        next_live = Instant::now();
+                    }
+                }
+                if paused {
+                    continue;
+                }
+            }
             Ok(Request::Reread(rows)) => {
                 // Each distinct refresh once, as the Python deduplicated
                 // them by identity: several rows share one cache.
