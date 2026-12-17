@@ -1289,9 +1289,9 @@ fn read_nvidia_sensors() -> BTreeMap<&'static str, String> {
         crate::gpu::nvidia_gpu::read_gpu_sensors())
 }
 
-fn board_power_limit_text() -> String {
+fn board_power_limit_text(location: Option<crate::system_identity::PciLocation>) -> String {
     seam!("board_power_limit", Box<dyn Fn() -> String>, |hook| hook(),
-        crate::amd::adlx::limit_text(crate::amd::adlx::Watts::Unread))
+        crate::amd::adlx::limit_text_for(crate::amd::adlx::Watts::Unread, location))
 }
 
 // ---------------------------------------------------------------------------
@@ -3028,9 +3028,20 @@ fn gpu_sensor(label: &'static str) -> Getter {
 /// The ceiling board power is measured against.
 ///
 /// NVML states it beside the power reading; atiadlxx has no answer for it,
-/// so on a Radeon it comes from ADLX.
+/// so on a Radeon it comes from ADLX. Never fall back to AMD's libraries when
+/// an NVIDIA card is the selected GPU (otherwise an integrated Ryzen GPU's
+/// power limit would bleed into the NVIDIA Graphics block).
 fn board_power_limit() -> String {
-    card_sensor("GPU Board Power Limit").unwrap_or_else(board_power_limit_text)
+    match installed_card().ok().flatten().as_deref() {
+        Some(GraphicsCard::Nvidia(_)) => {
+            card_sensor("GPU Board Power Limit").unwrap_or_else(|| EM_DASH.into())
+        }
+        Some(GraphicsCard::Radeon(card)) => {
+            let location = card.location;
+            card_sensor("GPU Board Power Limit").unwrap_or_else(|| board_power_limit_text(location))
+        }
+        None => card_sensor("GPU Board Power Limit").unwrap_or_else(|| board_power_limit_text(None)),
+    }
 }
 
 /// The card's sensors, read through its vendor's own driver libraries.

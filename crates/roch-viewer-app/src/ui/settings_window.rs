@@ -136,6 +136,10 @@ impl SettingsWindow {
         }
     }
 
+    pub fn set_auto_open(&mut self, value: bool) {
+        self.auto_open = value;
+    }
+
     pub fn ui(&mut self, ui: &mut Ui) {
         if ui.ctx().input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
             self.open = false;

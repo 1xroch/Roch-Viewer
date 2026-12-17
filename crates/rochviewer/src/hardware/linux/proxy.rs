@@ -96,8 +96,9 @@ fn attempt(mut command: Command, label: &str) -> Attempt {
 
     let mut hello = [0u8; protocol::HELLO.len()];
     if output.read_exact(&mut hello).is_err() || &hello != protocol::HELLO {
-        // No hello at all: pkexec exited without running anything, which is
-        // what declining the prompt looks like.
+        // Close pipes before waiting so a misbehaving child waiting on stdin
+        // cannot deadlock wait(); pkexec declining exits immediately either way.
+        drop((input, output));
         let status = child.wait().ok().and_then(|status| status.code());
         return Attempt::NotHere(no_hello_message(label, status));
     }
@@ -109,10 +110,10 @@ fn attempt(mut command: Command, label: &str) -> Attempt {
     }
     let version = u32::from_le_bytes(version);
     if version != protocol::VERSION {
-        let _ = child.kill();
-        let _ = child.wait();
+        drop((input, output));
+        reap(child);
         return Attempt::NotHere(format!(
-            "{INSTALLED_HELPER} speaks version {version} and this viewer speaks {}. \
+            "{label} speaks version {version} and this viewer speaks {}. \
              Run the setup again to update it: sudo rochviewer setup",
             protocol::VERSION
         ));
@@ -122,6 +123,7 @@ fn attempt(mut command: Command, label: &str) -> Attempt {
             Attempt::Started(Proxy { channel: Mutex::new(Some(Channel { child: Some(child), input, output })) })
         }
         Ok((_, reason)) => {
+            drop((input, output));
             let _ = child.wait();
             Attempt::Refused(String::from_utf8_lossy(&reason).into_owned())
         }

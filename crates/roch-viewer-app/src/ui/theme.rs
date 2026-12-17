@@ -155,11 +155,15 @@ pub fn font_advance(font: &[u8], character: char) -> Option<f32> {
             let delta = u16_at(deltas + segment * 2)? as u32;
             let range = u16_at(ranges + segment * 2)? as usize;
             let glyph = if range == 0 {
-                code + delta
+                (code + delta) & 0xFFFF
             } else {
-                u16_at(ranges + segment * 2 + range + (code - first) as usize * 2)? as u32 + delta
+                let raw = u16_at(ranges + segment * 2 + range + (code - first) as usize * 2)? as u32;
+                if raw == 0 {
+                    return None;
+                }
+                (raw + delta) & 0xFFFF
             };
-            Some(glyph & 0xFFFF)
+            (glyph != 0).then_some(glyph)
         })
     })? as usize;
     // Past the last entry, every glyph has the last entry's advance.

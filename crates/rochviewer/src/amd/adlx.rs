@@ -93,31 +93,29 @@ fn load_adlx() -> Option<AdlxApi> {
     {
         use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, Library};
 
-        static LOADED: std::sync::Mutex<Option<AdlxApi>> = std::sync::Mutex::new(None);
-        let mut loaded = LOADED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(api) = *loaded {
-            return Some(api);
-        }
-
-        // SAFETY: loading the driver's library runs its initialisation, as
-        // loading it through ctypes did; the default search directories are
-        // the ones ctypes uses for a bare name.
-        let library = unsafe { Library::load_with_flags("amdadlx64.dll", LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.ok()?;
-        fn export<T: Copy>(library: &Library, name: &str) -> Option<T> {
-            // SAFETY: each export is named with its ADLX SDK signature.
-            unsafe { library.get::<T>(name) }.ok().map(|found| *found)
-        }
-        let api = AdlxApi {
-            query_full_version: export(&library, "ADLXQueryFullVersion"),
-            initialize: export(&library, "ADLXInitialize"),
-            terminate: export(&library, "ADLXTerminate"),
-        };
-        // Kept loaded for the life of the process, as ctypes keeps every
-        // library it loads; unloading the driver's library once a tick is
-        // not something the Python ever did.
-        std::mem::forget(library);
-        *loaded = Some(api);
-        Some(api)
+        // Negative-cached via OnceLock so machines without AMD drivers do not
+        // retry LoadLibraryExW on every telemetry tick.
+        static LOADED: OnceLock<Option<AdlxApi>> = OnceLock::new();
+        *LOADED.get_or_init(|| {
+            // SAFETY: loading the driver's library runs its initialisation, as
+            // loading it through ctypes did; the default search directories are
+            // the ones ctypes uses for a bare name.
+            let library = unsafe { Library::load_with_flags("amdadlx64.dll", LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.ok()?;
+            fn export<T: Copy>(library: &Library, name: &str) -> Option<T> {
+                // SAFETY: each export is named with its ADLX SDK signature.
+                unsafe { library.get::<T>(name) }.ok().map(|found| *found)
+            }
+            let api = AdlxApi {
+                query_full_version: export(&library, "ADLXQueryFullVersion"),
+                initialize: export(&library, "ADLXInitialize"),
+                terminate: export(&library, "ADLXTerminate"),
+            };
+            // Kept loaded for the life of the process, as ctypes keeps every
+            // library it loads; unloading the driver's library once a tick is
+            // not something the Python ever did.
+            std::mem::forget(library);
+            Some(api)
+        })
     }
 }
 
@@ -183,69 +181,80 @@ fn with_gpu<T>(mut work: impl FnMut(Object) -> Option<T>) -> Option<T> {
         return None;
     }
 
-    let mut gpu_list: Object = std::ptr::null_mut();
-    let mut perf: Object = std::ptr::null_mut();
-    let mut result = || {
-        // SAFETY (each call below): `system` is the IADLXSystem ADLX handed
-        // out, and each later object is one a call on it returned, checked
-        // by its status and checked non-null before a method is called
-        // through it; the slots are those of the SDK headers, and every out
-        // parameter is a live local.
-        let (first, count, at, supported) = unsafe {
-            let get_gpus: GetObjectFn = method(system, SYSTEM_GET_GPUS);
-            // A null object behind ADLX_OK is a failed read, not something
-            // to call through: the Python's ctypes raised "NULL pointer
-            // access" there and the read came back None.
-            if get_gpus(system, &mut gpu_list) != ADLX_OK || gpu_list.is_null() {
-                return None;
-            }
-            let size: ListCountFn = method(gpu_list, LIST_SIZE);
-            let count = size(gpu_list);
-            if count == 0 {
-                return None;
-            }
-            let begin: ListCountFn = method(gpu_list, LIST_BEGIN);
-            let get_perf: GetObjectFn = method(system, SYSTEM_GET_PERF_SERVICES);
-            if get_perf(system, &mut perf) != ADLX_OK || perf.is_null() {
-                return None;
-            }
-            let at: ListAtFn = method(gpu_list, LIST_AT_GPULIST);
-            let supported: SupportedMetricsFn = method(perf, PERF_GET_SUPPORTED_GPU_METRICS);
-            (begin(gpu_list), count, at, supported)
-        };
-        for index in first..first.saturating_add(count) {
-            let mut gpu: Object = std::ptr::null_mut();
-            let mut support: Object = std::ptr::null_mut();
-            // SAFETY: as above. The GPU is checked non-null as well before it
-            // is passed on: ADLX_OK with a null object is a failed read here
-            // just as it is for the list and the services.
-            let answered = unsafe {
-                at(gpu_list, index, &mut gpu) == ADLX_OK
-                    && !gpu.is_null()
-                    && supported(perf, gpu, &mut support) == ADLX_OK
-                    && !support.is_null()
-            };
-            let found = if answered { work(support) } else { None };
-            release(support);
-            release(gpu);
-            if found.is_some() {
-                return found;
+    struct AdlxGuard {
+        terminate: Option<TerminateFn>,
+        gpu_list: Object,
+        perf: Object,
+    }
+    impl Drop for AdlxGuard {
+        fn drop(&mut self) {
+            release(self.perf);
+            release(self.gpu_list);
+            if let Some(terminate) = self.terminate {
+                // SAFETY: paired with the successful ADLXInitialize above.
+                unsafe {
+                    terminate();
+                }
             }
         }
-        None
-    };
-    let result = result();
+    }
+    struct ObjectGuard(Object);
+    impl Drop for ObjectGuard {
+        fn drop(&mut self) {
+            release(self.0);
+        }
+    }
 
-    for handle in [perf, gpu_list] {
-        release(handle);
-    }
-    if let Some(terminate) = api.terminate {
-        // SAFETY: paired with the successful ADLXInitialize above.
-        unsafe {
-            terminate();
+    let mut guard = AdlxGuard {
+        terminate: api.terminate,
+        gpu_list: std::ptr::null_mut(),
+        perf: std::ptr::null_mut(),
+    };
+    // SAFETY (each call below): `system` is the IADLXSystem ADLX handed out,
+    // and each later object is one a call on it returned, checked by its status
+    // and checked non-null before a method is called through it; the slots are
+    // those of the SDK headers, and every out parameter is a live local.
+    let (first, count, at, supported) = unsafe {
+        let get_gpus: GetObjectFn = method(system, SYSTEM_GET_GPUS);
+        // A null object behind ADLX_OK is a failed read, not something to call
+        // through: the Python's ctypes raised "NULL pointer access" there and
+        // the read came back None.
+        if get_gpus(system, &mut guard.gpu_list) != ADLX_OK || guard.gpu_list.is_null() {
+            return None;
+        }
+        let size: ListCountFn = method(guard.gpu_list, LIST_SIZE);
+        let count = size(guard.gpu_list);
+        if count == 0 {
+            return None;
+        }
+        let begin: ListCountFn = method(guard.gpu_list, LIST_BEGIN);
+        let get_perf: GetObjectFn = method(system, SYSTEM_GET_PERF_SERVICES);
+        if get_perf(system, &mut guard.perf) != ADLX_OK || guard.perf.is_null() {
+            return None;
+        }
+        let at: ListAtFn = method(guard.gpu_list, LIST_AT_GPULIST);
+        let supported: SupportedMetricsFn = method(guard.perf, PERF_GET_SUPPORTED_GPU_METRICS);
+        (begin(guard.gpu_list), count, at, supported)
+    };
+    for index in first..first.saturating_add(count) {
+        let mut gpu: Object = std::ptr::null_mut();
+        let mut support: Object = std::ptr::null_mut();
+        // SAFETY: as above. The GPU is checked non-null as well before it is
+        // passed on: ADLX_OK with a null object is a failed read here just as
+        // it is for the list and the services.
+        let answered = unsafe {
+            at(guard.gpu_list, index, &mut gpu) == ADLX_OK
+                && !gpu.is_null()
+                && supported(guard.perf, gpu, &mut support) == ADLX_OK
+                && !support.is_null()
+        };
+        let _gpu_guard = ObjectGuard(gpu);
+        let _support_guard = ObjectGuard(support);
+        if answered && let Some(found) = work(support) {
+            return Some(found);
         }
     }
-    result
+    None
 }
 
 /// The card's board power ceiling in watts, or `None`.
@@ -253,10 +262,18 @@ fn with_gpu<T>(mut work: impl FnMut(Object) -> Option<T>) -> Option<T> {
 /// ADLX reports it as the top of the board power range, which is the same
 /// 363 W the card pins itself to under a sustained load.
 pub fn board_power_limit() -> Option<i32> {
+    board_power_limit_for(None)
+}
+
+/// [`board_power_limit`] for a specific PCI location on Linux (`amdgpu`), or
+/// ADLX's first answering card on Windows.
+pub fn board_power_limit_for(location: Option<crate::system_identity::PciLocation>) -> Option<i32> {
     #[cfg(target_os = "linux")]
     if !cfg!(test) {
-        return crate::gpu::amdgpu::board_power_limit();
+        return crate::gpu::amdgpu::board_power_limit(location);
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = location;
     with_gpu(|support| {
         let (mut low, mut high) = (0i32, 0i32);
         // SAFETY: `support` is the IADLXGPUMetricsSupport ADLX returned, whose
@@ -281,7 +298,11 @@ fn monotonic() -> f64 {
 /// The limit, re-read at most every [`CACHE_SECONDS`]. `now` is the
 /// monotonic time in seconds; `None` reads the clock.
 pub fn cached_limit(now: Option<f64>) -> Option<i32> {
-    cached_limit_with(now, board_power_limit)
+    cached_limit_for(now, None)
+}
+
+pub fn cached_limit_for(now: Option<f64>, location: Option<crate::system_identity::PciLocation>) -> Option<i32> {
+    cached_limit_with(now, || board_power_limit_for(location))
 }
 
 fn cached_limit_with(now: Option<f64>, read: impl FnOnce() -> Option<i32>) -> Option<i32> {
@@ -311,8 +332,12 @@ pub enum Watts {
 
 /// The row's text: whole watts, or an em dash when ADLX did not answer.
 pub fn limit_text(watts: Watts) -> String {
+    limit_text_for(watts, None)
+}
+
+pub fn limit_text_for(watts: Watts, location: Option<crate::system_identity::PciLocation>) -> String {
     let watts = match watts {
-        Watts::Unread => cached_limit(None),
+        Watts::Unread => cached_limit_for(None, location),
         Watts::Read(watts) => watts,
     };
     match watts {

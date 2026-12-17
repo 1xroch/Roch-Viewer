@@ -520,8 +520,7 @@ pub fn read_core_clocks() -> Vec<(String, f64)> {
     read_core_clocks_from(&collect())
 }
 
-/// [`read_core_clocks`] over one given collection.
-pub fn read_core_clocks_from(sample: &BTreeMap<&'static str, CounterRows>) -> Vec<(String, f64)> {
+fn core_mhz_from(sample: &BTreeMap<&'static str, CounterRows>) -> Vec<f64> {
     let utility = rows(sample, "utility");
     if utility.is_empty() {
         return Vec::new();
@@ -537,17 +536,33 @@ pub fn read_core_clocks_from(sample: &BTreeMap<&'static str, CounterRows>) -> Ve
         })
         .collect();
     cores.sort_by_key(|(name, _)| instance_order(name));
-    cores
+    cores.into_iter().map(|(_name, value)| nominal * value / 100.0).collect()
+}
+
+/// [`read_core_clocks`] over one given collection.
+pub fn read_core_clocks_from(sample: &BTreeMap<&'static str, CounterRows>) -> Vec<(String, f64)> {
+    core_mhz_from(sample)
         .into_iter()
         .enumerate()
-        .map(|(position, (_name, value))| (processor_label(position), nominal * value / 100.0))
+        .map(|(position, megahertz)| (processor_label(position), megahertz))
         .collect()
 }
 
+static CORE_CLOCK_CACHE: crate::memo::Memo<(Sample, Arc<Vec<f64>>)> = crate::memo::Memo::new();
+
 /// One logical processor's effective clock, or `None`.
 pub fn core_clock_text(index: usize) -> Option<String> {
-    let cores = read_core_clocks();
-    let (_, megahertz) = cores.get(index)?;
+    let sample = collect();
+    let cached = CORE_CLOCK_CACHE.get();
+    let cores = match cached {
+        Some((ref prev, ref mhz)) if Arc::ptr_eq(prev, &sample) => mhz.clone(),
+        _ => {
+            let mhz = Arc::new(core_mhz_from(&sample));
+            CORE_CLOCK_CACHE.set((sample, mhz.clone()));
+            mhz
+        }
+    };
+    let megahertz = *cores.get(index)?;
     Some(format!("{megahertz:.0} MHz"))
 }
 

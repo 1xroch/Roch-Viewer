@@ -130,10 +130,12 @@ pub fn resize_through_compositor(width: f32, height: f32) {
 pub fn release_floating(
     mut builder: eframe::egui::ViewportBuilder,
     min: Option<eframe::egui::Vec2>,
+    max: Option<eframe::egui::Vec2>,
 ) -> eframe::egui::ViewportBuilder {
     builder.min_inner_size = Some(min.unwrap_or(eframe::egui::Vec2::ZERO));
-    // Infinity is how egui says "no limit" to winit.
-    builder.max_inner_size = Some(eframe::egui::Vec2::INFINITY);
+    // Infinity is how egui says "no limit" to winit; keep any explicit finite cap
+    // such as AdvancedWindow's fixed width.
+    builder.max_inner_size = Some(max.unwrap_or(eframe::egui::Vec2::INFINITY));
     builder
 }
 

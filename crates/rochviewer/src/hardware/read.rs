@@ -5,6 +5,10 @@
 //! handles `None`; a machine with no driver gets a viewer full of blanks and
 //! a notice saying why, not a process that dies before drawing a window.
 
+use std::sync::Arc;
+
+use crate::memo::MemoMap;
+
 use super::hw;
 
 /// How a direct field read is made.
@@ -118,6 +122,9 @@ fn reverse_bits(value: u64, width: u32) -> u64 {
     if width == 0 {
         return 0;
     }
+    if width >= 64 {
+        return value.reverse_bits();
+    }
     value.reverse_bits() >> (64 - width)
 }
 
@@ -148,6 +155,31 @@ fn dword_is_unmapped(bytes: &[u8]) -> bool {
     bytes.len() == 4 && le_value(bytes) == ALL_ONES_DWORD as u64
 }
 
+fn qword_is_unmapped(bytes: &[u8]) -> bool {
+    bytes.len() == WIDE_READ_BYTES && le_value(bytes) == u64::MAX
+}
+
+/// Cached contiguous MCHBAR mode-register search tables keyed by `(start, len)`.
+/// The mode-register table is written once by BIOS MRC at boot, so caching the
+/// 512-byte table avoids ~5,000-11,500 redundant 4-byte physical reads across
+/// Intel DDR5 startup.
+static DYNAMIC_TABLE_CACHE: MemoMap<(u64, usize), Option<Arc<[u8]>>> = MemoMap::new();
+
+fn read_dynamic_table(start: u64, end: u64) -> Option<Arc<[u8]>> {
+    let len = usize::try_from(end.checked_sub(start)?).ok()?;
+    if len == 0 || !len.is_multiple_of(4) || len > 4096 {
+        return None;
+    }
+    if let Some(cached) = DYNAMIC_TABLE_CACHE.get(&(start, len)) {
+        return cached;
+    }
+    let bulk = hw().read_phys(start, len).ok().filter(|b| b.len() == len).map(Arc::<[u8]>::from);
+    if bulk.is_some() {
+        DYNAMIC_TABLE_CACHE.insert((start, len), bulk.clone());
+    }
+    bulk
+}
+
 // Some memory-controller fields straddle the 32-bit boundary. 0xE050 on Core
 // Ultra 200S is the case that forced this: tWRPDEN occupies bits 27..36, so
 // neither the dword at 0xE050 nor the one at 0xE054 contains it.
@@ -159,19 +191,12 @@ pub fn dynamic_read_physical_memory(params: &DynamicParams) -> Option<u64> {
     let start_address = params.mchbar + params.offset_start;
     let value_to_find = params.value_to_find & 0xFF;
     let end = params.mchbar + DYNAMIC_SEARCH_END;
-    let mut current = start_address;
-    while current < end {
-        let address = current;
-        current += 4;
-        let Some(data) = read_physical_memory(address, 4) else {
-            continue;
-        };
-        let data_value = le_value(&data);
+    let check_entry = |data_value: u64| -> Option<u64> {
         if (data_value & 0xFF) != value_to_find {
-            continue;
+            return None;
         }
         if ((data_value >> 22) & 0x3) != params.command {
-            continue;
+            return None;
         }
         let offset = (data_value >> 8) & 0xFF;
         let target_address = (params.mchbar + params.offset_base + offset).wrapping_sub(params.offset2);
@@ -180,9 +205,28 @@ pub fn dynamic_read_physical_memory(params: &DynamicParams) -> Option<u64> {
                 "Warning: Failed to read target address 0x{target_address:016X} \
                  for value 0x{value_to_find:02X}"
             );
+            return None;
+        };
+        extract_value_from_bytes(&target, params.bit_start_dynamic, params.bit_length_dynamic)
+    };
+    if let Some(table) = read_dynamic_table(start_address, end) {
+        for chunk in table.chunks_exact(4) {
+            if let Some(found) = check_entry(le_value(chunk)) {
+                return Some(found);
+            }
+        }
+        return None;
+    }
+    let mut current = start_address;
+    while current < end {
+        let address = current;
+        current += 4;
+        let Some(data) = read_physical_memory(address, 4) else {
             continue;
         };
-        return extract_value_from_bytes(&target, params.bit_start_dynamic, params.bit_length_dynamic);
+        if let Some(found) = check_entry(le_value(&data)) {
+            return Some(found);
+        }
     }
     None
 }
@@ -199,6 +243,9 @@ pub fn read_field(field: &FieldRead) -> Option<u64> {
         }
         ReadKind::Wide => {
             let data = read_physical_memory(field.address, WIDE_READ_BYTES)?;
+            if qword_is_unmapped(&data) {
+                return None;
+            }
             extract_value_from_wide_bytes(&data, field.bit_start, field.bit_length)
         }
     }
@@ -280,5 +327,16 @@ mod tests {
     #[test]
     fn no_driver_reads_as_none() {
         assert_eq!(read_field(&FieldRead::new(0x1000, 0, 8)), None);
+    }
+
+    #[test]
+    fn unmapped_wide_qword_reads_as_none_and_64bit_reverse_is_safe() {
+        let fake = FakeHardware::new()
+            .with_dword(0x3000, 0xFFFF_FFFF)
+            .with_dword(0x3004, 0xFFFF_FFFF)
+            .install();
+        assert_eq!(read_field(&FieldRead::wide(0x3000, 0, 10)), None);
+        assert_eq!(extract_value(1, 0, -64), 1u64 << 63);
+        drop(fake);
     }
 }

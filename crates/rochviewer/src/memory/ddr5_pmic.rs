@@ -144,7 +144,13 @@ struct PmicLocation {
     address: u8,
 }
 
-static PMIC_LOCATION: Memo<Option<PmicLocation>> = Memo::new();
+#[derive(Clone)]
+enum PmicScan {
+    Found(PmicLocation),
+    Absent,
+}
+
+static PMIC_LOCATION: Memo<PmicScan> = Memo::new();
 
 fn rails_from(reader: &dyn SmbusReader, address: u8, controller: u8) -> Result<PmicRails, SmbusError> {
     decode_rails(&|register| reader.read_byte(address, register, controller), None)
@@ -207,13 +213,17 @@ pub fn read_dram_rails(
             return Ok(PmicRails::new());
         };
 
-        if let Some(cached) = PMIC_LOCATION.get().flatten() {
-            let values = rails_from(cached.reader.as_ref(), cached.address, cached.controller)?;
-            if !values.is_empty() {
-                return Ok(values);
+        match PMIC_LOCATION.get() {
+            Some(PmicScan::Found(cached)) => {
+                let values = rails_from(cached.reader.as_ref(), cached.address, cached.controller)?;
+                if !values.is_empty() {
+                    return Ok(values);
+                }
+                // The DIMM stopped answering; fall through and rescan once.
+                PMIC_LOCATION.clear();
             }
-            // The DIMM stopped answering; fall through and rescan once.
-            PMIC_LOCATION.set(None);
+            Some(PmicScan::Absent) => return Ok(PmicRails::new()),
+            None => {}
         }
 
         let reader = reader_factory()?;
@@ -224,17 +234,25 @@ pub fn read_dram_rails(
             for &address in addresses {
                 let values = rails_from(reader.as_ref(), address, controller)?;
                 if !values.is_empty() {
-                    PMIC_LOCATION.set(Some(PmicLocation { reader: reader.clone(), controller, address }));
+                    PMIC_LOCATION.set(PmicScan::Found(PmicLocation {
+                        reader: reader.clone(),
+                        controller,
+                        address,
+                    }));
                     return Ok(values);
                 }
             }
         }
+        // Clean scan with an open driver found no PMIC (e.g. DDR4 or no
+        // accessible bus): remember that so subsequent ticks do not sweep
+        // every PMIC address again.
+        PMIC_LOCATION.set(PmicScan::Absent);
         Ok(PmicRails::new())
     };
     match run() {
         Ok(values) => values,
         Err(_) => {
-            PMIC_LOCATION.set(None);
+            PMIC_LOCATION.clear();
             PmicRails::new()
         }
     }
@@ -316,6 +334,7 @@ pub fn spd_hub_slot(address: u8) -> Option<String> {
 struct SpdLocations {
     reader: Option<Arc<dyn SmbusReader>>,
     locations: Vec<(u8, u8)>,
+    scanned: bool,
 }
 
 static SPD_LOCATIONS: Memo<SpdLocations> = Memo::new();
@@ -380,6 +399,9 @@ pub fn read_dimm_temperatures(
         };
 
         let cached = SPD_LOCATIONS.get().unwrap_or_default();
+        if cached.scanned && cached.locations.is_empty() {
+            return Ok(());
+        }
         let known = cached.reader.is_some() && !cached.locations.is_empty();
         let candidates: Vec<(u8, u8)> = if known {
             cached.locations.clone()
@@ -417,16 +439,21 @@ pub fn read_dimm_temperatures(
             }
         }
         if !found.is_empty() {
-            SPD_LOCATIONS.set(SpdLocations { reader: Some(reader), locations: found });
+            SPD_LOCATIONS.set(SpdLocations { reader: Some(reader), locations: found, scanned: true });
+        } else if !known {
+            // Clean full scan with open driver found no SPD5 hubs (e.g. DDR4):
+            // cache the negative result so we do not sweep every second.
+            SPD_LOCATIONS.set(SpdLocations { reader: None, locations: Vec::new(), scanned: true });
         } else {
-            SPD_LOCATIONS.set(SpdLocations::default());
+            // Previously discovered hubs stopped answering; clear to rescan once next time.
+            SPD_LOCATIONS.clear();
         }
         Ok(())
     };
     match run() {
         Ok(()) => temperatures,
         Err(_) => {
-            SPD_LOCATIONS.set(SpdLocations::default());
+            SPD_LOCATIONS.clear();
             DimmTemperatures::new()
         }
     }
@@ -694,5 +721,15 @@ mod tests {
     fn the_single_value_helper_reports_none_when_no_hub_answers() {
         let hubs = FakeHubs::new(&[]);
         assert_eq!(read_dimm_temperature(Some(&move || Ok(hubs.clone() as Arc<dyn SmbusReader>))), None);
+    }
+
+    #[test]
+    fn a_clean_empty_hub_scan_is_cached() {
+        let hubs = FakeHubs::new(&[]);
+        assert!(read(&hubs).is_empty());
+        assert!(!hubs.reads.lock().unwrap().is_empty());
+        hubs.reads.lock().unwrap().clear();
+        assert!(read(&hubs).is_empty());
+        assert!(hubs.reads.lock().unwrap().is_empty(), "second call must not resweep empty bus");
     }
 }

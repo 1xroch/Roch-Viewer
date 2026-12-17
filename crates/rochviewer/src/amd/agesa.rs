@@ -104,7 +104,9 @@ fn parse_marked_version(blob: &[u8]) -> String {
 
 /// Fallback: some dumps expose the PI name without the AGESA! prefix.
 fn parse_unmarked_version(blob: &[u8]) -> String {
-    if blob.is_empty() {
+    // Quick ASCII case-insensitive prefilter so 256 KiB binary chunks without
+    // "ComboAm5PI" do not allocate a 384 KiB Latin-1 String just to miss.
+    if blob.len() < 10 || !blob.windows(10).any(|w| w.eq_ignore_ascii_case(b"ComboAm5PI")) {
         return String::new();
     }
     let text: String = blob.iter().map(|byte| *byte as char).collect();
@@ -193,6 +195,12 @@ pub fn find_agesa_version(
 
 /// Live helper using the driver's MapPhysToLin path, over the default window.
 pub fn read_agesa_version_inpout() -> String {
+    // On Linux `/dev/mem` refuses all System RAM ranges, so scanning 16 MiB
+    // would only produce 64 refused IPC round-trips and stderr lines.
+    #[cfg(target_os = "linux")]
+    if !cfg!(test) {
+        return String::new();
+    }
     find_agesa_version(
         crate::hardware::read::read_physical_memory,
         DEFAULT_SCAN_START,

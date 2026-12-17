@@ -457,6 +457,7 @@ pub type ModulesRead = Arc<dyn Fn() -> Vec<TelemetryModule> + Send + Sync>;
 #[derive(Default)]
 struct TickResult {
     readings: Vec<(StatKey, String)>,
+    fast_samples: Vec<(StatKey, f64)>,
     entries: Vec<DimmTelemetry>,
     modules: Vec<TelemetryModule>,
     failure: Option<String>,
@@ -466,18 +467,57 @@ struct TickRequest {
     need_modules: bool,
 }
 
+fn sample_fast_rows(fast_rows: &[(StatKey, SensorRead)], out: &mut Vec<(StatKey, f64)>) {
+    for (key, read) in fast_rows {
+        let Ok(text) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read())) else {
+            continue;
+        };
+        if let (Some(value), _, _) = parse_reading(&text) {
+            out.push((key.clone(), value));
+        }
+    }
+}
+
 fn worker(
     groups: Arc<Vec<SensorGroup>>,
+    fast_rows: Arc<Vec<(StatKey, SensorRead)>>,
     read_telemetry: TelemetryRead,
     read_modules: ModulesRead,
     requests: Receiver<TickRequest>,
     results: Arc<Mutex<Option<TickResult>>>,
     repaint: impl Fn(),
 ) {
+    use std::sync::mpsc::RecvTimeoutError;
+
     // Any value backed by WMI needs COM on this thread; wmi_util keeps a
     // connection per thread and initialises it on first use.
-    while let Ok(request) = requests.recv() {
-        let mut result = TickResult::default();
+    let fast_interval = Duration::from_millis(FAST_SAMPLE_MS);
+    let mut pending_fast: Vec<(StatKey, f64)> = Vec::new();
+    let mut next_fast = Instant::now() + fast_interval;
+
+    loop {
+        let request = if fast_rows.is_empty() {
+            match requests.recv() {
+                Ok(request) => request,
+                Err(_) => break,
+            }
+        } else {
+            let wait = next_fast.saturating_duration_since(Instant::now());
+            match requests.recv_timeout(wait) {
+                Ok(request) => request,
+                Err(RecvTimeoutError::Timeout) => {
+                    sample_fast_rows(&fast_rows, &mut pending_fast);
+                    next_fast = Instant::now() + fast_interval;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        };
+
+        let mut result = TickResult {
+            fast_samples: std::mem::take(&mut pending_fast),
+            ..TickResult::default()
+        };
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let readings = read_sensors(&groups);
             let entries = read_telemetry();
@@ -501,6 +541,7 @@ fn worker(
         }
         *results.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         repaint();
+        next_fast = Instant::now() + fast_interval;
     }
 }
 
@@ -529,10 +570,13 @@ pub struct DimmTelemetryWindow {
     poll: Duration,
     poll_state: PollState,
     next_poll: Instant,
+    started_at: Option<Instant>,
     elapsed: f64,
     poll_failed: bool,
     stats: HashMap<StatKey, Statistic>,
-    cells: HashMap<(StatKey, usize), String>,
+    /// Columns 1..=4 (Current, Min, Max, Avg) stored per row key so drawing
+    /// borrows `&StatKey` without cloning keys on every frame.
+    cells: HashMap<StatKey, [String; 4]>,
     panels: Vec<Panel>,
     panels_built: bool,
     /// Which parents are currently open. Children keep polling while folded
@@ -543,11 +587,18 @@ pub struct DimmTelemetryWindow {
     /// Rows whose statistics are fed between ticks, and the keys to skip
     /// when the tick comes round: fed from both, the average would count the
     /// same row five times a second and once a second.
-    fast_rows: Vec<(StatKey, SensorRead)>,
+    fast_rows: Arc<Vec<(StatKey, SensorRead)>>,
     fast_keys: HashSet<StatKey>,
-    next_fast: Instant,
     requests: Option<Sender<TickRequest>>,
     results: Arc<Mutex<Option<TickResult>>>,
+}
+
+fn empty_cells(counter: bool) -> [String; 4] {
+    if counter {
+        ["—".to_string(), String::new(), String::new(), String::new()]
+    } else {
+        ["—".to_string(), "—".to_string(), "—".to_string(), "—".to_string()]
+    }
 }
 
 impl DimmTelemetryWindow {
@@ -564,9 +615,7 @@ impl DimmTelemetryWindow {
         for (title, group) in &sensor_groups {
             for reading in group {
                 let key = StatKey::sensor(title, &reading.label);
-                for column in 1..COLUMNS.len() {
-                    cells.insert((key.clone(), column), "—".to_string());
-                }
+                cells.insert(key.clone(), empty_cells(COUNTER_ROWS.contains(&key.label())));
                 if reveal_on_read.contains(&key) {
                     pending.insert(key);
                 }
@@ -595,6 +644,7 @@ impl DimmTelemetryWindow {
             poll_state: PollState::default(),
             // The first tick goes almost at once, as the Python's after(50).
             next_poll: now + Duration::from_millis(50),
+            started_at: None,
             elapsed: 0.0,
             poll_failed: false,
             stats: HashMap::new(),
@@ -603,18 +653,22 @@ impl DimmTelemetryWindow {
             panels_built: false,
             expanded: HashMap::new(),
             auto_open,
-            fast_rows,
+            fast_rows: Arc::new(fast_rows),
             fast_keys,
-            next_fast: now + Duration::from_millis(FAST_SAMPLE_MS),
             requests: None,
             results: Arc::new(Mutex::new(None)),
         }
     }
 
+    pub fn set_auto_open(&mut self, value: bool) {
+        self.auto_open = value;
+    }
+
     /// The text of one cell (column 1 Current .. 4 Average).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn cell(&self, key: &StatKey, column: usize) -> Option<&str> {
-        self.cells.get(&(key.clone(), column)).map(String::as_str)
+        let index = column.checked_sub(1)?;
+        self.cells.get(key).and_then(|row| row.get(index)).map(String::as_str)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -657,33 +711,28 @@ impl DimmTelemetryWindow {
                 statistic.add(value);
             }
             let tracked = [statistic.minimum, statistic.maximum, statistic.average()];
-            self.cells.insert((key.clone(), 1), text);
-            if COUNTER_ROWS.contains(&key.label()) {
-                for column in 2..=4 {
-                    self.cells.insert((key.clone(), column), String::new());
+            let is_counter = COUNTER_ROWS.contains(&key.label());
+            let row = self.cells.entry(key).or_insert_with(|| empty_cells(is_counter));
+            row[0] = text;
+            if is_counter {
+                for cell in &mut row[1..] {
+                    cell.clear();
                 }
                 continue;
             }
-            for (column, value) in (2..=4).zip(tracked) {
-                self.cells.insert((key.clone(), column), format_value(value, &unit, decimals));
+            for (cell, value) in row[1..].iter_mut().zip(tracked) {
+                *cell = format_value(value, &unit, decimals);
             }
         }
     }
 
     /// Feed the between-tick statistics for rows whose peaks matter.
-    ///
-    /// On the UI thread, unlike the full tick: these rows are a register
-    /// read each, and handing them to a worker would cost more in thread
-    /// handoff than the read itself. Nothing here writes a cell -- the cells
-    /// are redrawn on the next tick, with the extremes this collected.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn fast_sample(&mut self) {
-        for (key, read) in &self.fast_rows {
-            let Ok(text) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read())) else {
-                continue;
-            };
-            if let (Some(value), _, _) = parse_reading(&text) {
-                self.stats.entry(key.clone()).or_default().add(Some(value));
-            }
+        let mut samples = Vec::new();
+        sample_fast_rows(&self.fast_rows, &mut samples);
+        for (key, value) in samples {
+            self.stats.entry(key).or_default().add(Some(value));
         }
     }
 
@@ -693,9 +742,7 @@ impl DimmTelemetryWindow {
             let (left, right) = panel_identity(entry, module);
             self.panels.push(Panel { title: panel_title(index, entry, module), left, right });
             for (key, ..) in PARAMETERS {
-                for column in 1..COLUMNS.len() {
-                    self.cells.insert((StatKey::Dimm(index, key), column), "—".to_string());
-                }
+                self.cells.insert(StatKey::Dimm(index, key), empty_cells(false));
             }
         }
         self.panels_built = true;
@@ -712,6 +759,9 @@ impl DimmTelemetryWindow {
         if let Some(failure) = &result.failure {
             self.report_failure(failure);
         }
+        for (key, value) in result.fast_samples {
+            self.stats.entry(key).or_default().add(Some(value));
+        }
         self.apply_sensors(result.readings);
         if !result.entries.is_empty() && !self.panels_built {
             self.build_panels(&result.entries, &result.modules);
@@ -721,14 +771,17 @@ impl DimmTelemetryWindow {
                 let statistic = self.stats.entry(StatKey::Dimm(index, key)).or_default();
                 statistic.add(reading_value(entry, key));
                 let shown = [statistic.current, statistic.minimum, statistic.maximum, statistic.average()];
-                for (column, value) in (1..=4).zip(shown) {
-                    self.cells.insert((StatKey::Dimm(index, key), column), format_value(value, unit, decimals));
+                let row = self.cells.entry(StatKey::Dimm(index, key)).or_insert_with(|| empty_cells(false));
+                for (cell, value) in row.iter_mut().zip(shown) {
+                    *cell = format_value(value, unit, decimals);
                 }
             }
         }
-        self.elapsed += self.poll.as_secs_f64();
+        let now = Instant::now();
+        let started = *self.started_at.get_or_insert_with(|| now.checked_sub(self.poll).unwrap_or(now));
+        self.elapsed = now.saturating_duration_since(started).as_secs_f64();
         self.poll_state.finished();
-        self.next_poll = Instant::now() + self.poll;
+        self.next_poll = now + self.poll;
     }
 
     /// Say what went wrong once, rather than every tick from now on.
@@ -743,9 +796,10 @@ impl DimmTelemetryWindow {
         for statistic in self.stats.values_mut() {
             statistic.reset();
         }
+        self.started_at = None;
         self.elapsed = 0.0;
-        for text in self.cells.values_mut() {
-            *text = "—".to_string();
+        for (key, row) in &mut self.cells {
+            *row = empty_cells(COUNTER_ROWS.contains(&key.label()));
         }
     }
 
@@ -756,21 +810,21 @@ impl DimmTelemetryWindow {
         let (sender, receiver) = mpsc::channel();
         self.requests = Some(sender);
         let groups = self.sensor_groups.clone();
+        let fast_rows = self.fast_rows.clone();
         let read_telemetry = self.read_telemetry.clone();
         let read_modules = self.read_modules.clone();
         let results = self.results.clone();
         let ctx = ctx.clone();
         let viewport = ctx.viewport_id();
         let spawned = std::thread::Builder::new().name("telemetry-reader".into()).spawn(move || {
-            worker(groups, read_telemetry, read_modules, receiver, results, move || ctx.request_repaint_of(viewport))
+            worker(groups, fast_rows, read_telemetry, read_modules, receiver, results, move || ctx.request_repaint_of(viewport))
         });
         if let Err(error) = spawned {
             self.report_failure(&error.to_string());
         }
     }
 
-    /// Run the clock: apply a finished tick, start the next, sample the fast
-    /// rows. Called every frame.
+    /// Run the clock: apply a finished tick, start the next. Called every frame.
     fn run(&mut self, ctx: &egui::Context) {
         self.start_worker(ctx);
         if let Some(result) = self.results.lock().ok().and_then(|mut r| r.take()) {
@@ -790,14 +844,7 @@ impl DimmTelemetryWindow {
                 PollStep::WaitATick => self.next_poll = now + self.poll,
             }
         }
-        if !self.fast_rows.is_empty() && now >= self.next_fast {
-            self.fast_sample();
-            self.next_fast = now + Duration::from_millis(FAST_SAMPLE_MS);
-        }
-        let mut wake = self.next_poll.saturating_duration_since(now);
-        if !self.fast_rows.is_empty() {
-            wake = wake.min(self.next_fast.saturating_duration_since(now));
-        }
+        let wake = self.next_poll.saturating_duration_since(now);
         ctx.request_repaint_after(wake);
     }
 
@@ -1015,12 +1062,15 @@ fn draw_table(
     width: f32,
     heading: Option<&str>,
     lines: &[TableLine],
-    cells: &HashMap<(StatKey, usize), String>,
+    cells: &HashMap<StatKey, [String; 4]>,
 ) -> Option<String> {
     if let Some(heading) = heading {
         heading_line(ui, style, palette, width, heading);
     }
     let measure = |text: &str, bold: bool| {
+        if text.is_empty() {
+            return 0.0;
+        }
         let font = if bold { style.bold.clone() } else { style.font.clone() };
         ui.painter().layout_no_wrap(text.to_string(), font, palette.text).size().x
     };
@@ -1035,8 +1085,11 @@ fn draw_table(
     let widest = lines
         .iter()
         .filter(|l| l.stripe != Stripe::Hidden)
-        .flat_map(|l| (1..COLUMNS.len()).map(move |c| (l, c)))
-        .map(|(l, c)| measure(cells.get(&(l.key.clone(), c)).map(String::as_str).unwrap_or("—"), false))
+        .flat_map(|l| {
+            let row = cells.get(&l.key);
+            (0..4).map(move |i| row.map_or("—", |r| r[i].as_str()))
+        })
+        .map(|text| measure(text, false))
         .chain(COLUMNS[1..].iter().map(|name| measure(name, true)))
         .fold(0.0f32, f32::max);
     let column = ((width - col0) / 4.0).max(widest + 2.0 * CELL_PAD);
@@ -1067,9 +1120,12 @@ fn draw_table(
                 toggled = Some(parent.clone());
             }
         }
+        let row = cells.get(&line.key);
         for c in 1..COLUMNS.len() {
-            let text = cells.get(&(line.key.clone(), c)).map(String::as_str).unwrap_or("—");
-            ui.painter().text(pos2(rect.left() + start(c) + CELL_PAD, y), egui::Align2::LEFT_CENTER, text, style.font.clone(), palette.value);
+            let text = row.map_or("—", |r| r[c - 1].as_str());
+            if !text.is_empty() {
+                ui.painter().text(pos2(rect.left() + start(c) + CELL_PAD, y), egui::Align2::LEFT_CENTER, text, style.font.clone(), palette.value);
+            }
         }
     }
     toggled
@@ -1537,6 +1593,7 @@ mod tests {
         let module = TelemetryModule { channel: Some("A".into()), slot: Some("A1".into()), ..TelemetryModule::default() };
         window.apply_tick(TickResult {
             readings: vec![(StatKey::sensor("Clocks", "Bus Clock"), "100.00 MHz".into())],
+            fast_samples: Vec::new(),
             entries: vec![entry],
             modules: vec![module],
             failure: None,
@@ -1551,6 +1608,20 @@ mod tests {
         assert_eq!(window.running_text(), "Running: 00:00:00");
         assert_eq!(window.cell(&StatKey::Dimm(0, "vdd"), 1), Some("—"));
         assert_eq!(window.statistic(&StatKey::Dimm(0, "vdd")).unwrap().count, 0);
+    }
+
+    #[test]
+    fn reset_statistics_keeps_counter_row_summary_columns_blank() {
+        let key = StatKey::sensor("Errors", "WHEA Errors");
+        let mut window = window_with(vec![("Errors".into(), vec![reading("WHEA Errors", "0")])], HashSet::new());
+        window.apply_sensors(vec![(key.clone(), "2".into())]);
+        assert_eq!(window.cell(&key, 1), Some("2"));
+        assert_eq!(window.cell(&key, 2), Some(""));
+        window.reset_statistics();
+        assert_eq!(window.cell(&key, 1), Some("—"));
+        assert_eq!(window.cell(&key, 2), Some(""));
+        assert_eq!(window.cell(&key, 3), Some(""));
+        assert_eq!(window.cell(&key, 4), Some(""));
     }
 
     // -- trailing groups ----------------------------------------------------------

@@ -727,11 +727,13 @@ fn open_sensor_session() -> Option<Arc<SensorSession>> {
     if unsafe { init() } != 0 {
         return None;
     }
-    let by_index: NvmlHandleByIndexFn = nvml.function("nvmlDeviceGetHandleByIndex_v2").ok()?;
-    let mut handle: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `handle` is a live local that receives an nvmlDevice_t.
-    if unsafe { by_index(0, &mut handle) } == 0 {
-        return Some(Arc::new(SensorSession { nvml, handle: handle as usize }));
+    let by_index: Option<NvmlHandleByIndexFn> = nvml.function("nvmlDeviceGetHandleByIndex_v2").ok();
+    if let Some(by_index) = by_index {
+        let mut handle: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `handle` is a live local that receives an nvmlDevice_t.
+        if unsafe { by_index(0, &mut handle) } == 0 {
+            return Some(Arc::new(SensorSession { nvml, handle: handle as usize }));
+        }
     }
     let shutdown: NvmlStatusFn = nvml.function("nvmlShutdown").ok()?;
     // SAFETY: paired with the successful nvmlInit_v2 above.

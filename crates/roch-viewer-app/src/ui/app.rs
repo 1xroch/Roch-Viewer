@@ -496,6 +496,10 @@ impl TimingApp {
             .ok();
 
         let current = if prefs.remember_tab { tab_names.iter().position(|t| *t == prefs.last_tab).unwrap_or(0) } else { 0 };
+        let spd = SpdTab::default();
+        if tab_names.get(current).is_some_and(|tab| *tab == "SPD") {
+            spd.load(&cc.egui_ctx, backend.clone());
+        }
         let saved = prefs.to_json();
         let summary_layout = prefs.summary_layouts.get(backend.platform.id()).cloned();
         TimingApp {
@@ -522,7 +526,7 @@ impl TimingApp {
             channel_labels: BTreeMap::new(),
             inventory,
             summary,
-            spd: SpdTab::default(),
+            spd,
             first_frame_drawn: false,
             switched_at: None,
             prefs: Arc::new(Mutex::new(prefs.clone())),
@@ -550,23 +554,38 @@ impl TimingApp {
     /// own theme when the preferences say to.
     fn follow_prefs(&mut self, ctx: &egui::Context) {
         let revision = self.prefs_revision.load(Ordering::SeqCst);
-        let prefs = self.prefs.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let system_dark = theme::system_is_dark(ctx);
-        let dark = prefs.theme.is_dark(system_dark);
-        if revision == self.applied_revision && dark == self.applied_dark {
-            // Only places or the last tab may have moved: saved, nothing to redraw.
-            if prefs != self.applied {
-                self.applied = prefs;
-                self.save_due.get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_millis(800));
+        let prefs = {
+            let guard = self.prefs.lock().unwrap_or_else(|e| e.into_inner());
+            let dark = guard.theme.is_dark(system_dark);
+            if revision == self.applied_revision && dark == self.applied_dark {
+                // Only places or the last tab may have moved: saved, nothing to redraw.
+                if *guard != self.applied {
+                    self.applied = guard.clone();
+                    self.save_due.get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_millis(800));
+                }
+                return;
             }
-            return;
-        }
+            guard.clone()
+        };
+        let dark = prefs.theme.is_dark(system_dark);
         let previous = std::mem::replace(&mut self.applied, prefs.clone());
         self.applied_revision = revision;
         self.applied_dark = dark;
         theme::set_look(theme::Look::from_prefs(&prefs));
         if previous.font_family != prefs.font_family {
             theme::install_fonts(ctx, &prefs.font_family);
+        }
+        if previous.font_family != prefs.font_family
+            || previous.text_delta != prefs.text_delta
+            || previous.row_delta != prefs.row_delta
+            || previous.bold_headings != prefs.bold_headings
+            || previous.ui_scale != prefs.ui_scale
+        {
+            self.detail_extra.clear();
+            if self.summary_layout.is_some() {
+                self.fit_summary = true;
+            }
         }
         self.palette = Palette::from_prefs(&prefs, dark);
         theme::apply(ctx, &self.palette);
@@ -984,10 +1003,14 @@ impl TimingApp {
             if std::mem::take(&mut self.fit_summary) {
                 // A hand-made Summary can need more room than the preset
                 // size: the Summary's size becomes the preset plus whatever
-                // it lacks, measured against the preset rather than against
-                // room an earlier layout asked for.
+                // it lacks, measured against the scaled preset rather than
+                // against whatever transient size the window currently has.
                 let needed = summary::needed_size(ui, &context, &self.summary);
-                let preset = area.size() - self.summary_extra;
+                let (pw, ph) = window_size_for_tab(self.backend.platform, "Summary", None);
+                let (across, down) = theme::size_factor();
+                let chrome_w = chrome.title_bar.width() - area.width();
+                let chrome_h = (chrome.footer.bottom() - chrome.title_bar.top()) - area.height();
+                let preset = vec2((pw * across - chrome_w).max(0.0), (ph * down - chrome_h).max(0.0));
                 let extra = vec2((needed.x - preset.x).max(0.0), (needed.y - preset.y).max(0.0));
                 let extra = if extra.x > 0.5 || extra.y > 0.5 { extra + vec2(2.0, 2.0) } else { Vec2::ZERO };
                 if extra != self.summary_extra {

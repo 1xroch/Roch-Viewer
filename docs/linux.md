@@ -50,7 +50,7 @@ sudo ~/.local/bin/rochviewer setup
 
 It copies the program to `/usr/local/libexec/rochviewer-helper`, owned by root and executable only by your group, and gives that copy the capabilities it needs. Under that name the program is only ever the helper. It also writes `/etc/modules-load.d/rochviewer.conf`, so `/dev/i2c-*` exists after a reboot.
 
-That is a real trade. Anything running as you can then start the helper without a password, and do what it allows: read device registers and firmware tables, reach I/O ports above 0x200 and make the narrow SMBus and PCI writes listed [below](#what-it-can-touch). It cannot read or write RAM or files, but those ports include the SMBus controller and the Super I/O. Leave it at the prompt if that matters on your machine.
+That is a real trade. Anything running as you can then start the helper without a password, and do what it allows: read device registers and firmware tables, read I/O ports above 0x200 (plus the Super I/O config pairs), and make only the narrow Super I/O, SMBus and PCI writes listed [below](#what-it-can-touch). It cannot read or write RAM or files, and arbitrary port writes are refused. Leave it at the prompt if that matters on your machine.
 
 ```bash
 rochviewer setup --status
@@ -98,7 +98,7 @@ rochviewer setup --undo    (as root) remove it
 | Hardware errors row | WHEA events in the event log | Machine checks, PCIe AER and EDAC in the kernel log. Blank if you cannot read the journal |
 | CPU clocks | PDH counters | `cpuinfo_avg_freq` or `scaling_cur_freq`, and `/proc/stat` |
 | GPU details | NVAPI, NVML, ADL, ADLX, the registry | NVML; for Radeon, `amdgpu` through sysfs and its query ioctl |
-| Radeon live rows on an Intel board | Blank | Read |
+| Radeon live rows on an Intel board | Read (ADL/ADLX) | Read (`amdgpu`) |
 | Radeon memory clock | As ADL reports it | As `amdgpu` reports it: for GDDR6, half of what Windows tools show |
 | NVIDIA code name and core voltage | NVAPI | Blank: NVAPI is not there |
 | Font | Consolas | Consolas if installed, otherwise your system's monospace, spaced onto the same grid |
@@ -115,7 +115,7 @@ The Windows build's rule, that there is no general write API, is enforced in the
 
 - **`/dev/mem` is opened read-only**, so a physical write has nowhere to go. **RAM cannot be read:** the helper refuses the ranges the kernel calls System RAM, whatever the kernel's own settings would allow.
 - **PCI configuration space goes through sysfs**, not the CF8/CFC ports, which the kernel uses under a lock nothing else can take. A write can reach two registers on one device: the AMD SMN selector and data window.
-- **The legacy ports below 0x200 are refused**, except the Super I/O and EC index pairs, and 0xCF8-0xCFF always are. 0xCF9 restarts the machine.
+- **The legacy ports below 0x200 are refused** for reads (except the Super I/O and EC index pairs), and 0xCF8-0xCFF always are. **Port writes are restricted by policy** to the Super I/O index/bank selectors, the SMBus host controllers' allowlisted transfers, and nothing else; EC port writes (`0x62`/`0x66`) and arbitrary writes above `0x200` are refused. 0xCF9 restarts the machine.
 - **SMBus transfers go through the same allowlists** as on Windows: reads from the thermal sensors, PMICs and SPD hubs, and writes only to a PMIC's ADC selector and a hub's page selector.
 - **A card powered down to D3cold is left alone.** Reading it would wake it, and on some machines a card that fails to come back hangs everything that touches it.
 

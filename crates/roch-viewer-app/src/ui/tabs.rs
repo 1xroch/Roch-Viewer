@@ -11,9 +11,10 @@
 //! [`detail_layout`] decides what goes where without drawing anything;
 //! [`show_detail`] measures and paints it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use eframe::egui::{Color32, FontId, Rect, Ui, pos2};
+use eframe::egui::{Color32, FontId, Galley, Rect, Ui, pos2};
 
 use rochviewer::display_values::{EM_DASH, module_pair_text};
 use rochviewer::platform_profiles::Platform;
@@ -23,7 +24,7 @@ use rochviewer::timings::Backend;
 use super::draw::{self, COLUMN_GAP, DETAIL_COLUMN_GAP, Edge, PANEL_COLUMN_SPACING, PANEL_PADX, PANEL_PADY, TRAINING_COLUMN_GAP};
 use super::layout::{
     CONTINUOUS_SECTION_TABS, IMC_SECTION_ORDER, SHADED_TABS, SKEW_SECTION_ORDER, TIMINGS_SECTION_ORDER, ordered_sections,
-    section_row, timings_three_column_layout,
+    timings_three_column_layout,
 };
 use super::reader::{Values, compact_dual_text};
 use super::theme::{self, Palette};
@@ -214,6 +215,12 @@ pub fn detail_layout(rows: &[Row], tab: &str) -> Vec<DetailColumn> {
         "IMC" => Some(IMC_SECTION_ORDER),
         _ => None,
     };
+    // Index the first matching row per (category, name) once in O(R) so
+    // building sections below is O(R) instead of O(R^2).
+    let mut first_index: HashMap<(&str, &str), usize> = HashMap::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        first_index.entry((row.category.as_str(), row.name.as_str())).or_insert(index);
+    }
     let mut columns = Vec::new();
     for (key, sections) in [("Left", left), ("Middle", middle), ("Right", right)] {
         let sections = match order {
@@ -224,7 +231,10 @@ pub fn detail_layout(rows: &[Row], tab: &str) -> Vec<DetailColumn> {
         let sections: Vec<DetailSection> = sections
             .into_iter()
             .map(|(name, names)| {
-                let rows = names.iter().filter_map(|n| section_row(rows, &name, n)).collect();
+                let rows = names
+                    .iter()
+                    .filter_map(|n| first_index.get(&(name.as_str(), n.as_str())).copied())
+                    .collect();
                 DetailSection { name, rows }
             })
             .collect();
@@ -235,10 +245,18 @@ pub fn detail_layout(rows: &[Row], tab: &str) -> Vec<DetailColumn> {
     columns
 }
 
-/// One drawn line of a detail column.
+/// One drawn line of a detail column, holding the galleys already shaped during
+/// measurement so `show_detail` paints each line without shaping text twice.
 enum Line {
-    Heading { text: String, channel: Option<String> },
-    Row { label: String, value: String, color: Color32 },
+    Heading {
+        text: Option<Arc<Galley>>,
+        channel: Option<Arc<Galley>>,
+    },
+    Row {
+        label: Option<Arc<Galley>>,
+        value: Option<Arc<Galley>>,
+        color: Color32,
+    },
 }
 
 /// A column's lines and where its values end.
@@ -262,6 +280,15 @@ pub fn even_text_width(text_width: f32, gap: f32) -> f32 {
 
 fn measure_column(ui: &Ui, ctx: &TabContext, tab: &str, column: &DetailColumn, font: &FontId, bold: &FontId) -> Measured {
     let painter = ui.painter();
+    let palette = ctx.palette;
+    let shape = |text: &str, font: &FontId, color: Color32| -> (Option<Arc<Galley>>, f32) {
+        if text.is_empty() {
+            return (None, 0.0);
+        }
+        let g = draw::galley(painter, text, font, color);
+        let w = g.size().x.round();
+        (Some(g), w)
+    };
     let width = |text: &str, font: &FontId| draw::text_width(painter, text, font);
     let gap = if tab == "Training" { TRAINING_COLUMN_GAP } else { COLUMN_GAP };
     // System Info pairs a long OS name and motherboard model on the left
@@ -278,9 +305,11 @@ fn measure_column(ui: &Ui, ctx: &TabContext, tab: &str, column: &DetailColumn, f
     let mut labelled = false;
     let (mut names_w, mut values_w) = (0.0f32, 0.0f32);
     let mut edge = 0.0f32;
+    let mut all_modules_header_w: Option<f32> = None;
     for section in &column.sections {
         let dual = section.rows.iter().any(|&i| ctx.rows()[i].is_dual());
         let heading = section.name.to_uppercase();
+        let (heading_galley, heading_w) = shape(&heading, bold, palette.value);
         let channel = if continuous && dual && !labelled {
             let (a, b) = ctx.channel_headers(section.rows.first().copied(), "A", "B");
             Some(ctx.detail_channel_header(&a, &b))
@@ -292,25 +321,34 @@ fn measure_column(ui: &Ui, ctx: &TabContext, tab: &str, column: &DetailColumn, f
         // The heading shares the row grid only when it carries channel
         // names; a plain heading sits above the grid and is not measured.
         if dual && continuous {
-            section_names = section_names.max(width(&heading, bold));
+            section_names = section_names.max(heading_w);
         }
-        if let Some(text) = &channel {
-            section_values = section_values.max(width(text, bold));
+        let channel_galley = if let Some(text) = &channel {
+            let (g, w) = shape(text, bold, palette.text);
+            section_values = section_values.max(w);
             // The Tk grid measured its columns once, in the all-modules
             // view, and a narrower selection never shrank them.
-            section_values = section_values.max(width(&detail_channel_header(None, "", ""), bold));
-        }
-        lines.push(Line::Heading { text: heading, channel });
+            let all_w = *all_modules_header_w
+                .get_or_insert_with(|| width(&detail_channel_header(None, "", ""), bold));
+            section_values = section_values.max(all_w);
+            g
+        } else {
+            None
+        };
+        lines.push(Line::Heading { text: heading_galley, channel: channel_galley });
         for &index in &section.rows {
             let row = &ctx.rows()[index];
-            let label = row.label().to_string();
+            let label = row.label();
             let value = if row.is_dual() { ctx.detail_channel_text(index) } else { ctx.compact_value(index) };
-            section_names = section_names.max(width(&label, font));
-            section_values = section_values.max(width(&value, font));
+            let color = ctx.value_color(index);
+            let (label_galley, lw) = shape(label, font, palette.text);
+            let (value_galley, vw) = shape(&value, font, color);
+            section_names = section_names.max(lw);
+            section_values = section_values.max(vw);
             if ctx.selected.is_some() && row.is_dual() {
                 section_values = section_values.max(width(&all.detail_channel_text(index), font));
             }
-            lines.push(Line::Row { label, value, color: ctx.value_color(index) });
+            lines.push(Line::Row { label: label_galley, value: value_galley, color });
         }
         if per_section {
             // Only a section with values keeps the gap after its names.
@@ -358,7 +396,7 @@ impl ColumnGeometry {
         self.lines
             .iter()
             .filter_map(|line| match line {
-                Line::Heading { channel: Some(text), .. } => Some(text.as_str()),
+                Line::Heading { channel: Some(galley), .. } => Some(galley.text()),
                 _ => None,
             })
             .collect()
@@ -369,8 +407,6 @@ impl ColumnGeometry {
 pub struct DetailGeometry {
     pub columns: Vec<ColumnGeometry>,
     pub pitch: f32,
-    font: FontId,
-    bold: FontId,
 }
 
 impl DetailGeometry {
@@ -415,21 +451,22 @@ pub fn detail_geometry(ui: &Ui, ctx: &TabContext, tab: &str, area: Rect) -> Deta
         columns.push(ColumnGeometry { panel, left, value_edge: left + text_width, frame_width, lines: column.lines });
         cell_left = panel_right + PANEL_COLUMN_SPACING;
     }
-    DetailGeometry { columns, pitch, font, bold }
+    DetailGeometry { columns, pitch }
 }
 
 /// Draw one detail tab into `area`, the space below the tab strip. Returns
 /// the width its columns need, which can be more than `area` has.
 pub fn show_detail(ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect) -> f32 {
     let geometry = detail_geometry(ui, ctx, tab, area);
+    let needed = geometry.needed_width();
     let painter = ui.painter_at(area);
     let palette = ctx.palette;
-    let (font, bold, pitch) = (&geometry.font, &geometry.bold, geometry.pitch);
-    for column in &geometry.columns {
+    let pitch = geometry.pitch;
+    for column in geometry.columns {
         draw::panel(&painter, column.panel, palette);
         let top = area.top() + PANEL_PADY;
         let row_painter = painter.with_clip_rect(column.panel.shrink(1.0));
-        for (n, line) in column.lines.iter().enumerate() {
+        for (n, line) in column.lines.into_iter().enumerate() {
             let rect = draw::row_rect(column.left, column.panel.right() - PANEL_PADX, top, pitch, n);
             draw::band(&row_painter, rect, palette, shade_row(Some(tab), n));
             match line {
@@ -437,19 +474,25 @@ pub fn show_detail(ui: &mut Ui, ctx: &TabContext, tab: &str, area: Rect) -> f32 
                     // On a continuous tab the heading is a row among rows, so
                     // it takes the value colour to stand out from the names
                     // beside it.
-                    draw::text_in_row(&row_painter, rect, column.left, Edge::Left, text, bold, palette.value);
-                    if let Some(channel) = channel {
-                        draw::text_in_row(&row_painter, rect, column.value_edge, Edge::Right, channel, bold, palette.text);
+                    if let Some(galley) = text {
+                        draw::galley_in_row(&row_painter, rect, column.left, Edge::Left, galley, palette.value);
+                    }
+                    if let Some(galley) = channel {
+                        draw::galley_in_row(&row_painter, rect, column.value_edge, Edge::Right, galley, palette.text);
                     }
                 }
                 Line::Row { label, value, color } => {
-                    draw::text_in_row(&row_painter, rect, column.left, Edge::Left, label, font, palette.text);
-                    draw::text_in_row(&row_painter, rect, column.value_edge, Edge::Right, value, font, *color);
+                    if let Some(galley) = label {
+                        draw::galley_in_row(&row_painter, rect, column.left, Edge::Left, galley, palette.text);
+                    }
+                    if let Some(galley) = value {
+                        draw::galley_in_row(&row_painter, rect, column.value_edge, Edge::Right, galley, color);
+                    }
                 }
             }
         }
     }
-    geometry.needed_width()
+    needed
 }
 
 #[cfg(test)]

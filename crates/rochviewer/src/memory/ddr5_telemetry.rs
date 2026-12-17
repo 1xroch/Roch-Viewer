@@ -622,124 +622,41 @@ impl DimmTelemetry {
     }
 }
 
-/// One telemetry entry per populated DIMM, newest values only.
-///
-/// Each entry carries the slot's SPD hub temperature and its own PMIC's
-/// measured rails, so two modules on one board setting report separately --
-/// which is the point: their VDDQ differs here by 15 mV.
-///
-/// With no transport given the platform picks one; see
-/// [`default_smbus_backend`]. A caller may pass its own instead, which is what
-/// the tests do.
-pub fn read_dimm_telemetry(
-    reader_factory: Option<ReaderFactory>,
-    sleep: Option<&dyn Fn(f64)>,
-    controllers: Option<&[u8]>,
-    addresses: Option<&[u8]>,
-    pmic_addresses: Option<&[u8]>,
-) -> Vec<DimmTelemetry> {
-    use super::ddr5_pmic::{read_hub_temperature, spd_hub_channel};
-
-    let run = || -> Result<Vec<DimmTelemetry>, SmbusError> {
-        let mut reader_factory = reader_factory;
-        let mut controllers = controllers;
-        let mut addresses = addresses;
-        let mut pmic_addresses = pmic_addresses;
-        let backend;
-        if reader_factory.is_none() || controllers.is_none() || addresses.is_none() {
-            backend = match default_smbus_backend() {
-                Some(found) => found,
-                None => return Ok(Vec::new()),
-            };
-            if reader_factory.is_none() {
-                reader_factory = Some(&backend.factory);
-            }
-            controllers = controllers.or(Some(backend.controllers));
-            addresses = addresses.or(Some(backend.hubs));
-            pmic_addresses = pmic_addresses.or(Some(backend.pmics));
-        }
-        let (Some(reader_factory), Some(controllers), Some(addresses)) = (reader_factory, controllers, addresses)
-        else {
-            return Ok(Vec::new());
-        };
-
-        let reader = reader_factory()?;
-        if !reader.is_driver_open() {
-            return Ok(Vec::new());
-        }
-
-        let mut modules = Vec::new();
-        for &controller in controllers {
-            for &hub in addresses {
-                let Some(channel) = spd_hub_channel(hub) else {
-                    continue;
-                };
-                if !reader.probe_address(hub, controller) {
-                    continue;
-                }
-                let pmic = match pmic_address_for_hub(hub, Some(addresses), pmic_addresses) {
-                    Some(pmic) if reader.probe_address(pmic, controller) => pmic,
-                    _ => continue,
-                };
-                let identity = read_pmic_identity(reader.as_ref(), pmic, controller)?;
-                let telemetry = read_pmic_telemetry(reader.as_ref(), pmic, controller, sleep)?;
-                // This module's own hub. The per-channel reading the AM5 rows
-                // use keeps the first hub of a channel, so with four modules
-                // the second of each pair was given its neighbour's
-                // temperature.
-                let hub_temp_c = match read_hub_temperature(reader.as_ref(), hub, controller) {
-                    Ok(celsius) => celsius,
-                    Err(error) if error.is_transfer() => None,
-                    Err(error) => return Err(error),
-                };
-                modules.push(DimmTelemetry {
-                    channel,
-                    hub_address: hub,
-                    pmic_address: pmic,
-                    controller,
-                    hub_temp_c,
-                    vendor: identity.vendor,
-                    revision: identity.revision,
-                    telemetry,
-                });
-            }
-            if !modules.is_empty() {
-                // DIMMs live on one controller; probing an empty address on
-                // the other one blocks for nothing.
-                break;
-            }
-        }
-        Ok(modules)
-    };
-    run().unwrap_or_default()
+#[derive(Clone)]
+struct DiscoveredSlot {
+    channel: &'static str,
+    hub: u8,
+    pmic: u8,
+    controller: u8,
+    vendor: Option<String>,
+    revision: Option<String>,
 }
 
-/// One PMIC's measured rails and power.
-///
-/// Millivolt readings keyed by rail plus `power_w`, with anything that did
-/// not convert simply absent. Never fails for a bus that will not answer: a
-/// DIMM that is not there is not an error.
-pub fn read_pmic_telemetry(
+#[derive(Clone)]
+struct TelemetryLayout {
+    reader: Arc<dyn SmbusReader>,
+    slots: Vec<DiscoveredSlot>,
+}
+
+static TELEMETRY_LAYOUT: Memo<Option<TelemetryLayout>> = Memo::new();
+
+const ADC_CHANNELS: [(&str, u8); 6] = [
+    ("vdd", ADC_SWA_VDD),
+    ("vddq", ADC_SWB_VDDQ),
+    ("vpp", ADC_SWC_VPP),
+    ("vin_bulk", ADC_VIN_BULK),
+    ("vout_1v8", ADC_VOUT_1V8),
+    ("vout_1v0", ADC_VOUT_1V0),
+];
+
+/// Read power & VID registers for one PMIC, combining with already-sampled ADC rails.
+fn read_pmic_power_and_rails(
     reader: &dyn SmbusReader,
     address: u8,
     controller: u8,
-    sleep: Option<&dyn Fn(f64)>,
+    mut measured: PmicTelemetry,
 ) -> Result<PmicTelemetry, SmbusError> {
     use super::ddr5_pmic::{CONFIRMED_PMIC_RAILS, decode_rails};
-
-    let mut measured = PmicTelemetry::default();
-    for (name, channel) in [
-        ("vdd", ADC_SWA_VDD),
-        ("vddq", ADC_SWB_VDDQ),
-        ("vpp", ADC_SWC_VPP),
-        ("vin_bulk", ADC_VIN_BULK),
-        ("vout_1v8", ADC_VOUT_1V8),
-        ("vout_1v0", ADC_VOUT_1V0),
-    ] {
-        if let Some(millivolts) = read_adc_millivolts(reader, address, channel, controller, sleep)? {
-            *measured.millivolts_mut(name) = Some(millivolts);
-        }
-    }
 
     let mut registers = BTreeMap::new();
     for register in [
@@ -759,7 +676,6 @@ pub fn read_pmic_telemetry(
             Err(error) => return Err(error),
         }
     }
-
     // Power needs a rail voltage. Prefer what the ADC just measured; fall back
     // to the VID setting, which is what the rail was asked for.
     let mut volts: BTreeMap<&str, f64> = BTreeMap::new();
@@ -770,7 +686,7 @@ pub fn read_pmic_telemetry(
     }
     if volts.len() < 3 {
         let configured =
-            decode_rails(&|register| reader.read_byte(address, register, controller), Some(CONFIRMED_PMIC_RAILS))
+            decode_rails(&|reg| reader.read_byte(address, reg, controller), Some(CONFIRMED_PMIC_RAILS))
                 .unwrap_or_default();
         for (name, key) in [("vdd", "dram_vdd"), ("vddq", "dram_vddq"), ("vpp", "dram_vpp")] {
             if !volts.contains_key(name)
@@ -788,6 +704,222 @@ pub fn read_pmic_telemetry(
         measured.power_swc_w = Some(swc);
     }
     Ok(measured)
+}
+
+/// Pipeline ADC selection across every populated DIMM so all slots settle in
+/// parallel during a single 12 ms wait per channel (72 ms total instead of
+/// 72 ms per DIMM).
+fn sample_slots_adc(
+    reader: &dyn SmbusReader,
+    slots: &[DiscoveredSlot],
+    sleep: Option<&dyn Fn(f64)>,
+) -> Result<Vec<PmicTelemetry>, SmbusError> {
+    let sleep: &dyn Fn(f64) = sleep.unwrap_or(&sleep_seconds);
+    let mut results = vec![PmicTelemetry::default(); slots.len()];
+    if slots.is_empty() {
+        return Ok(results);
+    }
+    for (name, channel) in ADC_CHANNELS {
+        let mut selected = vec![false; slots.len()];
+        let mut any_selected = false;
+        let selector = select_byte(channel);
+        for (i, slot) in slots.iter().enumerate() {
+            match reader.write_byte(slot.pmic, TELEMETRY_SELECT_REGISTER, selector, slot.controller) {
+                Ok(()) => {
+                    selected[i] = true;
+                    any_selected = true;
+                }
+                Err(error) if error.is_transfer() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if !any_selected {
+            continue;
+        }
+        sleep(TELEMETRY_SETTLE_SECONDS);
+        for (i, slot) in slots.iter().enumerate() {
+            if !selected[i] {
+                continue;
+            }
+            let read_two = || -> Result<u8, SmbusError> {
+                // First read is discarded; see TELEMETRY_SETTLE_SECONDS.
+                reader.read_byte(slot.pmic, TELEMETRY_VALUE_REGISTER, slot.controller)?;
+                reader.read_byte(slot.pmic, TELEMETRY_VALUE_REGISTER, slot.controller)
+            };
+            match read_two() {
+                Ok(raw) => {
+                    if let Some(millivolts) = decode_adc_mv(channel, raw) {
+                        *results[i].millivolts_mut(name) = Some(millivolts);
+                    }
+                }
+                Err(error) if error.is_transfer() => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// One telemetry entry per populated DIMM, newest values only.
+///
+/// Each entry carries the slot's SPD hub temperature and its own PMIC's
+/// measured rails, so two modules on one board setting report separately --
+/// which is the point: their VDDQ differs here by 15 mV.
+///
+/// With no transport given the platform picks one; see
+/// [`default_smbus_backend`]. A caller may pass its own instead, which is what
+/// the tests do.
+pub fn read_dimm_telemetry(
+    reader_factory: Option<ReaderFactory>,
+    sleep: Option<&dyn Fn(f64)>,
+    controllers: Option<&[u8]>,
+    addresses: Option<&[u8]>,
+    pmic_addresses: Option<&[u8]>,
+) -> Vec<DimmTelemetry> {
+    use super::ddr5_pmic::{read_hub_temperature, spd_hub_channel};
+
+    let use_layout_cache = reader_factory.is_none() && controllers.is_none() && addresses.is_none() && pmic_addresses.is_none();
+
+    let run = || -> Result<Vec<DimmTelemetry>, SmbusError> {
+        let (reader, slots) = if use_layout_cache && let Some(cached) = TELEMETRY_LAYOUT.get() {
+            match cached {
+                Some(layout) => (layout.reader, layout.slots),
+                None => return Ok(Vec::new()),
+            }
+        } else {
+            let mut reader_factory = reader_factory;
+            let mut controllers = controllers;
+            let mut addresses = addresses;
+            let mut pmic_addresses = pmic_addresses;
+            let backend;
+            if reader_factory.is_none() || controllers.is_none() || addresses.is_none() {
+                backend = match default_smbus_backend() {
+                    Some(found) => found,
+                    None => {
+                        if use_layout_cache {
+                            TELEMETRY_LAYOUT.set(None);
+                        }
+                        return Ok(Vec::new());
+                    }
+                };
+                if reader_factory.is_none() {
+                    reader_factory = Some(&backend.factory);
+                }
+                controllers = controllers.or(Some(backend.controllers));
+                addresses = addresses.or(Some(backend.hubs));
+                pmic_addresses = pmic_addresses.or(Some(backend.pmics));
+            }
+            let (Some(reader_factory), Some(controllers), Some(addresses)) = (reader_factory, controllers, addresses)
+            else {
+                return Ok(Vec::new());
+            };
+
+            let reader = reader_factory()?;
+            if !reader.is_driver_open() {
+                return Ok(Vec::new());
+            }
+
+            let mut discovered = Vec::new();
+            for &controller in controllers {
+                for &hub in addresses {
+                    let Some(channel) = spd_hub_channel(hub) else {
+                        continue;
+                    };
+                    if !reader.probe_address(hub, controller) {
+                        continue;
+                    }
+                    let pmic = match pmic_address_for_hub(hub, Some(addresses), pmic_addresses) {
+                        Some(pmic) if reader.probe_address(pmic, controller) => pmic,
+                        _ => continue,
+                    };
+                    let identity = read_pmic_identity(reader.as_ref(), pmic, controller)?;
+                    discovered.push(DiscoveredSlot {
+                        channel,
+                        hub,
+                        pmic,
+                        controller,
+                        vendor: identity.vendor,
+                        revision: identity.revision,
+                    });
+                }
+                if !discovered.is_empty() {
+                    // DIMMs live on one controller; probing an empty address on
+                    // the other one blocks for nothing.
+                    break;
+                }
+            }
+            if use_layout_cache {
+                if discovered.is_empty() {
+                    TELEMETRY_LAYOUT.set(None);
+                } else {
+                    TELEMETRY_LAYOUT.set(Some(TelemetryLayout {
+                        reader: reader.clone(),
+                        slots: discovered.clone(),
+                    }));
+                }
+            }
+            (reader, discovered)
+        };
+
+        if slots.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let sampled = sample_slots_adc(reader.as_ref(), &slots, sleep)?;
+        let mut modules = Vec::with_capacity(slots.len());
+        for (slot, adc) in slots.into_iter().zip(sampled) {
+            let telemetry = read_pmic_power_and_rails(reader.as_ref(), slot.pmic, slot.controller, adc)?;
+            // This module's own hub. The per-channel reading the AM5 rows
+            // use keeps the first hub of a channel, so with four modules
+            // the second of each pair was given its neighbour's
+            // temperature.
+            let hub_temp_c = match read_hub_temperature(reader.as_ref(), slot.hub, slot.controller) {
+                Ok(celsius) => celsius,
+                Err(error) if error.is_transfer() => None,
+                Err(error) => return Err(error),
+            };
+            modules.push(DimmTelemetry {
+                channel: slot.channel,
+                hub_address: slot.hub,
+                pmic_address: slot.pmic,
+                controller: slot.controller,
+                hub_temp_c,
+                vendor: slot.vendor,
+                revision: slot.revision,
+                telemetry,
+            });
+        }
+        Ok(modules)
+    };
+    match run() {
+        Ok(modules) => modules,
+        Err(_) => {
+            if use_layout_cache {
+                TELEMETRY_LAYOUT.clear();
+            }
+            Vec::new()
+        }
+    }
+}
+
+/// One PMIC's measured rails and power.
+///
+/// Millivolt readings keyed by rail plus `power_w`, with anything that did
+/// not convert simply absent. Never fails for a bus that will not answer: a
+/// DIMM that is not there is not an error.
+pub fn read_pmic_telemetry(
+    reader: &dyn SmbusReader,
+    address: u8,
+    controller: u8,
+    sleep: Option<&dyn Fn(f64)>,
+) -> Result<PmicTelemetry, SmbusError> {
+    let mut measured = PmicTelemetry::default();
+    for (name, channel) in ADC_CHANNELS {
+        if let Some(millivolts) = read_adc_millivolts(reader, address, channel, controller, sleep)? {
+            *measured.millivolts_mut(name) = Some(millivolts);
+        }
+    }
+    read_pmic_power_and_rails(reader, address, controller, measured)
 }
 
 #[cfg(test)]
@@ -1213,5 +1345,24 @@ mod tests {
     #[test]
     fn an_address_outside_the_hub_range_pairs_with_nothing() {
         assert_eq!(pmic_address_for_hub(0x60, None, None), None);
+    }
+
+    #[test]
+    fn four_dimms_pipeline_adc_settling_to_six_sleeps() {
+        let mut reader = FakeReader::new(bench(), BTreeMap::from([(ADC_SWA_VDD, 96)]));
+        reader.answering = Some(vec![0x50, 0x51, 0x52, 0x53, 0x48, 0x49, 0x4A, 0x4B]);
+        let reader = Arc::new(reader);
+        let sleeps = std::sync::atomic::AtomicUsize::new(0);
+        let entries = read_dimm_telemetry(
+            Some(&move || Ok(reader.clone() as Arc<dyn SmbusReader>)),
+            Some(&|_| {
+                sleeps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }),
+            Some(&[0x00]),
+            Some(&HUBS),
+            Some(&PMICS),
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(sleeps.load(std::sync::atomic::Ordering::Relaxed), 6);
     }
 }

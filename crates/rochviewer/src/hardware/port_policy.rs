@@ -286,7 +286,7 @@ impl PortWrites {
         let over_host = self
             .hosts
             .iter()
-            .any(|(host, _)| base < host.base + host.kind.size() && host.base < end);
+            .any(|(host, _)| base < host.base.saturating_add(host.kind.size()) && host.base < end);
         if !(0x200..=0xFFFF - WINDOW_SIZE).contains(&base) || over_host {
             return;
         }

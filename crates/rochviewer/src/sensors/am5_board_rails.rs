@@ -17,7 +17,8 @@ static BOARD_IDENTITY: Memo<(String, String)> = Memo::new();
 pub fn board_identity() -> (String, String) {
     BOARD_IDENTITY.get_or_init(|| {
         let identity = || -> Option<(String, String)> {
-            let board = wmi_util::query("Win32_BaseBoard").ok()?.into_iter().next()?;
+            let boards = wmi_util::static_class("Win32_BaseBoard");
+            let board = boards.first()?;
             // Python's str() of each property: a present-but-null one reads
             // "None", an absent one is the AttributeError that empties both.
             let field = |name: &str| -> Option<String> {
@@ -35,19 +36,24 @@ pub fn board_identity() -> (String, String) {
 pub const X870_TACHYON: (&str, &str) = ("GIGABYTE TECHNOLOGY CO., LTD.", "X870 AORUS TACHYON ICE");
 pub const CHIP: &str = "IT8696E";
 
-static READER: Memo<Arc<IteSuperIoReader>> = Memo::new();
+static READER: Memo<Option<Arc<IteSuperIoReader>>> = Memo::new();
 
 /// The IT8696E reader for this board, detected once, or `None`.
 fn board_reader() -> Option<Arc<IteSuperIoReader>> {
-    if let Some(reader) = READER.get() {
-        return Some(reader);
+    if let Some(cached) = READER.get() {
+        return cached;
     }
     let mut candidate = IteSuperIoReader::new();
     if !candidate.detect() {
+        // Cache a clean negative result (driver open, bus not held) so absent
+        // chips are not re-probed on every tick.
+        if !candidate.last_error().contains("held") {
+            READER.set(None);
+        }
         return None;
     }
     let reader = Arc::new(candidate);
-    READER.set(reader.clone());
+    READER.set(Some(reader.clone()));
     Some(reader)
 }
 

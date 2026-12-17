@@ -254,13 +254,23 @@ impl Nct679xReader {
 
     // -- sensor registers ---------------------------------------------------
 
-    /// Select the bank, then the register, then read the data port.
-    fn read_locked(base: u16, address: u16) -> HwResult<u8> {
+    /// Select the bank when needed, then the register, then read the data port.
+    fn read_locked_banked(base: u16, address: u16, current_bank: &mut Option<u8>) -> HwResult<u8> {
         let io = hw();
-        io.outb(base + HWM_INDEX_OFFSET, BANK_SELECT_REGISTER)?;
-        io.outb(base + HWM_DATA_OFFSET, ((address >> 8) & 0xFF) as u8)?;
+        let bank = ((address >> 8) & 0xFF) as u8;
+        if *current_bank != Some(bank) {
+            io.outb(base + HWM_INDEX_OFFSET, BANK_SELECT_REGISTER)?;
+            io.outb(base + HWM_DATA_OFFSET, bank)?;
+            *current_bank = Some(bank);
+        }
         io.outb(base + HWM_INDEX_OFFSET, (address & 0xFF) as u8)?;
         io.inb(base + HWM_DATA_OFFSET)
+    }
+
+    /// Select the bank, then the register, then read the data port.
+    fn read_locked(base: u16, address: u16) -> HwResult<u8> {
+        let mut bank = None;
+        Self::read_locked_banked(base, address, &mut bank)
     }
 
     fn base(&self) -> Result<u16, Nct679xError> {
@@ -281,11 +291,33 @@ impl Nct679xReader {
         let base = self.base()?;
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let _bus = isa_mutex()?;
+        let mut current_bank = None;
         addresses
             .iter()
-            .map(|&address| Self::read_locked(base, address))
+            .map(|&address| Self::read_locked_banked(base, address, &mut current_bank))
             .collect::<HwResult<Vec<u8>>>()
             .map_err(Nct679xError::Io)
+    }
+
+    /// Read unique sensor bytes into a map under one mutex hold, skipping any
+    /// individual channel that fails.
+    pub fn read_byte_map(&self, addresses: &[u16]) -> Result<std::collections::BTreeMap<u16, u8>, Nct679xError> {
+        let base = self.base()?;
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _bus = isa_mutex()?;
+        let mut current_bank = None;
+        let mut values = std::collections::BTreeMap::new();
+        for &address in addresses {
+            if values.contains_key(&address) {
+                continue;
+            }
+            if let Ok(byte) = Self::read_locked_banked(base, address, &mut current_bank) {
+                values.insert(address, byte);
+            } else {
+                current_bank = None;
+            }
+        }
+        Ok(values)
     }
 }
 

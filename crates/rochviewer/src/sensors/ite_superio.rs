@@ -206,6 +206,10 @@ impl IteSuperIoReader {
     pub fn detect(&mut self) -> bool {
         self.chips = BTreeMap::new();
         self.set_last_error("");
+        if !hw().is_driver_open() {
+            self.set_last_error("Hardware driver is not open");
+            return false;
+        }
         let mut found: BTreeMap<&'static str, IteChip> = BTreeMap::new();
         {
             let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());

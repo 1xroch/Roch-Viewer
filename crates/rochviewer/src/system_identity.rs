@@ -379,18 +379,24 @@ pub fn find_display_path_for(
             {
                 return Some(vec![(bus, device, function)]);
             }
-            let header = (pci_config_dword(device, function, 0x0C, bus).unwrap_or(0) >> 16) & 0x7F;
-            if header != PCI_HEADER_BRIDGE {
-                continue;
-            }
-            let secondary = ((pci_config_dword(device, function, 0x18, bus).unwrap_or(0) >> 8)
-                & 0xFF) as u8;
-            if secondary != 0 && secondary != bus {
-                if let Some(found) = find_display_path_for(vendor_id, device_id, secondary, depth + 1) {
-                    let mut path = vec![(bus, device, function)];
-                    path.extend(found);
-                    return Some(path);
+            let header_dword = pci_config_dword(device, function, 0x0C, bus);
+            let header_byte = (header_dword.unwrap_or(0) >> 16) & 0xFF;
+            let header = header_byte & 0x7F;
+            if header == PCI_HEADER_BRIDGE {
+                let secondary = ((pci_config_dword(device, function, 0x18, bus).unwrap_or(0) >> 8)
+                    & 0xFF) as u8;
+                if secondary != 0 && secondary != bus {
+                    if let Some(found) = find_display_path_for(vendor_id, device_id, secondary, depth + 1) {
+                        let mut path = vec![(bus, device, function)];
+                        path.extend(found);
+                        return Some(path);
+                    }
                 }
+            }
+            // A present function 0 with the multifunction bit clear has no
+            // sibling functions 1..7 on standard PCI/PCIe topologies.
+            if function == 0 && header_dword.is_some() && (header_byte & 0x80) == 0 {
+                break;
             }
         }
     }

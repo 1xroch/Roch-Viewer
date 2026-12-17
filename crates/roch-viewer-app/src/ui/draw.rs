@@ -51,13 +51,8 @@ pub enum Edge {
     Center,
 }
 
-/// Draw `text` in the row `row`, against `x` on the given edge, centred
-/// vertically as a Tk label centres its text.
-pub fn text_in_row(painter: &Painter, row: Rect, x: f32, edge: Edge, text: &str, font: &FontId, color: Color32) -> Rect {
-    if text.is_empty() {
-        return Rect::from_min_size(pos2(x, row.top()), vec2(0.0, row.height()));
-    }
-    let galley = galley(painter, text, font, color);
+/// Paint an already-shaped galley in `row`, aligned to `x` on `edge`.
+pub fn galley_in_row(painter: &Painter, row: Rect, x: f32, edge: Edge, galley: Arc<Galley>, color: Color32) -> Rect {
     let size = galley.size();
     let left = match edge {
         Edge::Left => x,
@@ -70,6 +65,16 @@ pub fn text_in_row(painter: &Painter, row: Rect, x: f32, edge: Edge, text: &str,
     let pos = Pos2::new(left.round(), top);
     painter.galley(pos, galley, color);
     Rect::from_min_size(pos, size)
+}
+
+/// Draw `text` in the row `row`, against `x` on the given edge, centred
+/// vertically as a Tk label centres its text.
+pub fn text_in_row(painter: &Painter, row: Rect, x: f32, edge: Edge, text: &str, font: &FontId, color: Color32) -> Rect {
+    if text.is_empty() {
+        return Rect::from_min_size(pos2(x, row.top()), vec2(0.0, row.height()));
+    }
+    let galley = galley(painter, text, font, color);
+    galley_in_row(painter, row, x, edge, galley, color)
 }
 
 /// A bordered, rounded panel: the background every table column sits on.

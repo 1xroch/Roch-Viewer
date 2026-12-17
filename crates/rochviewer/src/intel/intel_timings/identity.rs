@@ -859,11 +859,38 @@ pub fn get_os_version() -> Option<String> {
 /// Release date of the installed display driver.
 ///
 /// The version alone does not say how old a driver is. Same WMI datetime
-/// shape as the BIOS release date, and rendered the same way.
+/// shape as the BIOS release date, and rendered the same way. Prefers the
+/// same discrete card [`gpu_field`] selects when an integrated GPU is listed
+/// ahead of it.
 pub fn get_gpu_driver_date() -> Option<String> {
-    real_display_adapters()
-        .iter()
-        .find_map(|adapter| wmi_date(adapter.text("DriverDate").as_deref()))
+    let adapters = real_display_adapters();
+    let ids: Vec<String> = adapters.iter().map(|adapter| adapter.str_or_empty("PNPDeviceID")).collect();
+    let find_vendor = |vendor: &str| {
+        adapters
+            .iter()
+            .filter(|adapter| adapter.str_or_empty("PNPDeviceID").to_ascii_uppercase().contains(vendor))
+            .find_map(|adapter| wmi_date(adapter.text("DriverDate").as_deref()))
+    };
+    if !crate::gpu::nvidia_gpu::read_gpu(false, Some(&ids)).is_empty()
+        && let Some(date) = find_vendor("VEN_10DE")
+    {
+        return Some(date);
+    }
+    if let Some(card) = radeon_card(&ids) {
+        let needle = format!("DEV_{:04X}", card.device_id);
+        if let Some(date) = adapters
+            .iter()
+            .filter(|adapter| {
+                let pnp = adapter.str_or_empty("PNPDeviceID").to_ascii_uppercase();
+                pnp.contains("VEN_1002") && pnp.contains(&needle)
+            })
+            .find_map(|adapter| wmi_date(adapter.text("DriverDate").as_deref()))
+            .or_else(|| find_vendor("VEN_1002"))
+        {
+            return Some(date);
+        }
+    }
+    adapters.iter().find_map(|adapter| wmi_date(adapter.text("DriverDate").as_deref()))
 }
 
 /// Every real display adapter.

@@ -85,7 +85,11 @@ pub const CHIP_IDS: &[(u16, &str)] = &[
 
 /// The name `CHIP_IDS` gives an ID, if any.
 pub fn chip_id_name(chip_id: u16) -> Option<&'static str> {
-    CHIP_IDS.iter().find(|(id, _)| *id == chip_id).map(|(_, name)| *name)
+    CHIP_IDS
+        .iter()
+        .find(|(id, _)| *id == chip_id)
+        .or_else(|| CHIP_IDS.iter().find(|(id, _)| (*id & 0xFFF0) == (chip_id & 0xFFF0)))
+        .map(|(_, name)| *name)
 }
 
 /// Chips whose sensors the page/index/data window below actually addresses.
@@ -302,9 +306,7 @@ impl SuperIoReader {
             if base == 0x0000 || base == 0xFFFF {
                 continue;
             }
-            let name = chip_id_name(chip_id)
-                .or_else(|| chip_id_name(chip_id & 0xFFF0))
-                .unwrap_or("unknown");
+            let name = chip_id_name(chip_id).unwrap_or("unknown");
             if !EC_WINDOW_CHIPS.contains(&name) {
                 // Keep the identity so the refusal can be diagnosed, but
                 // leave ec_base unset: read_word must not address a window
@@ -401,22 +403,58 @@ impl SuperIoReader {
         Ok(((bytes[0] as u16) << 8) | bytes[1] as u16)
     }
 
+    /// Read several big-endian 16-bit sensor values under one hold of the bus.
+    pub fn read_words(&self, addresses: &[u16]) -> Result<BTreeMap<u16, u16>, SuperIoError> {
+        let Some(base) = self.ec_base else {
+            return Err(SuperIoError::Unavailable("Super I/O has not been detected".into()));
+        };
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _bus = isa_mutex()?;
+        let mut values = BTreeMap::new();
+        for &address in addresses {
+            if values.contains_key(&address) {
+                continue;
+            }
+            if let (Ok(hi), Ok(lo)) = (
+                Self::read_ec_byte_locked(base, address),
+                Self::read_ec_byte_locked(base, address.wrapping_add(1)),
+            ) {
+                values.insert(address, ((hi as u16) << 8) | lo as u16);
+            }
+        }
+        Ok(values)
+    }
+
+    /// Read several single-byte sensor values under one hold of the bus.
+    pub fn read_byte_map(&self, addresses: &[u16]) -> Result<BTreeMap<u16, u8>, SuperIoError> {
+        let Some(base) = self.ec_base else {
+            return Err(SuperIoError::Unavailable("Super I/O has not been detected".into()));
+        };
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _bus = isa_mutex()?;
+        let mut values = BTreeMap::new();
+        for &address in addresses {
+            if values.contains_key(&address) {
+                continue;
+            }
+            if let Ok(byte) = Self::read_ec_byte_locked(base, address) {
+                values.insert(address, byte);
+            }
+        }
+        Ok(values)
+    }
+
     /// Return `{address: raw word}` for the voltage sensor block
     /// (`VOLTAGE_BLOCK_START`, `VOLTAGE_BLOCK_COUNT` are the usual arguments).
     pub fn read_voltage_block(&self, start: u16, count: usize) -> BTreeMap<u16, u16> {
-        let mut values = BTreeMap::new();
-        for index in 0..count {
-            let address = start.wrapping_add((index * 2) as u16);
-            if let Ok(word) = self.read_word(address) {
-                values.insert(address, word);
-            }
-        }
-        values
+        let addresses: Vec<u16> = (0..count).map(|index| start.wrapping_add((index * 2) as u16)).collect();
+        self.read_words(&addresses).unwrap_or_default()
     }
 }
 
-/// The detected reader, so repeat reads skip chip detection.
-static DETECTED: Memo<Arc<SuperIoReader>> = Memo::new();
+/// The detected reader, so repeat reads skip chip detection (including `None`
+/// when a clean probe found no supported chip).
+static DETECTED: Memo<Option<Arc<SuperIoReader>>> = Memo::new();
 
 /// Decode a raw sensor word into volts (`SENSOR_STEP_VOLTS` is the usual step).
 pub fn decode_sensor_volts(raw: u32, step: f64) -> f64 {
@@ -436,26 +474,36 @@ fn read_rails(sensors: &[(&'static str, (u16, f64))]) -> BTreeMap<&'static str, 
         return BTreeMap::new();
     }
     let reader = match DETECTED.get() {
-        Some(reader) => reader,
+        Some(Some(reader)) => reader,
+        Some(None) => return BTreeMap::new(),
         None => {
             let mut reader = SuperIoReader::new();
             match reader.detect() {
-                Ok(true) => {}
-                _ => return BTreeMap::new(),
+                Ok(true) => {
+                    // Detection unlocks and re-locks the configuration window; the
+                    // chip cannot move while the machine is running, so keep it.
+                    let reader = Arc::new(reader);
+                    DETECTED.set(Some(reader.clone()));
+                    reader
+                }
+                Ok(false) => {
+                    DETECTED.set(None);
+                    return BTreeMap::new();
+                }
+                Err(_) => return BTreeMap::new(),
             }
-            // Detection unlocks and re-locks the configuration window; the
-            // chip cannot move while the machine is running, so keep it.
-            let reader = Arc::new(reader);
-            DETECTED.set(reader.clone());
-            reader
         }
+    };
+    let addresses: Vec<u16> = sensors.iter().map(|&(_, (address, _))| address).collect();
+    let Ok(words) = reader.read_words(&addresses) else {
+        return BTreeMap::new();
     };
     let mut values = BTreeMap::new();
     for &(key, (address, step)) in sensors {
         let Some(rail) = rail_by_key(key) else {
             continue;
         };
-        let Ok(word) = reader.read_word(address) else {
+        let Some(&word) = words.get(&address) else {
             continue;
         };
         if let Ok(volts) = validate_voltage(rail, decode_sensor_volts(word as u32, step)) {

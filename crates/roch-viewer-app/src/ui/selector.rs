@@ -218,8 +218,6 @@ pub fn selector(ui: &mut Ui, id: Id, rect: Rect, palette: &Palette, display: &st
     // below the selector and past the window's foot. A borderless viewport
     // of its own does the same; it closes on a choice, on Escape, or when
     // it loses focus to a click anywhere else.
-    let text_width = choices.iter().map(|c| draw::text_width(painter, c, &font)).fold(0.0, f32::max);
-    let size = menu_size(text_width, choices.len());
     let ctx = ui.ctx().clone();
     let now = ctx.input(|i| i.time);
     let open_id = id.with("open");
@@ -230,75 +228,79 @@ pub fn selector(ui: &mut Ui, id: Id, rect: Rect, palette: &Palette, display: &st
         open = !open && now - closed_at > REOPEN_GUARD;
     }
     let mut chosen = None;
-    let (origin, screen) = ctx.input(|i| (i.viewport().inner_rect.map(|r| r.min), i.viewport().monitor_size));
-    // A window of its own needs a position it can choose, and Wayland gives it
-    // none: the menu would open wherever the compositor pleased. So everywhere but
-    // Windows it is drawn inside the window, as the fallback below does.
-    let origin = origin.filter(|_| cfg!(windows));
-    if open && let Some(origin) = origin {
-        let position = menu_position(origin, rect, size, screen.map_or(f32::INFINITY, |s| s.y));
-        let builder = egui::ViewportBuilder::default()
-            .with_title(MENU_TITLE)
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_taskbar(false)
-            .with_always_on_top()
-            .with_position(position)
-            .with_inner_size(size);
-        let menu_id = id.with("menu");
-        let palette = *palette;
-        #[cfg(windows)]
-        let owner_title = format!("{} {}", rochviewer::version::APP_NAME, rochviewer::version::VERSION);
-        let (picked, close) = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(menu_id), builder, |ui, _class| {
-            let full = ui.max_rect();
-            let picked = menu_items(ui, menu_id, Rect::from_min_size(full.min, size), &palette, &font, choices);
-            let (escape, focused) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.viewport().focused));
+    if open {
+        let text_width = choices.iter().map(|c| draw::text_width(painter, c, &font)).fold(0.0, f32::max);
+        let size = menu_size(text_width, choices.len());
+        let (origin, screen) = ctx.input(|i| (i.viewport().inner_rect.map(|r| r.min), i.viewport().monitor_size));
+        // A window of its own needs a position it can choose, and Wayland gives it
+        // none: the menu would open wherever the compositor pleased. So everywhere but
+        // Windows it is drawn inside the window, as the fallback below does.
+        let origin = origin.filter(|_| cfg!(windows));
+        if let Some(origin) = origin {
+            let position = menu_position(origin, rect, size, screen.map_or(f32::INFINITY, |s| s.y));
+            let builder = egui::ViewportBuilder::default()
+                .with_title(MENU_TITLE)
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_taskbar(false)
+                .with_always_on_top()
+                .with_position(position)
+                .with_inner_size(size);
+            let menu_id = id.with("menu");
+            let palette = *palette;
             #[cfg(windows)]
-            let squared = menu_id.with("squared");
-            #[cfg(windows)]
-            if !ui.data(|d| d.get_temp::<bool>(squared)).unwrap_or(false)
-                && let Some(hwnd) = super::popouts::own_window_titled(MENU_TITLE)
-            {
-                super::popouts::square_menu_window(hwnd);
-                // Owned by the main window, as a menu is: when it closes,
-                // Windows hands the focus back to the window it came from
-                // rather than to whatever was behind it.
-                if let Some(owner) = super::popouts::own_window_titled(&owner_title) {
-                    super::popouts::set_owner(hwnd, owner);
+            let owner_title = format!("{} {}", rochviewer::version::APP_NAME, rochviewer::version::VERSION);
+            let (picked, close) = ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(menu_id), builder, |ui, _class| {
+                let full = ui.max_rect();
+                let picked = menu_items(ui, menu_id, Rect::from_min_size(full.min, size), &palette, &font, choices);
+                let (escape, focused) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.viewport().focused));
+                #[cfg(windows)]
+                let squared = menu_id.with("squared");
+                #[cfg(windows)]
+                if !ui.data(|d| d.get_temp::<bool>(squared)).unwrap_or(false)
+                    && let Some(hwnd) = super::popouts::own_window_titled(MENU_TITLE)
+                {
+                    super::popouts::square_menu_window(hwnd);
+                    // Owned by the main window, as a menu is: when it closes,
+                    // Windows hands the focus back to the window it came from
+                    // rather than to whatever was behind it.
+                    if let Some(owner) = super::popouts::own_window_titled(&owner_title) {
+                        super::popouts::set_owner(hwnd, owner);
+                    }
+                    ui.data_mut(|d| d.insert_temp(squared, true));
                 }
-                ui.data_mut(|d| d.insert_temp(squared, true));
-            }
-            let seen = menu_id.with("focused-once");
-            let was_focused = ui.data(|d| d.get_temp::<bool>(seen)).unwrap_or(false);
-            if focused == Some(true) && !was_focused {
-                ui.data_mut(|d| d.insert_temp(seen, true));
-            }
-            (picked, escape || (was_focused && focused == Some(false)))
-        });
-        if picked.is_some() || close {
-            open = false;
-            ctx.data_mut(|d| {
-                d.insert_temp(closed_id, now);
-                d.remove::<bool>(menu_id.with("focused-once"));
-                d.remove::<bool>(menu_id.with("squared"));
+                let seen = menu_id.with("focused-once");
+                let was_focused = ui.data(|d| d.get_temp::<bool>(seen)).unwrap_or(false);
+                if focused == Some(true) && !was_focused {
+                    ui.data_mut(|d| d.insert_temp(seen, true));
+                }
+                (picked, escape || (was_focused && focused == Some(false)))
             });
-            ctx.request_repaint();
-        }
-        chosen = picked;
-    } else if open {
-        // No window position to place it by: fall back on a menu inside the
-        // window.
-        let mut close = false;
-        let area = egui::Area::new(id.with("menu-area")).order(egui::Order::Foreground).fixed_pos(pos2(rect.left() + 1.0, rect.top() - MENU_GAP - size.y)).show(&ctx, |ui| {
-            let (menu, _) = ui.allocate_exact_size(size, Sense::hover());
-            chosen = menu_items(ui, id.with("menu"), menu, palette, &font, choices);
-            close = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        });
-        // A click anywhere else closes it, as losing focus closes the window
-        // version. Not the click that opened it, though: that is this frame's.
-        let clicked_outside = area.response.clicked_elsewhere() && !response.clicked();
-        if chosen.is_some() || close || clicked_outside {
-            open = false;
+            if picked.is_some() || close {
+                open = false;
+                ctx.data_mut(|d| {
+                    d.insert_temp(closed_id, now);
+                    d.remove::<bool>(menu_id.with("focused-once"));
+                    d.remove::<bool>(menu_id.with("squared"));
+                });
+                ctx.request_repaint();
+            }
+            chosen = picked;
+        } else {
+            // No window position to place it by: fall back on a menu inside the
+            // window.
+            let mut close = false;
+            let area = egui::Area::new(id.with("menu-area")).order(egui::Order::Foreground).fixed_pos(pos2(rect.left() + 1.0, rect.top() - MENU_GAP - size.y)).show(&ctx, |ui| {
+                let (menu, _) = ui.allocate_exact_size(size, Sense::hover());
+                chosen = menu_items(ui, id.with("menu"), menu, palette, &font, choices);
+                close = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+            // A click anywhere else closes it, as losing focus closes the window
+            // version. Not the click that opened it, though: that is this frame's.
+            let clicked_outside = area.response.clicked_elsewhere() && !response.clicked();
+            if chosen.is_some() || close || clicked_outside {
+                open = false;
+            }
         }
     }
     ctx.data_mut(|d| d.insert_temp(open_id, open));

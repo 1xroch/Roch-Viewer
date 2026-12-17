@@ -17,6 +17,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use crate::amd::adl::{AdlMemory, format_sensor};
+use crate::memo::MemoMap;
 use crate::system_identity::PciLocation;
 
 const PCI_ROOT: &str = "/sys/bus/pci/devices";
@@ -183,45 +184,89 @@ fn labelled(hwmon: &Path, prefix: &str, label: &str) -> Option<String> {
     })
 }
 
+#[derive(Clone)]
+struct CachedHwmon {
+    device: PathBuf,
+    hwmon: PathBuf,
+    sclk: Option<PathBuf>,
+    mclk: Option<PathBuf>,
+    edge: Option<PathBuf>,
+    junction: Option<PathBuf>,
+    mem: Option<PathBuf>,
+    pwm1_max: i64,
+}
+
+static DEVICE_CACHE: MemoMap<Option<PciLocation>, Option<PathBuf>> = MemoMap::new();
+static HWMON_CACHE: MemoMap<Option<PciLocation>, Option<CachedHwmon>> = MemoMap::new();
+
+fn cached_device_path(location: Option<PciLocation>) -> Option<PathBuf> {
+    DEVICE_CACHE.get_or_init(location, || device_path(location))
+}
+
+fn cached_hwmon(location: Option<PciLocation>) -> Option<CachedHwmon> {
+    if let Some(entry) = HWMON_CACHE.get(&location) {
+        return entry;
+    }
+    let device = cached_device_path(location)?;
+    if !is_awake(&device) {
+        return None;
+    }
+    let hwmon = hwmon_directory(&device)?;
+    let resolve = |prefix: &str, label: &str| {
+        labelled(&hwmon, prefix, label).map(|channel| hwmon.join(format!("{channel}_input")))
+    };
+    let entry = CachedHwmon {
+        sclk: resolve("freq", "sclk"),
+        mclk: resolve("freq", "mclk"),
+        edge: resolve("temp", "edge"),
+        junction: resolve("temp", "junction"),
+        mem: resolve("temp", "mem"),
+        pwm1_max: read_number::<i64>(hwmon.join("pwm1_max")).filter(|max| *max > 0).unwrap_or(255),
+        device,
+        hwmon,
+    };
+    HWMON_CACHE.insert(location, Some(entry.clone()));
+    Some(entry)
+}
+
 /// `{label: display text}` in the labels [`crate::amd::adl::PMLOG_SENSORS`] uses,
 /// for one card, or empty when it is asleep or is not an amdgpu device.
 pub fn read_sensors(location: Option<PciLocation>) -> BTreeMap<&'static str, String> {
     let mut found = BTreeMap::new();
-    let Some(device) = device_path(location) else { return found };
-    if !is_awake(&device) {
+    let Some(paths) = cached_hwmon(location) else { return found };
+    if !is_awake(&paths.device) {
         return found;
     }
-    let Some(hwmon) = hwmon_directory(&device) else { return found };
+    let hwmon = &paths.hwmon;
 
-    let mut clock = |row: &'static str, label: &str| {
-        if let Some(channel) = labelled(&hwmon, "freq", label)
-            && let Some(hertz) = read_number::<i64>(hwmon.join(format!("{channel}_input")))
+    let mut clock = |row: &'static str, path: &Option<PathBuf>| {
+        if let Some(path) = path
+            && let Some(hertz) = read_number::<i64>(path)
         {
             found.insert(row, format_sensor((hertz / 1_000_000) as i32, "MHz", 1.0));
         }
     };
-    clock("GPU Clock", "sclk");
-    clock("GPU Memory Clock", "mclk");
+    clock("GPU Clock", &paths.sclk);
+    clock("GPU Memory Clock", &paths.mclk);
 
-    let mut temperature = |row: &'static str, label: &str| {
-        if let Some(channel) = labelled(&hwmon, "temp", label)
-            && let Some(millidegrees) = read_number::<i64>(hwmon.join(format!("{channel}_input")))
+    let mut temperature = |row: &'static str, path: &Option<PathBuf>| {
+        if let Some(path) = path
+            && let Some(millidegrees) = read_number::<i64>(path)
         {
             found.insert(row, format_sensor((millidegrees / 1000) as i32, "\u{00b0}C", 1.0));
         }
     };
-    temperature("GPU Temperature", "edge");
-    temperature("GPU Hot Spot", "junction");
-    temperature("GPU Memory Junction", "mem");
+    temperature("GPU Temperature", &paths.edge);
+    temperature("GPU Hot Spot", &paths.junction);
+    temperature("GPU Memory Junction", &paths.mem);
 
     if let Some(rpm) = read_number::<i32>(hwmon.join("fan1_input")) {
         found.insert("GPU Fan", format_sensor(rpm, "RPM", 1.0));
     }
     if let Some(duty) = read_number::<i64>(hwmon.join("pwm1")) {
-        let full = read_number::<i64>(hwmon.join("pwm1_max")).filter(|max| *max > 0).unwrap_or(255);
-        found.insert("GPU Fan PWM", format_sensor((duty * 100 / full) as i32, "%", 1.0));
+        found.insert("GPU Fan PWM", format_sensor((duty * 100 / paths.pwm1_max) as i32, "%", 1.0));
     }
-    if let Some(busy) = read_number::<i32>(device.join("gpu_busy_percent")) {
+    if let Some(busy) = read_number::<i32>(paths.device.join("gpu_busy_percent")) {
         found.insert("GPU Utilization", format_sensor(busy, "%", 1.0));
     }
     if let Some(millivolts) = read_number::<i32>(hwmon.join("in0_input")) {
@@ -236,17 +281,20 @@ pub fn read_sensors(location: Option<PciLocation>) -> BTreeMap<&'static str, Str
     found
 }
 
-/// [`read_sensors`] for the primary card, with the two rows that are not sensors:
-/// the board's power limit, and how much of its memory is in use.
-pub fn read_board_sensors() -> BTreeMap<&'static str, String> {
-    let mut found = read_sensors(None);
+/// [`read_sensors`] for the card at `location` (or the primary card), with the
+/// two rows that are not sensors: the board's power limit, and how much of its
+/// memory is in use.
+pub fn read_board_sensors(location: Option<PciLocation>) -> BTreeMap<&'static str, String> {
+    let mut found = read_sensors(location);
     if found.is_empty() {
         return found;
     }
-    if let Some(watts) = board_power_limit() {
+    if let Some(watts) = board_power_limit(location) {
         found.insert("GPU Board Power Limit", format!("{watts} W"));
     }
-    if let Some(bytes) = device_path(None).and_then(|device| read_number::<u64>(device.join("mem_info_vram_used"))) {
+    if let Some(bytes) =
+        cached_device_path(location).and_then(|device| read_number::<u64>(device.join("mem_info_vram_used")))
+    {
         found.insert("GPU Memory Used", format!("{} MB", bytes / (1024 * 1024)));
     }
     found
@@ -255,7 +303,7 @@ pub fn read_board_sensors() -> BTreeMap<&'static str, String> {
 /// The driver's answer about the card's memory, or empty.
 pub fn read_memory(location: Option<PciLocation>) -> AdlMemory {
     let mut found = AdlMemory::default();
-    let Some(device) = device_path(location) else { return found };
+    let Some(device) = cached_device_path(location) else { return found };
     if !is_awake(&device) {
         return found;
     }
@@ -266,12 +314,12 @@ pub fn read_memory(location: Option<PciLocation>) -> AdlMemory {
 }
 
 /// The card's board power ceiling in watts, or `None`.
-pub fn board_power_limit() -> Option<i32> {
-    let device = device_path(None)?;
-    if !is_awake(&device) {
+pub fn board_power_limit(location: Option<PciLocation>) -> Option<i32> {
+    let paths = cached_hwmon(location)?;
+    if !is_awake(&paths.device) {
         return None;
     }
-    let microwatts: i64 = read_number(hwmon_directory(&device)?.join("power1_cap"))?;
+    let microwatts: i64 = read_number(paths.hwmon.join("power1_cap"))?;
     (microwatts > 0).then_some((microwatts / 1_000_000) as i32)
 }
 

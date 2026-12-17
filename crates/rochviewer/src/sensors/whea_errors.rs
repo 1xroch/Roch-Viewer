@@ -219,9 +219,11 @@ fn boot_time_from(raw: &str, mktime: impl Fn([i64; 6]) -> Option<f64>) -> Option
 }
 
 /// Seconds since the epoch when this Windows session started, or `None`.
+/// Uses `wmi_util::static_class` so WMI is queried once per process rather than
+/// on every 5-second WHEA refresh.
 #[cfg(windows)]
 fn boot_time() -> Option<f64> {
-    let systems = wmi_util::query("Win32_OperatingSystem").ok()?;
+    let systems = wmi_util::static_class("Win32_OperatingSystem");
     let system = systems.first()?;
     let raw = system.str_or_empty("LastBootUpTime");
     boot_time_from(&raw, local_mktime)

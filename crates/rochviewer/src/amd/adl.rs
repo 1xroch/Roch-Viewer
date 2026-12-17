@@ -190,34 +190,30 @@ fn load_adl() -> Option<AdlApi> {
     {
         use libloading::os::windows::{LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, Library};
 
-        static LOADED: std::sync::Mutex<Option<AdlApi>> = std::sync::Mutex::new(None);
-        let mut loaded = LOADED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(api) = *loaded {
-            return Some(api);
-        }
-
-        // SAFETY: loading the driver's library runs its initialisation, as
-        // loading it through ctypes did; the default search directories are
-        // the ones ctypes uses for a bare name.
-        let library = unsafe { Library::load_with_flags("atiadlxx.dll", LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.ok()?;
-        fn export<T: Copy>(library: &Library, name: &str) -> Option<T> {
-            // SAFETY: each export is named with its ADL SDK signature.
-            unsafe { library.get::<T>(name) }.ok().map(|found| *found)
-        }
-        let api = AdlApi {
-            main_control_create: export(&library, "ADL2_Main_Control_Create"),
-            main_control_destroy: export(&library, "ADL2_Main_Control_Destroy"),
-            number_of_adapters_get: export(&library, "ADL2_Adapter_NumberOfAdapters_Get"),
-            adapter_info_get: export(&library, "ADL2_Adapter_AdapterInfo_Get"),
-            memory_info_x4_get: export(&library, "ADL2_Adapter_MemoryInfoX4_Get"),
-            new_query_pmlog_data_get: export(&library, "ADL2_New_QueryPMLogData_Get"),
-        };
-        // Kept loaded for the life of the process, as ctypes keeps every
-        // library it loads; unloading the driver's library once a tick is
-        // not something the Python ever did.
-        std::mem::forget(library);
-        *loaded = Some(api);
-        Some(api)
+        static LOADED: std::sync::OnceLock<Option<AdlApi>> = std::sync::OnceLock::new();
+        *LOADED.get_or_init(|| {
+            // SAFETY: loading the driver's library runs its initialisation, as
+            // loading it through ctypes did; the default search directories are
+            // the ones ctypes uses for a bare name.
+            let library = unsafe { Library::load_with_flags("atiadlxx.dll", LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) }.ok()?;
+            fn export<T: Copy>(library: &Library, name: &str) -> Option<T> {
+                // SAFETY: each export is named with its ADL SDK signature.
+                unsafe { library.get::<T>(name) }.ok().map(|found| *found)
+            }
+            let api = AdlApi {
+                main_control_create: export(&library, "ADL2_Main_Control_Create"),
+                main_control_destroy: export(&library, "ADL2_Main_Control_Destroy"),
+                number_of_adapters_get: export(&library, "ADL2_Adapter_NumberOfAdapters_Get"),
+                adapter_info_get: export(&library, "ADL2_Adapter_AdapterInfo_Get"),
+                memory_info_x4_get: export(&library, "ADL2_Adapter_MemoryInfoX4_Get"),
+                new_query_pmlog_data_get: export(&library, "ADL2_New_QueryPMLogData_Get"),
+            };
+            // Kept loaded for the life of the process, as ctypes keeps every
+            // library it loads; unloading the driver's library once a tick is
+            // not something the Python ever did.
+            std::mem::forget(library);
+            Some(api)
+        })
     }
 }
 

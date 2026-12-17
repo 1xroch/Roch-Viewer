@@ -12,7 +12,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
+use crate::memo::Memo;
 use crate::memory::ddr_generation::{DdrGeneration, detect_ddr_generation};
 use crate::platform_profiles::Platform;
 use crate::row::TextFn;
@@ -51,13 +53,32 @@ fn dimm_temperature(channel: &str) -> Option<String> {
     crate::memory::ddr4_tsod::temperature_text(channel, None)
 }
 
+/// Short-TTL cache for per-tick SMBus snapshots (DIMM temperatures & PMIC rails).
+const SMBUS_SNAPSHOT_TTL: Duration = Duration::from_millis(400);
+static DIMM_TEMP_SNAPSHOT: Memo<(Instant, Arc<BTreeMap<&'static str, f64>>)> = Memo::new();
+static DRAM_RAIL_SNAPSHOT: Memo<(Instant, Arc<BTreeMap<&'static str, f64>>)> = Memo::new();
+
 /// Read one channel's SPD5 hub sensor, or `None` when there is no hub.
 fn ddr5_dimm_temperature(channel: &str) -> Option<f64> {
-    use crate::intel::intel_pch_smbus::{CONTROLLER_OFFSETS, SPD_HUB_ADDRESSES, new_reader};
-    let factory = || new_reader();
-    crate::memory::ddr5_pmic::read_dimm_temperatures(Some(&factory), Some(&CONTROLLER_OFFSETS), Some(&SPD_HUB_ADDRESSES))
-        .get(channel)
-        .copied()
+    if detect_ddr_generation() == DdrGeneration::Ddr4 {
+        return None;
+    }
+    let now = Instant::now();
+    let temps = match DIMM_TEMP_SNAPSHOT.get() {
+        Some((taken, temps)) if now.duration_since(taken) <= SMBUS_SNAPSHOT_TTL => temps,
+        _ => {
+            use crate::intel::intel_pch_smbus::{CONTROLLER_OFFSETS, SPD_HUB_ADDRESSES, new_reader};
+            let factory = || new_reader();
+            let temps = Arc::new(crate::memory::ddr5_pmic::read_dimm_temperatures(
+                Some(&factory),
+                Some(&CONTROLLER_OFFSETS),
+                Some(&SPD_HUB_ADDRESSES),
+            ));
+            DIMM_TEMP_SNAPSHOT.set((now, temps.clone()));
+            temps
+        }
+    };
+    temps.get(channel).copied()
 }
 
 /// Read one board sensor, importing those paths only when they are used.
@@ -107,12 +128,22 @@ fn dram_rail(key: &str) -> Option<String> {
     if detect_ddr_generation() == DdrGeneration::Ddr4 {
         return None;
     }
-    use crate::intel::intel_pch_smbus::{CONTROLLER_OFFSETS, PMIC_ADDRESSES, new_reader};
-    let factory = || new_reader();
-    let volts =
-        crate::memory::ddr5_pmic::read_dram_rails(Some(&factory), Some(&CONTROLLER_OFFSETS), Some(&PMIC_ADDRESSES))
-            .get(key)
-            .copied()?;
+    let now = Instant::now();
+    let rails = match DRAM_RAIL_SNAPSHOT.get() {
+        Some((taken, rails)) if now.duration_since(taken) <= SMBUS_SNAPSHOT_TTL => rails,
+        _ => {
+            use crate::intel::intel_pch_smbus::{CONTROLLER_OFFSETS, PMIC_ADDRESSES, new_reader};
+            let factory = || new_reader();
+            let rails = Arc::new(crate::memory::ddr5_pmic::read_dram_rails(
+                Some(&factory),
+                Some(&CONTROLLER_OFFSETS),
+                Some(&PMIC_ADDRESSES),
+            ));
+            DRAM_RAIL_SNAPSHOT.set((now, rails.clone()));
+            rails
+        }
+    };
+    let volts = rails.get(key).copied()?;
     Some(format!("{volts:.3} V"))
 }
 
@@ -173,15 +204,15 @@ static GRAPHICS_SENSOR_CACHE: Mutex<Option<BTreeMap<String, String>>> = Mutex::n
 
 fn graphics_sensors(refresh: bool) -> BTreeMap<String, String> {
     let mut cache = GRAPHICS_SENSOR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let empty = cache.as_ref().is_none_or(|readings| readings.is_empty());
-    if refresh || empty {
+    if refresh || cache.is_none() {
         let readings = crate::gpu::nvidia_gpu::read_gpu_sensors();
         let readings: BTreeMap<String, String> = readings.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         // The kernel has a Radeon's readings as readily as NVML has a GeForce's,
         // so where NVML has nothing to say, a card it does not drive can.
         #[cfg(target_os = "linux")]
         let readings = if readings.is_empty() {
-            crate::gpu::amdgpu::read_board_sensors().into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+            let location = super::identity::radeon_location();
+            crate::gpu::amdgpu::read_board_sensors(location).into_iter().map(|(k, v)| (k.to_string(), v)).collect()
         } else {
             readings
         };

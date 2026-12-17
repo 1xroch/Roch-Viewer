@@ -322,7 +322,8 @@ pub fn advanced_entries(backend: &Arc<Backend>, read: RowRead) -> Vec<Entry> {
                 } else {
                     Reading::Single(Some(read(row, None)))
                 })
-            });
+            })
+            .with_live(row.live || row.refresh.is_some());
             entries.push(entry.with_label(row.label()));
         }
     }
@@ -1043,7 +1044,8 @@ impl<T: PopoutWindow> Popout<T> {
                 window_tools::floating(self.builder.clone())
             } else {
                 let min = self.builder.min_inner_size;
-                window_tools::release_floating(self.builder.clone(), min)
+                let max = self.builder.max_inner_size;
+                window_tools::release_floating(self.builder.clone(), min, max)
             }
         };
         #[cfg(not(windows))]
@@ -1368,6 +1370,9 @@ impl Popouts {
             let changed = popout.lock().auto_open_changed.take();
             if let Some(value) = changed {
                 shared.settings.save("telemetry_auto_open", serde_json::Value::Bool(value));
+                if let Some(settings) = &self.settings {
+                    settings.lock().set_auto_open(value);
+                }
             }
         }
         if self.telemetry.as_ref().is_some_and(|p| !p.is_open()) {
@@ -1381,6 +1386,9 @@ impl Popouts {
             let requests = std::mem::take(&mut popout.lock().requests);
             if let Some(value) = requests.auto_open {
                 shared.settings.save("telemetry_auto_open", serde_json::Value::Bool(value));
+                if let Some(telemetry) = &self.telemetry {
+                    telemetry.lock().set_auto_open(value);
+                }
             }
             if requests.forget_positions {
                 // Nothing saved means nothing to put back: a window open now

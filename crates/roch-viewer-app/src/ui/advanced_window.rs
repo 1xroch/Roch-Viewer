@@ -145,6 +145,10 @@ pub struct Entry {
     /// matches either.
     pub label: String,
     pub paired: bool,
+    /// Whether the worker should keep re-reading this entry on every timer
+    /// tick once it has been read once. Static timings/training/IMC/RTL rows
+    /// cannot change without a reboot and need only be read once.
+    pub live: bool,
     pub read: EntryRead,
 }
 
@@ -157,7 +161,20 @@ impl Entry {
         read: impl Fn() -> Result<Reading, String> + Send + Sync + 'static,
     ) -> Self {
         let name = name.into();
-        Entry { tab: tab.into(), category: category.into(), label: name.clone(), name, paired, read: Arc::new(read) }
+        Entry {
+            tab: tab.into(),
+            category: category.into(),
+            label: name.clone(),
+            name,
+            paired,
+            live: true,
+            read: Arc::new(read),
+        }
+    }
+
+    pub fn with_live(mut self, live: bool) -> Self {
+        self.live = live;
+        self
     }
 
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
@@ -445,6 +462,12 @@ impl AdvancedWindow {
                 let rows = wanted.lock().map(|w| w.clone()).unwrap_or_default();
                 let mut changed = false;
                 for index in rows {
+                    if !entries[index].live {
+                        let already_read = values.lock().unwrap_or_else(|e| e.into_inner())[index].is_some();
+                        if already_read {
+                            continue;
+                        }
+                    }
                     let shown = shown_text(entries[index].reading());
                     let mut values = values.lock().unwrap_or_else(|e| e.into_inner());
                     if values[index].as_ref() != Some(&shown) {
@@ -649,17 +672,20 @@ fn draw_row(ui: &mut Ui, style: &PopoutStyle, palette: &Palette, width: f32, lin
     // of "Timer Stops at 2048th clocks" took the name's width between them
     // and cut "DQS Interval Timer RT" short.
     let font = &style.font;
-    let measured = ui.painter().layout_no_wrap(left.to_string(), font.clone(), palette.value).size().x;
-    let (a, b) = if paired {
-        (wrapped(ui, left, font, palette.value, PAIRED_VALUE_WRAP), Some(wrapped(ui, right, font, palette.value, PAIRED_VALUE_WRAP)))
+    let (a, b, height) = if paired {
+        let a = wrapped(ui, left, font, palette.value, PAIRED_VALUE_WRAP);
+        let b = wrapped(ui, right, font, palette.value, PAIRED_VALUE_WRAP);
+        let height = row_height().max(a.size().y.max(b.size().y).ceil());
+        (a, Some(b), height)
     } else {
-        (wrapped(ui, left, font, palette.value, VALUE_WRAP), None)
+        let a = wrapped(ui, left, font, palette.value, VALUE_WRAP);
+        let height = if a.rows.len() > 1 {
+            row_height().max(a.size().y.ceil())
+        } else {
+            value_height(Some(a.size().x)).max(a.size().y.ceil())
+        };
+        (a, None, height)
     };
-    // A single value is given one row or two by measuring it; a paired row
-    // keeps one row and grows to whatever its wrapped values need, as a Tk
-    // label grows past the height it was given.
-    let tallest = a.size().y.max(b.as_ref().map_or(0.0, |g| g.size().y));
-    let height = if paired { row_height().max(tallest.ceil()) } else { value_height(Some(measured)).max(tallest.ceil()) };
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return;

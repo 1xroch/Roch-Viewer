@@ -364,15 +364,34 @@ pub struct Direct {
     ecam: Vec<McfgAllocation>,
     system_ram: Vec<(u64, u64)>,
     configuration: Mutex<HashMap<PciFunction, Option<File>>>,
+    /// Cached writable config handles (only host bridge SMN writes pass policy).
+    configuration_write: Mutex<HashMap<PciFunction, File>>,
     /// Which port writes go out: see [`crate::hardware::port_policy`].
     port_writes: Mutex<PortWrites>,
     /// [`REGISTER_LOCK_PATH`], held while this exists.
     _exclusive: File,
     i2c: Mutex<HashMap<u32, File>>,
     i2c_transfer: Mutex<()>,
+    /// Cached `/sys/kernel/debug/ec/ec0/io` handle and one-shot `ec_sys` probe.
+    ec_probe: std::sync::Once,
+    ec_file: Mutex<Option<File>>,
     /// The CF8 selector a caller believes it wrote. Kept here so the real port,
     /// which the kernel is using, is never moved.
     cf8: Mutex<u32>,
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        if let Ok(mut pages) = self.pages.lock() {
+            for (_, addr) in pages.drain() {
+                // SAFETY: each entry came from a successful `PAGE_SIZE` mmap
+                // in `Direct::page` and is unmapped once on drop.
+                unsafe {
+                    libc::munmap(addr as *mut libc::c_void, PAGE_SIZE as usize);
+                }
+            }
+        }
+    }
 }
 
 impl Direct {
@@ -403,10 +422,13 @@ impl Direct {
             ecam,
             system_ram,
             configuration: Mutex::new(HashMap::new()),
+            configuration_write: Mutex::new(HashMap::new()),
             port_writes: Mutex::new(PortWrites::new(hosts, amd_fch)),
             _exclusive: exclusive,
             i2c: Mutex::new(HashMap::new()),
             i2c_transfer: Mutex::new(()),
+            ec_probe: std::sync::Once::new(),
+            ec_file: Mutex::new(None),
             cf8: Mutex::new(0),
         })
     }
@@ -440,17 +462,19 @@ impl Direct {
     /// decodes the access width, and a byte read of a dword register is not
     /// guaranteed to return the same bits.
     fn read_mmio(&self, address: u64, size: usize) -> HwResult<Vec<u8>> {
+        let Some(end) = address.checked_add(size as u64) else {
+            return Err(HwError(format!("Physical read range overflows at 0x{address:016X}+{size}")));
+        };
         if overlaps(&self.system_ram, address, size as u64) {
             return Err(HwError(format!("Refused a read of system memory at 0x{address:016X}")));
         }
         let mut out = Vec::with_capacity(size);
         let as_dwords = size.is_multiple_of(4) && address.is_multiple_of(4);
         let mut at = address;
-        let end = address + size as u64;
         while at < end {
             let page_start = at & !(PAGE_SIZE - 1);
             let within = (at - page_start) as usize;
-            let page_end = (page_start + PAGE_SIZE).min(end);
+            let page_end = page_start.saturating_add(PAGE_SIZE).min(end);
             let base = self.page(page_start)?;
             // SAFETY: `base` is a live one-page mapping that is never unmapped,
             // and `within` plus the count stays inside it. The loads are
@@ -476,7 +500,10 @@ impl Direct {
     /// One configuration dword. All ones for a function that is not there, or
     /// one asleep in D3cold, as a bus with nothing answering reads.
     fn read_configuration(&self, location: PciFunction, register: u32) -> HwResult<u32> {
-        if std::fs::read_to_string(location.sysfs("power_state")).is_ok_and(|state| state.trim() == "D3cold") {
+        let is_host_bridge = location == PciFunction { segment: 0, bus: 0, device: 0, function: 0 };
+        if !is_host_bridge
+            && std::fs::read_to_string(location.sysfs("power_state")).is_ok_and(|state| state.trim() == "D3cold")
+        {
             return Ok(u32::MAX);
         }
         let mut files = self.configuration.lock().unwrap_or_else(|e| e.into_inner());
@@ -499,10 +526,17 @@ impl Direct {
         if !pci_write_is_allowed(location, register) {
             return Err(HwError(format!("Refused a configuration write to {location:?} register 0x{register:02X}")));
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(location.sysfs("config"))
-            .map_err(|error| HwError(format!("Could not open the host bridge's configuration: {error}")))?;
+        let mut files = self.configuration_write.lock().unwrap_or_else(|e| e.into_inner());
+        let file = match files.entry(location) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let opened = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(location.sysfs("config"))
+                    .map_err(|error| HwError(format!("Could not open the host bridge's configuration: {error}")))?;
+                entry.insert(opened)
+            }
+        };
         file.write_all_at(&value.to_le_bytes(), register as u64)
             .map_err(|error| HwError(format!("Could not write the SMN selector: {error}")))
     }
@@ -713,11 +747,21 @@ impl Hardware for Direct {
     }
 
     fn kernel_ec_byte(&self, register: u8) -> HwResult<u8> {
-        if !std::path::Path::new(EC_IO_PATH).exists() && super::is_root() {
-            // Lasts until the next boot and is read-only unless asked otherwise.
-            super::modprobe("ec_sys");
-        }
-        let file = File::open(EC_IO_PATH).map_err(|error| HwError(format!("Could not open {EC_IO_PATH}: {error}")))?;
+        self.ec_probe.call_once(|| {
+            if !std::path::Path::new(EC_IO_PATH).exists() && super::is_root() {
+                // Lasts until the next boot and is read-only unless asked otherwise.
+                super::modprobe("ec_sys");
+            }
+        });
+        let mut slot = self.ec_file.lock().unwrap_or_else(|e| e.into_inner());
+        let file = match slot.as_ref() {
+            Some(file) => file,
+            None => {
+                let opened = File::open(EC_IO_PATH)
+                    .map_err(|error| HwError(format!("Could not open {EC_IO_PATH}: {error}")))?;
+                slot.insert(opened)
+            }
+        };
         let mut byte = [0u8];
         match file.read_at(&mut byte, register as u64) {
             Ok(1) => Ok(byte[0]),

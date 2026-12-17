@@ -28,14 +28,22 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::hardware::HwResult;
 use crate::intel::intel_timings::get_motherboard_display;
 use crate::memo::Memo;
 use crate::numfmt::round_int;
-use crate::sensors::ite_superio::IteSuperIoReader;
+use crate::sensors::ite_superio::{IteSuperIoReader, TEMPERATURE_MAX_C, TEMPERATURE_MIN_C};
 use crate::sensors::nct679x::{self, Nct679xReader};
 use crate::sensors::superio_lpc::{SuperIoReader, decode_sensor_volts};
+
+/// How long one batched Super I/O read serves all the rows of a single tick.
+const SNAPSHOT_TTL: Duration = Duration::from_millis(400);
+
+static RAIL_SNAPSHOT: Memo<(Instant, Arc<BTreeMap<&'static str, f64>>)> = Memo::new();
+static TEMPERATURE_SNAPSHOT: Memo<(Instant, Arc<BTreeMap<&'static str, f64>>)> = Memo::new();
+static FAN_SNAPSHOT: Memo<(Instant, Arc<BTreeMap<&'static str, i64>>)> = Memo::new();
 
 // Sensor LSB, repeated from superio_lpc rather than imported: that module pulls
 // in lowlevel_io, and reading a board rail must not drag the driver in with it.
@@ -362,8 +370,15 @@ pub fn read_board_fans() -> BTreeMap<&'static str, i64> {
     let BoardSensorProfile::Nct668x { reader, fans, .. } = &*profile else {
         return values;
     };
+    if fans.is_empty() {
+        return values;
+    }
+    let addresses: Vec<u16> = fans.iter().map(|&(_, address)| address).collect();
+    let Ok(words) = reader.read_words(&addresses) else {
+        return values;
+    };
     for &(key, address) in fans.iter() {
-        let Ok(word) = reader.read_word(address) else {
+        let Some(&word) = words.get(&address) else {
             continue;
         };
         let rpm = (word as i64) & 0xFFFF;
@@ -378,7 +393,16 @@ pub fn read_board_fans() -> BTreeMap<&'static str, i64> {
 /// Format one fan for a row, or `None`. No thousands separator: the
 /// telemetry statistics read the first plain number in the text.
 pub fn fan_text(key: &str) -> Option<String> {
-    read_board_fans().get(key).map(|rpm| format!("{rpm} RPM"))
+    let now = Instant::now();
+    let fans = match FAN_SNAPSHOT.get() {
+        Some((taken, fans)) if now.duration_since(taken) <= SNAPSHOT_TTL => fans,
+        _ => {
+            let fans = Arc::new(read_board_fans());
+            FAN_SNAPSHOT.set((now, fans.clone()));
+            fans
+        }
+    };
+    fans.get(key).map(|rpm| format!("{rpm} RPM"))
 }
 
 // --- Board fan duty.
@@ -422,11 +446,18 @@ pub fn read_board_fan_duties() -> BTreeMap<&'static str, i64> {
     let BoardSensorProfile::Nct668x { reader, fan_duties, .. } = &*profile else {
         return values;
     };
+    if fan_duties.is_empty() {
+        return values;
+    }
+    let addresses: Vec<u16> = fan_duties.iter().map(|&(_, address)| address).collect();
+    let Ok(bytes) = reader.read_byte_map(&addresses) else {
+        return values;
+    };
     for &(key, address) in fan_duties.iter() {
-        let Ok(bytes) = reader.read_bytes(address, 1) else {
+        let Some(&byte) = bytes.get(&address) else {
             continue;
         };
-        values.insert(key, decode_fan_duty(bytes[0] as u32));
+        values.insert(key, decode_fan_duty(byte as u32));
     }
     values
 }
@@ -769,13 +800,42 @@ impl BoardSensorProfile {
     pub fn read_temperatures(&self) -> BTreeMap<&'static str, f64> {
         match self {
             BoardSensorProfile::Nct668x { reader, temperatures, .. } => {
-                read_temperatures(temperatures, |address| nct668x_temperature(reader, address))
+                if temperatures.is_empty() {
+                    return BTreeMap::new();
+                }
+                let addresses: Vec<u16> = temperatures.iter().map(|&(_, address)| address).collect();
+                let Ok(words) = reader.read_words(&addresses) else {
+                    return BTreeMap::new();
+                };
+                read_temperatures(temperatures, |address| {
+                    words.get(&address).map(|&word| decode_temperature(word as u32))
+                })
             }
             BoardSensorProfile::Nct679x { reader, temperatures, .. } => {
-                read_temperatures(temperatures, |address| nct679x_temperature(reader, address))
+                if temperatures.is_empty() {
+                    return BTreeMap::new();
+                }
+                let addresses: Vec<u16> = temperatures.iter().map(|&(_, address)| address).collect();
+                let Ok(bytes) = reader.read_byte_map(&addresses) else {
+                    return BTreeMap::new();
+                };
+                read_temperatures(temperatures, |address| {
+                    bytes.get(&address).map(|&raw| nct679x::decode_temperature(raw as u32) as f64)
+                })
             }
             BoardSensorProfile::Ite { reader, temperatures, .. } => {
-                read_temperatures(temperatures, |spec| ite_temperature(reader, spec))
+                let mut by_chip: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+                for &(_, (chip, register)) in temperatures.iter() {
+                    by_chip.entry(chip).or_default().push(register);
+                }
+                let raw_by_chip: BTreeMap<&str, BTreeMap<u8, Option<u8>>> = by_chip
+                    .into_iter()
+                    .map(|(chip, regs)| (chip, reader.read_registers(chip, &regs)))
+                    .collect();
+                read_temperatures(temperatures, |(chip, register)| {
+                    let raw = raw_by_chip.get(chip)?.get(&register).copied().flatten()? as i32;
+                    (TEMPERATURE_MIN_C..=TEMPERATURE_MAX_C).contains(&raw).then_some(raw as f64)
+                })
             }
         }
     }
@@ -784,13 +844,43 @@ impl BoardSensorProfile {
     pub fn read_rails(&self) -> BTreeMap<&'static str, f64> {
         match self {
             BoardSensorProfile::Nct668x { reader, rails, .. } => {
-                read_rails(rails, |spec| nct668x_rail(reader, spec))
+                if rails.is_empty() {
+                    return BTreeMap::new();
+                }
+                let addresses: Vec<u16> = rails.iter().map(|&(_, (address, _))| address).collect();
+                let Ok(words) = reader.read_words(&addresses) else {
+                    return BTreeMap::new();
+                };
+                read_rails(rails, |(address, step)| {
+                    words.get(&address).map(|&word| decode_sensor_volts(word as u32, step))
+                })
             }
             BoardSensorProfile::Nct679x { reader, rails, .. } => {
-                read_rails(rails, |spec| nct679x_rail(reader, spec))
+                if rails.is_empty() {
+                    return BTreeMap::new();
+                }
+                let addresses: Vec<u16> = rails.iter().map(|&(_, (address, _))| address).collect();
+                let Ok(bytes) = reader.read_byte_map(&addresses) else {
+                    return BTreeMap::new();
+                };
+                read_rails(rails, |(address, multiplier)| {
+                    bytes.get(&address).map(|&raw| nct679x::decode_volts(raw as u32, multiplier))
+                })
             }
             BoardSensorProfile::Ite { reader, rails, .. } => {
-                read_rails(rails, |spec| ite_rail(reader, spec))
+                let mut by_chip: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+                for &(_, (chip, register, _)) in rails.iter() {
+                    by_chip.entry(chip).or_default().push(register);
+                }
+                let raw_by_chip: BTreeMap<&str, BTreeMap<u8, Option<u8>>> = by_chip
+                    .into_iter()
+                    .map(|(chip, regs)| (chip, reader.read_registers(chip, &regs)))
+                    .collect();
+                read_rails(rails, |(chip, register, divider)| {
+                    let step = reader.voltage_step(chip).filter(|&s| s != 0.0)?;
+                    let raw = raw_by_chip.get(chip)?.get(&register).copied().flatten()?;
+                    Some(raw as f64 * step * divider)
+                })
             }
         }
     }
@@ -831,16 +921,6 @@ fn ite_profile() -> Option<BoardSensorProfile> {
     })
 }
 
-fn ite_temperature(reader: &IteSuperIoReader, spec: (&str, u8)) -> Option<f64> {
-    let (chip, register) = spec;
-    reader.read_temperature(chip, register)
-}
-
-fn ite_rail(reader: &IteSuperIoReader, spec: (&str, u8, f64)) -> Option<f64> {
-    let (chip, register, divider) = spec;
-    reader.read_voltage(chip, register, divider)
-}
-
 fn nct668x_temperature(reader: &SuperIoReader, address: u16) -> Option<f64> {
     reader.read_word(address).ok().map(|word| decode_temperature(word as u32))
 }
@@ -848,18 +928,6 @@ fn nct668x_temperature(reader: &SuperIoReader, address: u16) -> Option<f64> {
 fn nct668x_rail(reader: &SuperIoReader, spec: (u16, f64)) -> Option<f64> {
     let (address, step) = spec;
     reader.read_word(address).ok().map(|word| decode_sensor_volts(word as u32, step))
-}
-
-fn nct679x_temperature(reader: &Nct679xReader, address: u16) -> Option<f64> {
-    reader
-        .read_byte(address)
-        .ok()
-        .map(|raw| nct679x::decode_temperature(raw as u32) as f64)
-}
-
-fn nct679x_rail(reader: &Nct679xReader, spec: (u16, f64)) -> Option<f64> {
-    let (address, multiplier) = spec;
-    reader.read_byte(address).ok().map(|raw| nct679x::decode_volts(raw as u32, multiplier))
 }
 
 /// Tried in order. Each asks its own transport whether its chip is present, so
@@ -926,7 +994,16 @@ fn read_temperatures<S: Copy>(
 
 /// Format one board temperature for a table row, or `None` when unavailable.
 pub fn temperature_text(key: &str) -> Option<String> {
-    read_board_temperatures().get(key).map(|celsius| format!("{celsius:.1} °C"))
+    let now = Instant::now();
+    let temps = match TEMPERATURE_SNAPSHOT.get() {
+        Some((taken, temps)) if now.duration_since(taken) <= SNAPSHOT_TTL => temps,
+        _ => {
+            let temps = Arc::new(read_board_temperatures());
+            TEMPERATURE_SNAPSHOT.set((now, temps.clone()));
+            temps
+        }
+    };
+    temps.get(key).map(|celsius| format!("{celsius:.1} °C"))
 }
 
 /// Return the reading, or `None` when it cannot be that rail.
@@ -980,7 +1057,16 @@ fn read_rails<S: Copy>(
 
 /// Format one rail for a table row, or `None` when it is unavailable.
 pub fn rail_text(key: &str) -> Option<String> {
-    read_board_rails().get(key).map(|volts| format!("{volts:.3} V"))
+    let now = Instant::now();
+    let rails = match RAIL_SNAPSHOT.get() {
+        Some((taken, rails)) if now.duration_since(taken) <= SNAPSHOT_TTL => rails,
+        _ => {
+            let rails = Arc::new(read_board_rails());
+            RAIL_SNAPSHOT.set((now, rails.clone()));
+            rails
+        }
+    };
+    rails.get(key).map(|volts| format!("{volts:.3} V"))
 }
 
 #[cfg(test)]

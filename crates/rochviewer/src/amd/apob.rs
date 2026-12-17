@@ -389,6 +389,13 @@ fn memory_config_geometry(table: &[u8]) -> Result<MemoryConfigGeometry<'_>, Stri
 /// This function accepts table bytes only. It performs no physical access
 /// and deliberately does not choose between candidates.
 pub fn enumerate_granite_ridge_candidates(table: &[u8]) -> Result<ApobTableDiagnostic, String> {
+    enumerate_granite_ridge_candidates_with_hash(table, true)
+}
+
+fn enumerate_granite_ridge_candidates_with_hash(
+    table: &[u8],
+    include_hash: bool,
+) -> Result<ApobTableDiagnostic, String> {
     let geometry = memory_config_geometry(table)?;
     let data = geometry.data;
     let main_end = geometry.main + geometry.main_size;
@@ -413,7 +420,7 @@ pub fn enumerate_granite_ridge_candidates(table: &[u8]) -> Result<ApobTableDiagn
     Ok(ApobTableDiagnostic {
         table_size: geometry.table_size,
         header_size: geometry.header_size,
-        sha256: sha256_hex(data),
+        sha256: if include_hash { sha256_hex(data) } else { String::new() },
         config_offsets: geometry.config_offsets,
         first_offset: geometry.first,
         first_size: geometry.first_size,
@@ -655,7 +662,11 @@ pub fn find_ccdl_wr(table: &[u8], tccdl: Option<u32>, tccdl_wr2: Option<u32>) ->
 
 /// Locate one unambiguous trained-memory record in a bounded APOB table.
 pub fn parse_apob_table(table: &[u8]) -> Result<ParsedApobTraining, String> {
-    let diagnostic = enumerate_granite_ridge_candidates(table)?;
+    let diagnostic = enumerate_granite_ridge_candidates_with_hash(table, false)?;
+    parse_table_from_diagnostic(&diagnostic)
+}
+
+fn parse_table_from_diagnostic(diagnostic: &ApobTableDiagnostic) -> Result<ParsedApobTraining, String> {
     if diagnostic.candidates.len() == 1 {
         let candidate = &diagnostic.candidates[0];
         return Ok(ParsedApobTraining { record_offset: candidate.record_offset, values: candidate.values.clone() });
@@ -683,10 +694,10 @@ pub fn parse_apob_table(table: &[u8]) -> Result<ParsedApobTraining, String> {
 /// channel identifier, so lower=ChA and upper=ChB remains internal hardware-
 /// validation attribution. Other layouts remain unavailable.
 pub fn parse_apob_channel_records(table: &[u8]) -> Result<ParsedApobChannels, String> {
-    channel_records(enumerate_granite_ridge_candidates(table)?)
+    channel_records(&enumerate_granite_ridge_candidates_with_hash(table, false)?)
 }
 
-fn channel_records(diagnostic: ApobTableDiagnostic) -> Result<ParsedApobChannels, String> {
+fn channel_records(diagnostic: &ApobTableDiagnostic) -> Result<ParsedApobChannels, String> {
     let expected_offsets = [diagnostic.scan_start, diagnostic.scan_start + GRANITE_RIDGE_BLOCK_SIZE];
     let actual_offsets: Vec<usize> = diagnostic.candidates.iter().map(|candidate| candidate.record_offset).collect();
     if diagnostic.main_size != 0x90
@@ -697,11 +708,11 @@ fn channel_records(diagnostic: ApobTableDiagnostic) -> Result<ParsedApobChannels
         return Err("APOB channel geometry is not the validated two-record layout".into());
     }
 
-    let mut candidates = diagnostic.candidates.into_iter();
-    let (channel_a, channel_b) = (candidates.next().unwrap(), candidates.next().unwrap());
+    let channel_a = &diagnostic.candidates[0];
+    let channel_b = &diagnostic.candidates[1];
     Ok(ParsedApobChannels {
-        channel_a: ParsedApobTraining { record_offset: channel_a.record_offset, values: channel_a.values },
-        channel_b: ParsedApobTraining { record_offset: channel_b.record_offset, values: channel_b.values },
+        channel_a: ParsedApobTraining { record_offset: channel_a.record_offset, values: channel_a.values.clone() },
+        channel_b: ParsedApobTraining { record_offset: channel_b.record_offset, values: channel_b.values.clone() },
     })
 }
 
@@ -789,41 +800,59 @@ impl GraniteRidgeApobReader {
         }
     }
 
-    fn resolve_reader(&mut self) -> Result<&ReadDword, String> {
-        if self.read_dword.is_none() {
-            // The Python resolved InpOut here: a missing DLL raised its
-            // message, a loaded driver that is not open raised this one.
-            if let Some(error) = crate::hardware::driver_error() {
-                return Err(error);
-            }
-            if !hw().is_driver_open() {
-                return Err("InpOut driver is not open".into());
-            }
-            self.read_dword = Some(Box::new(|address| hw().get_phys_long(address)));
-        }
-        Ok(self.read_dword.as_ref().expect("resolved above"))
-    }
-
-    fn read_bytes(read_dword: &ReadDword, address: u64, size: usize) -> HwResult<Vec<u8>> {
+    fn read_bytes(
+        read_dword: Option<&ReadDword>,
+        address: u64,
+        size: usize,
+    ) -> HwResult<Vec<u8>> {
         if size > MAX_APOB_TABLE_SIZE {
             return Err(HwError::new("physical read size is outside the APOB limit"));
         }
         let start = address & !3;
         let end = (address + size as u64 + 3) & !3;
-        let mut data = Vec::with_capacity((end - start) as usize);
+        let total = (end - start) as usize;
+        let offset = (address - start) as usize;
+        if read_dword.is_none() {
+            // Bulk-read through `read_phys` in 64 KiB chunks so a 256 KiB APOB
+            // table takes ~4 driver calls instead of 65,536 individual dwords.
+            const CHUNK: usize = 64 * 1024;
+            let mut bulk = Vec::with_capacity(total);
+            let mut pos = start;
+            let mut ok = true;
+            while pos < end {
+                let want = ((end - pos) as usize).min(CHUNK);
+                match hw().read_phys(pos, want) {
+                    Ok(bytes) if bytes.len() == want => {
+                        bulk.extend_from_slice(&bytes);
+                        pos += want as u64;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return Ok(bulk[offset..offset + size].to_vec());
+            }
+        }
+        let mut data = Vec::with_capacity(total);
         let mut current = start;
         while current < end {
-            data.extend_from_slice(&read_dword(current)?.to_le_bytes());
+            let word = match read_dword {
+                Some(reader) => reader(current)?,
+                None => hw().get_phys_long(current)?,
+            };
+            data.extend_from_slice(&word.to_le_bytes());
             current += 4;
         }
-        let offset = (address - start) as usize;
         Ok(data[offset..offset + size].to_vec())
     }
 
     /// Read one candidate base: `Ok(None)` when no APOB signature is there.
     fn read_candidate(
         &self,
-        read_dword: &ReadDword,
+        read_dword: Option<&ReadDword>,
         address: u64,
         diagnostic: &mut Option<ApobTableDiagnostic>,
     ) -> Result<Option<ApobSuccess>, String> {
@@ -846,14 +875,23 @@ impl GraniteRidgeApobReader {
             // that attributes channels is Zen 5's.
             (parse_raphael_apob_table(&table)?, RAPHAEL_BLOCK_SIZE)
         } else {
-            *diagnostic = Some(enumerate_granite_ridge_candidates(&table)?);
-            let parsed = match parse_apob_channel_records(&table) {
+            let mut diag = enumerate_granite_ridge_candidates_with_hash(&table, false)?;
+            let parsed = match channel_records(&diag) {
                 Ok(found) => {
                     let channel_a = found.channel_a.clone();
                     channels = Some(found);
                     channel_a
                 }
-                Err(_) => parse_apob_table(&table)?,
+                Err(_) => match parse_table_from_diagnostic(&diag) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        if diag.candidates.len() > 1 {
+                            diag.sha256 = sha256_hex(&table[..diag.table_size]);
+                        }
+                        *diagnostic = Some(diag);
+                        return Err(error);
+                    }
+                },
             };
             (parsed, GRANITE_RIDGE_BLOCK_SIZE)
         };
@@ -875,16 +913,22 @@ impl GraniteRidgeApobReader {
         self.ambiguous_candidates.clear();
         let mut errors = Vec::new();
         let mut ambiguous = Vec::new();
-        if let Err(error) = self.resolve_reader() {
-            self.last_error = format!("APOB physical reader unavailable: {error}");
-            return None;
+        if self.read_dword.is_none() {
+            if let Some(error) = crate::hardware::driver_error() {
+                self.last_error = format!("APOB physical reader unavailable: {error}");
+                return None;
+            }
+            if !hw().is_driver_open() {
+                self.last_error = "APOB physical reader unavailable: InpOut driver is not open".into();
+                return None;
+            }
         }
-        let read_dword = self.read_dword.take().expect("resolved");
+        let read_dword = self.read_dword.take();
 
         let mut successes = Vec::new();
         for address in self.candidate_addresses.clone() {
             let mut diagnostic = None;
-            match self.read_candidate(&read_dword, address, &mut diagnostic) {
+            match self.read_candidate(read_dword.as_ref(), address, &mut diagnostic) {
                 Ok(Some(success)) => successes.push(success),
                 Ok(None) => {}
                 Err(error) => {
@@ -897,7 +941,7 @@ impl GraniteRidgeApobReader {
                 }
             }
         }
-        self.read_dword = Some(read_dword);
+        self.read_dword = read_dword;
         self.ambiguous_candidates = ambiguous;
         if successes.len() == 1 {
             let (address, table, parsed, raw_record, channels) = successes.pop().expect("one success");
@@ -1268,9 +1312,9 @@ pub(crate) mod tests {
         };
         let mut polluted = diagnostic.clone();
         polluted.candidates.push(extra);
-        assert!(channel_records(polluted).unwrap_err().contains("channel geometry"));
+        assert!(channel_records(&polluted).unwrap_err().contains("channel geometry"));
         // and unpolluted, the same diagnostic is accepted
-        assert!(channel_records(diagnostic).is_ok());
+        assert!(channel_records(&diagnostic).is_ok());
     }
 
     #[test]
