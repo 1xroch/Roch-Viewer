@@ -171,7 +171,9 @@ pub fn summary_system_memory_blocks(available: &BTreeSet<&str>) -> Vec<AboutBloc
     let reference = if available.contains("BCLK") { "BCLK" }
         else if available.contains("MRC Reference") { "MRC Reference" }
         else { "QCLK Reference" };
-    let ratio = if available.contains("MRC Multiplier") { "MRC Multiplier" } else { "QCLK Ratio" };
+    let ratio = if available.contains("MRC Multiplier") { "MRC Multiplier" }
+        else if available.contains("FSB:DRAM") { "FSB:DRAM" }
+        else { "QCLK Ratio" };
     let controller_clock = if available.contains("UCLK") { "UCLK" } else { "FCLK" };
     add(&mut blocks, &["Model", "BIOS"]);
     // Three compact columns keep the strip readable in the fixed-width window.
@@ -457,6 +459,7 @@ pub fn summary_system_memory_names() -> Vec<&'static str> {
         "CPU", "Cores / Threads", "Microcode",
         "Model", "BIOS", "AGESA",
         "BCLK", "QCLK Reference", "QCLK Ratio", "Uncore", "FCLK", "MCLK", "UCLK", "DRAM Ratio", "QCLK",
+        "FSB:DRAM",
         "MRC Reference", "MRC Multiplier",
         "DRAM Frequency",
         "UCLK:MCLK", "Gear Mode",

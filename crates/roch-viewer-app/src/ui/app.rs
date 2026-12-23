@@ -141,6 +141,12 @@ const Z270_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
     ("RTL", (815.0, 654.0)),
 ];
 
+/// X299: four channels share each value, so no page is long. Summary has room for its
+/// widest terminations: growing to fit them just after opening could leave the window
+/// white on the bench's Radeon driver.
+const X299_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] =
+    &[("Summary", (690.0, 660.0)), ("Timings", (750.0, 650.0)), ("IMC", (750.0, 650.0)), ("Voltages", (600.0, 650.0))];
+
 /// LGA1851, measured on the Z890 bench: the pages whose base size does not
 /// hold their content there.
 ///
@@ -207,6 +213,7 @@ pub const AM5_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
 pub fn tab_window_sizes(platform: Platform) -> Vec<(&'static str, (f32, f32))> {
     let overlay: &[(&str, (f32, f32))] = match platform {
         Platform::Z270Ddr4 => Z270_TAB_WINDOW_SIZES,
+        Platform::X299Ddr4 => X299_TAB_WINDOW_SIZES,
         Platform::Lga1700Ddr5 => LGA1700_DDR5_TAB_WINDOW_SIZES,
         Platform::Lga1851 => LGA1851_TAB_WINDOW_SIZES,
         Platform::Am5 => AM5_TAB_WINDOW_SIZES,
@@ -607,6 +614,7 @@ impl TimingApp {
         }
         let saved = prefs.to_json();
         let summary_layout = prefs.summary_layouts.get(backend.platform.id()).cloned();
+        selector::draw_menus_inside(backend.platform == Platform::X299Ddr4);
         // `ui/mod.rs` already opened the viewport at the opening tab's exact size, so mark it
         // sized when at default scale (avoiding a redundant Frame 1 Win32 resize).
         let already_sized = (prefs.ui_scale - 1.0).abs() < 0.001 && cfg!(windows);
@@ -814,6 +822,14 @@ impl TimingApp {
                     self.select_tab(ctx, index);
                 }
             }
+            Some(("module", slot)) => {
+                let choice = self.choices.names().into_iter().find(|name| self.choices.socket(Some(name)) == Some(slot));
+                if let Some(choice) = choice
+                    && let Some(channel) = self.choices.select(&choice)
+                {
+                    self.select_module(choice, channel);
+                }
+            }
             Some(("open", "Advanced")) => self.pending.push(Action::Advanced),
             Some(("open", "Telemetry")) => self.pending.push(Action::Telemetry),
             Some(("open", "Settings")) => self.pending.push(Action::Settings),
@@ -948,11 +964,23 @@ impl TimingApp {
     }
 
     /// Select one physical DIMM across every module-aware tab.
-    fn select_module(&mut self, channel: Option<Channel>) {
-        if self.selected != channel {
+    fn select_module(&mut self, choice: String, channel: Option<Channel>) {
+        let socket_of = |choice: Option<&str>| self.choices.socket(choice).filter(|_| self.by_socket()).map(str::to_string);
+        let socket = socket_of(Some(&choice));
+        let changed = self.selected != channel || socket_of(self.selected_choice.as_deref()) != socket;
+        self.selected_choice = Some(choice);
+        if changed {
+            if let Some(slot) = &socket {
+                self.spd.show_slot(slot);
+            }
             self.selected = channel;
-            self.reader.select_channel(channel);
+            self.reader.select_module(channel, socket);
         }
+    }
+
+    /// Whether a choice names its rows by slot: X299's have no A and B sides.
+    fn by_socket(&self) -> bool {
+        self.backend.platform == Platform::X299Ddr4
     }
 
     fn title_bar(&mut self, ui: &mut Ui, rect: Rect) {
@@ -1136,15 +1164,14 @@ impl TimingApp {
         if let Some(index) = selector::selector(ui, Id::unique(("module-selector", tab)), chrome.selector(), &self.palette, &display, &names)
             && let Some(channel) = self.choices.select(&names[index])
         {
-            self.selected_choice = Some(names[index].clone());
-            self.select_module(channel);
+            self.select_module(names[index].clone(), channel);
         }
     }
 
     fn tab_body(&mut self, ui: &mut Ui, chrome: &Chrome) {
         let tab = self.current_tab().to_string();
         let z270 = self.backend.platform == Platform::Z270Ddr4;
-        let extra_selector = z270 && matches!(tab.as_str(), "IMC" | "RTL" | "Voltages");
+        let extra_selector = z270 && matches!(tab.as_str(), "IMC" | "RTL" | "Voltages") || self.by_socket() && tab == "IMC";
         let mut area = chrome.content(&tab);
         if extra_selector { area.max.y = chrome.selector().top() - 4.0 }
         if tab == "SPD" {
@@ -1158,7 +1185,7 @@ impl TimingApp {
             values: &values,
             palette: &self.palette,
             selected: self.selected,
-            socket: if z270 { self.choices.socket(self.selected_choice.as_deref()) } else { None },
+            socket: if z270 || self.by_socket() { self.choices.socket(self.selected_choice.as_deref()) } else { None },
             channel_labels: &self.channel_labels,
         };
         if tab == "Summary" {

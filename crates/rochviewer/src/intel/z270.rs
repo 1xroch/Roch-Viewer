@@ -572,7 +572,7 @@ fn cpu_timebase_rows(denominator: u32, numerator: u32, crystal_hz: u32) -> Vec<R
 }
 
 #[cfg(target_arch = "x86_64")]
-fn cpu_identification_rows() -> Vec<Row> {
+pub(crate) fn cpu_identification_rows(crystal_hz: Option<u32>) -> Vec<Row> {
     use std::arch::x86_64::{__cpuid, __cpuid_count};
 
     let limit = __cpuid(0).eax;
@@ -583,7 +583,9 @@ fn cpu_identification_rows() -> Vec<Row> {
     }
     if limit >= 0x15 {
         let leaf = __cpuid(0x15);
-        rows.extend(cpu_timebase_rows(leaf.eax, leaf.ebx, leaf.ecx));
+        if let Some(crystal_hz) = Some(leaf.ecx).filter(|&hz| hz != 0).or(crystal_hz) {
+            rows.extend(cpu_timebase_rows(leaf.eax, leaf.ebx, crystal_hz));
+        }
     }
     if limit >= 4 {
         for index in 0..8 {
@@ -600,7 +602,7 @@ fn cpu_identification_rows() -> Vec<Row> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn cpu_identification_rows() -> Vec<Row> {
+pub(crate) fn cpu_identification_rows(_crystal_hz: Option<u32>) -> Vec<Row> {
     Vec::new()
 }
 
@@ -784,6 +786,11 @@ fn pch_temperature(base: u64, read: impl Fn(u64, usize) -> Option<u64>) -> Optio
     }
     let reading = read(base, 2)?;
     (1..=354).contains(&reading).then(|| reading as f64 / 2.0 - 50.0)
+}
+
+/// The 200-series PCH thermometer, which X299 boards carry as well.
+pub(crate) fn pch_temperature_text(read_config: impl Fn(u32) -> Option<u32>) -> Option<String> {
+    pch_temperature(pch_thermal_base(read_config)?, read_physical_memory_int).map(|value| format!("{value:.1} °C"))
 }
 
 fn pch_thermal_policy_rows(
@@ -6838,7 +6845,7 @@ fn configured_ddr_rate() -> Option<u32> {
     u32::try_from(rate).ok()
 }
 
-fn configured_dram_voltage() -> Option<String> {
+pub(crate) fn configured_dram_voltage() -> Option<String> {
     let mut millivolts: Vec<_> = read_modules(false).iter()
         .filter(|module| module.capacity_gb > 0)
         .filter_map(|module| module.voltages.configured_mv)
@@ -7740,7 +7747,7 @@ fn graphics_summary<'a>(names: impl Iterator<Item = &'a str>, integrated: Option
     }).collect::<Vec<_>>().join(" / "))
 }
 
-fn graphics_rows(adapters: Vec<NvidiaAdapter>) -> Vec<Row> {
+pub(crate) fn graphics_rows(adapters: Vec<NvidiaAdapter>) -> Vec<Row> {
     if adapters.is_empty() {
         return identity::GPU_ROWS.iter()
             .map(|&(name, field)| {
@@ -8117,7 +8124,7 @@ pub(crate) fn build_timings() -> Vec<Row> {
         if let Some(policy) = smbus_policy_rows(|offset| pci_config_dword(SMBUS_DEVICE, 4, offset, SMBUS_BUS)) {
             rows.extend(policy);
         }
-        rows.extend(cpu_identification_rows());
+        rows.extend(cpu_identification_rows(Some(CRYSTAL_HZ)));
         rows.extend(firmware_handoff_rows(base));
         rows.extend(integrated_graphics_rows(base, pci_config_dword(0, 0, DEVICE_ENABLE, 0), integrated_graphics));
         if let Some(map_rows) = memory_map_rows(host_config) {

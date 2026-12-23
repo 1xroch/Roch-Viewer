@@ -14,6 +14,7 @@ use regex::Regex;
 use super::ddr5_spd::SpdIdentity;
 use super::dram_ic::identify_dram_ic;
 use crate::memo::Memo;
+use crate::platform_profiles::{Platform, active_platform};
 use crate::system_identity::{SPACE_CLASS, trim_spaces};
 use crate::wmi_util::{self, WmiObject, WmiValue};
 
@@ -597,7 +598,18 @@ pub fn apply_spd_ic(modules: &[DimmModule], identities: &[SpdIdentity]) -> Vec<D
 /// [`read_modules`], with each module's IC label read from its SPD where the
 /// SPD answers.
 pub fn read_modules_with_spd_ic(refresh: bool) -> Vec<DimmModule> {
-    let modules = read_modules(refresh);
+    let mut modules = read_modules(refresh);
+    if active_platform() == Platform::X299Ddr4 {
+        // Firmware here can leave every module's identity blank. The serial is
+        // then all that tells one stick from the next.
+        let serials = crate::intel::x299::module_serials();
+        for module in modules.iter_mut().filter(|module| module.serial_number.is_empty()) {
+            if let Some(serial) = module.slot.as_ref().and_then(|slot| serials.get(slot)) {
+                module.serial_number.clone_from(serial);
+            }
+        }
+        return modules;
+    }
     let identities = super::ddr5_spd::read_identity(None, false, None);
     apply_spd_ic(&modules, &identities)
 }

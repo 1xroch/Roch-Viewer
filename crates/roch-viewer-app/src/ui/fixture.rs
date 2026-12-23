@@ -27,7 +27,8 @@ pub const FIXTURE_VAR: &str = "ROCHVIEWER_FIXTURE";
 
 /// A remote control for a debug build, where nothing can click: a list of steps
 /// taken a second and a half apart, separated by semicolons. `tab:Timings` selects
-/// a tab, and `open:Advanced`, `open:Telemetry` or `open:Settings` opens a window.
+/// a tab, `module:B1` a memory stick, and `open:Advanced`, `open:Telemetry` or
+/// `open:Settings` opens a window.
 pub const DEMO_VAR: &str = "ROCHVIEWER_DEMO";
 
 /// The steps in `ROCHVIEWER_DEMO`, first to last. Release builds never look.
@@ -59,7 +60,7 @@ pub fn backend_from_env() -> Option<Backend> {
 }
 
 pub fn platform_from_id(id: &str) -> Platform {
-    [Platform::Z270Ddr4, Platform::Lga1700Ddr4, Platform::Lga1700Ddr5, Platform::Lga1851, Platform::Am5]
+    [Platform::Z270Ddr4, Platform::X299Ddr4, Platform::Lga1700Ddr4, Platform::Lga1700Ddr5, Platform::Lga1851, Platform::Am5]
         .into_iter()
         .find(|p| p.id() == id)
         .unwrap_or(Platform::Unsupported)

@@ -179,6 +179,10 @@ rather than by convention:
   pinned to a fixed destination no caller can redirect:
   - **Selectors**, which choose what the next read returns — the PMIC's ADC
     channel and the SPD hub's page — each restored afterwards.
+  - **The X299 module bus.** Those processors' SPD bus is commanded through a register
+    in their own configuration space. A read is started there, or a DDR4 module's page
+    is selected; the firmware's temperature polling on the same register is stopped
+    for the read and resumed after it.
   - **The AMD SMU mailbox.** On AMD, telemetry is not memory-mapped: the SMU
     is asked for it, and asking means writing a message ID and its arguments
     to the SMN data window. Four command IDs are permitted, listed in one

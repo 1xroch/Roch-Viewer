@@ -1930,7 +1930,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "roch-viewer-app"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "eframe",
  "libc",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "rochviewer"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "libc",
  "libloading 0.9.0",
@@ -3149,7 +3149,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "1.2.0"
+version = "1.2.1"
 
 [[package]]
 name = "zerocopy"

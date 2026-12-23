@@ -392,6 +392,78 @@ pub(crate) fn z270_live_rows(include_generic_graphics: bool) -> Vec<Row> {
     rows
 }
 
+/// Live rows for X299: the performance-counter clocks, the board monitor, the
+/// card and the error count, with a Voltages copy of each rail.
+pub(crate) fn x299_live_rows() -> Vec<Row> {
+    use crate::sensors::board_sensors::{BoardSensorProfile, INTEL_RAILS, INTEL_TEMPERATURES, board_sensor_profile};
+    use crate::sensors::nct679x::{NCT6793D_FANS, nct6793d_duty, nct6793d_rpm};
+
+    let mut rows = Vec::new();
+    for sensor in core_clock_sensor_rows().into_iter().chain(graphics_sensor_rows()).chain(error_sensor_rows()) {
+        rows.push(
+            Row::new(sensor.name, sensor.category, SENSOR_TAB, sensor.column).with_lazy(move || (sensor.getter)()).live(),
+        );
+        if sensor.name == CORE_EFFECTIVE_CLOCK_ROW {
+            rows.extend(per_core_clock_rows(sensor.category, sensor.column).iter().map(super::build::convert));
+        }
+    }
+    let Some(profile) = board_sensor_profile() else { return rows };
+    for key in profile.temperature_keys() {
+        let Some(&(_, (label, ..))) = INTEL_TEMPERATURES.iter().find(|(name, _)| *name == key) else { continue };
+        rows.push(
+            Row::new(label, "Thermal & Power", SENSOR_TAB, "Right")
+                .with_lazy(move || board_temperature(key))
+                .with_extra("hide_when_blank", Extra::Bool(true))
+                .live(),
+        );
+    }
+    for key in profile.rail_keys() {
+        let Some(&(_, (label, ..))) = INTEL_RAILS.iter().find(|(name, _)| *name == key) else { continue };
+        rows.push(
+            Row::new(label, "Voltages", SENSOR_TAB, "Left")
+                .with_lazy(move || board_rail(key))
+                .with_extra("hide_when_blank", Extra::Bool(true))
+                .live(),
+        );
+        // The Summary carries the rails a memory tuner sets.
+        let on_summary = matches!(key, "vccin" | "vdimm" | "cpu_uncore");
+        rows.push(
+            Row::new(format!("{label} snapshot"), "CPU and motherboard", "Voltages", "Left")
+                .with_display_name(label)
+                .with_lazy(move || board_rail(key))
+                .with_extra("show_on_summary", Extra::Bool(on_summary)),
+        );
+    }
+    if let BoardSensorProfile::Nct679x { reader, rails, .. } = &*profile
+        && !rails.is_empty()
+    {
+        for (channel, (input, duty)) in NCT6793D_FANS.into_iter().enumerate() {
+            let speed_reader = reader.clone();
+            let duty_reader = reader.clone();
+            let rpm = move |reader: &crate::sensors::nct679x::Nct679xReader| {
+                nct6793d_rpm(reader, 0x4c0 + channel as u16 * 2).filter(|&rpm| rpm > 0)
+            };
+            // A header with nothing turning on it is left out, with its duty.
+            rows.push(
+                Row::new(input, "Fans", SENSOR_TAB, "Right")
+                    .with_lazy(move || rpm(&speed_reader).map(|rpm| format!("{rpm} RPM")))
+                    .with_extra("hide_when_blank", Extra::Bool(true))
+                    .live(),
+            );
+            rows.push(
+                Row::new(duty, "Fans", SENSOR_TAB, "Right")
+                    .with_lazy(move || {
+                        rpm(&duty_reader)?;
+                        let raw = nct6793d_duty(&duty_reader, channel)?;
+                        Some(format!("{} %", crate::sensors::board_sensors::decode_fan_duty(u32::from(raw))))
+                    })
+                    .with_extra("hide_when_blank", Extra::Bool(true))
+                    .live(),
+            );
+        }
+    }
+    rows
+}
 pub(crate) const Z270_ADC_CATEGORY: &str = "Board ADC Inputs";
 
 fn z270_monitor_rows(

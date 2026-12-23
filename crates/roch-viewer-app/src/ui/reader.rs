@@ -49,7 +49,8 @@ enum Request {
     /// name any row): read them, and keep the live ones live.
     Show(Vec<usize>),
     /// Show one channel of dual rows, or both.
-    Select(Option<Channel>),
+    /// On a board with more channels than two, one module by its slot instead.
+    Select(Option<Channel>, Option<String>),
     /// Pause periodic live polling while the main window is minimized.
     SetPaused(bool),
     Stop,
@@ -221,8 +222,15 @@ impl Reader {
     }
 
     /// Narrow dual rows to one channel, or show both, and read them again.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn select_channel(&self, channel: Option<Channel>) {
-        let _ = self.sender.send(Request::Select(channel));
+        self.select_module(channel, None);
+    }
+
+    /// [`Reader::select_channel`], naming the module for a board whose rows
+    /// carry all its channels in one value.
+    pub fn select_module(&self, channel: Option<Channel>, socket: Option<String>) {
+        let _ = self.sender.send(Request::Select(channel, socket));
     }
 
     /// Pause or resume background live ticks (e.g. while minimized).
@@ -377,12 +385,14 @@ fn worker(backend: Arc<Backend>, first: Vec<usize>, values: Values, receiver: Re
                     repaint();
                 }
             }
-            Ok(Request::Select(selected)) => {
+            Ok(Request::Select(selected, socket)) => {
                 // Every label the window draws is read again, as the Python's
                 // selection walked all of its module-aware labels -- the
                 // single-value ones too, which picks up anything that has
                 // changed or had come back blank.
                 channel = selected;
+                // Per thread: this is the one that reads the main window's rows.
+                rochviewer::intel::x299::select_module(socket.as_deref());
                 if read_all(&mut shown.iter().copied(), channel) {
                     repaint();
                 }

@@ -114,7 +114,7 @@ rochviewer setup --undo    (as root) remove it
 The Windows build's rule, that there is no general write API, is enforced in the helper, so it holds however it is asked:
 
 - **`/dev/mem` is opened read-only**, so a physical write has nowhere to go. **RAM cannot be read:** the helper refuses the ranges the kernel calls System RAM, whatever the kernel's own settings would allow.
-- **PCI configuration space goes through sysfs**, not the CF8/CFC ports, which the kernel uses under a lock nothing else can take. A write can reach two registers on one device: the AMD SMN selector and data window.
+- **PCI configuration space goes through sysfs**, not the CF8/CFC ports, which the kernel uses under a lock nothing else can take. A write can reach two registers on one device: the AMD SMN selector and data window. That leaves out X299's memory-module bus, whose controller is commanded through configuration space, so on Linux X299 shows timings but no SPD, serials, RTT or VREF DQ.
 - **The legacy ports below 0x200 are refused** for reads (except the Super I/O and EC index pairs), and 0xCF8-0xCFF always are. **Port writes are restricted by policy** to the Super I/O index/bank selectors, the SMBus host controllers' allowlisted transfers, and nothing else; EC port writes (`0x62`/`0x66`) and arbitrary writes above `0x200` are refused. 0xCF9 restarts the machine.
 - **SMBus transfers go through the same allowlists** as on Windows: reads from the thermal sensors, PMICs and SPD hubs, and writes only to a PMIC's ADC selector and a hub's page selector.
 - **A card powered down to D3cold is left alone.** Reading it would wake it, and on some machines a card that fails to come back hangs everything that touches it.

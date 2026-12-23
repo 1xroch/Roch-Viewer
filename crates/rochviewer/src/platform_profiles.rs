@@ -14,6 +14,7 @@ use crate::wmi_util::{self, WmiValue};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Platform {
     Z270Ddr4,
+    X299Ddr4,
     Lga1700Ddr4,
     Lga1700Ddr5,
     Lga1851,
@@ -28,6 +29,7 @@ impl Platform {
     pub fn id(self) -> &'static str {
         match self {
             Platform::Z270Ddr4 => "z270-ddr4",
+            Platform::X299Ddr4 => "x299-ddr4",
             Platform::Lga1700Ddr4 => "lga1700-ddr4",
             Platform::Lga1700Ddr5 => "lga1700-ddr5",
             Platform::Lga1851 => "lga1851",
@@ -37,7 +39,7 @@ impl Platform {
     }
 
     pub fn is_intel(self) -> bool {
-        matches!(self, Platform::Z270Ddr4 | Platform::Lga1700Ddr4 | Platform::Lga1700Ddr5 | Platform::Lga1851)
+        matches!(self, Platform::Z270Ddr4 | Platform::X299Ddr4 | Platform::Lga1700Ddr4 | Platform::Lga1700Ddr5 | Platform::Lga1851)
     }
 
     pub fn is_ddr5(self) -> bool {
@@ -58,6 +60,13 @@ static LGA1851_MODEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(&format!(r"core(?:\(tm\))?[{SPACE_CLASS}]+ultra[{SPACE_CLASS}]+[579][{SPACE_CLASS}]+(\d{{3}})([a-z]*)\b")).unwrap());
 static Z270_DESKTOP_CORE_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r"\bcore(?:\(tm\))?[{SPACE_CLASS}]+i[357]-[67]\d{{3}}[ktp]?\b")).unwrap()
+});
+// Skylake-X and Cascade Lake-X. The i5-7640X and i7-7740X fit the same socket and
+// are Kaby Lake, with the desktop dual-channel controller.
+static X299_MODEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"\bcore(?:\(tm\))?[{SPACE_CLASS}]+i[79]-(?:78[02]0x|79[0246]0x|7980xe|98[02]0x|99[0246]0x|9980xe|109[0248]0x|10980xe)\b"
+    )).unwrap()
 });
 static Z270_PENTIUM_CELERON_MODEL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
@@ -155,6 +164,10 @@ pub fn classify_platform(
         return Platform::Unsupported;
     }
     if is_intel {
+        // Every board for these processors is X299, whatever its name says.
+        if has(DDR4_SMBIOS_TYPE) && X299_MODEL.is_match(&normalise(cpu_name)) {
+            return Platform::X299Ddr4;
+        }
         let is_z270 = normalise(board_product)
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|part| part.starts_with("z270"));
@@ -350,6 +363,18 @@ mod tests {
         assert_eq!(detected("Intel Core i7-8700K", &[26], "Z270"), Platform::Unsupported);
         assert_eq!(detected("Intel Core i7-7700K", &[24], "Z270"), Platform::Unsupported);
         assert_eq!(detected("Intel Core i7-7700K", &[26, 34], "Z270"), Platform::Unsupported);
+    }
+
+    #[test]
+    fn x299_requires_a_quad_channel_core_x_processor() {
+        let detected = |cpu, board| classify_platform("GenuineIntel", cpu, &[26; 8], board);
+        for cpu in ["Intel(R) Core(TM) i9-10900X CPU @ 3.70GHz", "Intel(R) Core(TM) i7-7820X CPU @ 3.60GHz", "Intel(R) Core(TM) i9-10980XE CPU @ 3.00GHz", "Intel(R) Core(TM) i7-9800X CPU @ 3.80GHz"] {
+            assert_eq!(detected(cpu, "X299 PRO (MS-7B94)"), Platform::X299Ddr4, "{cpu}");
+        }
+        assert_eq!(detected("Intel(R) Core(TM) i9-9980XE CPU @ 3.00GHz", "ROG RAMPAGE VI EXTREME"), Platform::X299Ddr4);
+        // Kaby Lake-X shares the socket and has the desktop controller.
+        assert_eq!(detected("Intel(R) Core(TM) i7-7740X CPU @ 4.30GHz", "X299 PRO"), Platform::Unsupported);
+        assert_eq!(detected("Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz", "Z490"), Platform::Unsupported);
     }
 
     #[test]

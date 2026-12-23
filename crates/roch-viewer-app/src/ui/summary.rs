@@ -257,6 +257,11 @@ pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
             ("tRC".into(), "tRC bound".into()),
         ])
     } else { BTreeMap::new() };
+    let mut tertiary = tertiary;
+    if platform == Platform::X299Ddr4 {
+        // One value per stick here, not the per-rank table other boards have.
+        tertiary.extend([SummaryEntry::name("RTL"), SummaryEntry::name("IOL")]);
+    }
     let first = entry_lines(rows, &primary_secondary, &timing_labels, Reading::Compact);
     let mut middle = entry_lines(rows, &tertiary, &none, Reading::Compact);
     let mut third = Vec::new();
@@ -307,7 +312,9 @@ pub fn summary_plan(rows: &[Row], platform: Platform) -> SummaryPlan {
     let signal = summary_signal_timings(rows);
     for group in SUMMARY_SIGNAL_GROUPS {
         for &index in &signal {
-            if group.contains(&rows[index].category.as_str()) {
+            // X299's IMC page repeats the Timings page's terminations.
+            let repeated = platform == Platform::X299Ddr4 && rows[index].tab == "IMC";
+            if group.contains(&rows[index].category.as_str()) && !repeated {
                 third.push(Line::Row { index, label: rows[index].name.clone(), reading: Reading::Signal });
             }
         }
@@ -740,6 +747,21 @@ mod tests {
                 Line::Blank => "",
             })
             .collect()
+    }
+
+    #[test]
+    fn x299_summary_takes_its_terminations_from_timings_alone() {
+        let rows: Vec<Row> = [("RTT WR", "Timings"), ("RTT NOM", "Timings"), ("IMC RTT WR", "IMC"), ("IMC RTT NOM", "IMC")]
+            .into_iter()
+            .map(|(name, tab)| Row::new(name, "RTT", tab, "Right").with_value("240 RZQ"))
+            .collect();
+        let labels = |platform| -> Vec<String> {
+            summary_plan(&rows, platform).columns[2]
+                .iter()
+                .filter_map(|line| if let Line::Row { label, .. } = line { Some(label.clone()) } else { None })
+                .collect()
+        };
+        assert_eq!(labels(Platform::X299Ddr4), ["RTT WR", "RTT NOM"]);
     }
 
     #[test]

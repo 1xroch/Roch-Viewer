@@ -43,6 +43,8 @@ pub struct SpdTab {
     source: SpdSource,
     /// The module the page's own selector shows.
     selected: usize,
+    /// A slot picked on another page, shown here once the modules are read.
+    follow: Option<String>,
 }
 
 /// The rows the SPD page moved from System Info: the whole system's channel
@@ -61,6 +63,11 @@ impl SpdTab {
             (true, false) => SpdState::Loading,
             (false, false) => SpdState::NotStarted,
         }
+    }
+
+    /// Show the module in this slot, as another page's selector now does.
+    pub fn show_slot(&mut self, slot: &str) {
+        self.follow = Some(slot.to_string());
     }
 
     /// The read itself, for Advanced to list from.
@@ -98,7 +105,11 @@ impl SpdTab {
     pub fn picks(modules: &[SpdRecord]) -> Vec<(String, usize)> {
         let labels: Vec<_> = modules.iter().enumerate().map(|(index, module)| {
             let slot = module.text("slot").filter(|s| !s.is_empty()).unwrap_or_else(|| format!("DIMM {}", index + 1));
-            let part = module.text("part_number").filter(|s| !s.is_empty()).unwrap_or_else(|| "Unknown module".into());
+            // An unbranded module is told from the next by its serial.
+            let named = |field: &str| module.text(field).filter(|s| !matches!(s.as_str(), "" | "0" | EM_DASH));
+            let part = named("part_number")
+                .or_else(|| named("serial_number").map(|serial| format!("S/N {serial}")))
+                .unwrap_or_else(|| "Unknown module".into());
             format!("{slot}: {part}")
         }).collect();
         labels.iter().enumerate().map(|(index, label)| {
@@ -160,6 +171,12 @@ pub fn show(ui: &mut Ui, spd: &mut SpdTab, palette: &Palette, platform: Platform
 
     let modules: &[SpdRecord] = if loaded { &modules_arc } else { &[] };
     let picks = SpdTab::picks(modules);
+    if loaded
+        && let Some(slot) = spd.follow.take()
+        && let Some(index) = picks.iter().position(|(_, module)| modules[*module].text("slot").as_deref() == Some(slot.as_str()))
+    {
+        spd.selected = index;
+    }
     if spd.selected >= picks.len() {
         spd.selected = 0;
     }
@@ -382,7 +399,7 @@ mod tests {
         let advanced = tab.source().clone();
         assert_eq!(advanced.status(), (false, false));
         let source = super::super::popouts::SpdSource::with(vec![module()], Default::default());
-        let tab = SpdTab { source: source.clone(), selected: 0 };
+        let tab = SpdTab { source: source.clone(), selected: 0, follow: None };
         assert!(matches!(tab.state(), SpdState::Loaded(ref m) if m.len() == 1));
         assert_eq!(tab.source().snapshot().0.len(), 1);
     }

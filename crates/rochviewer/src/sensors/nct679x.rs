@@ -204,6 +204,10 @@ fn nct679x_chip_name(chip_id: u16) -> Option<&'static str> {
     if chip_id & 0xfff8 == 0xd120 {
         return Some("NCT6793D");
     }
+    // Likewise 0xD450-0xD457; the MSI X299 PRO answers 0xD451.
+    if chip_id & 0xfff8 == 0xd450 {
+        return Some("NCT6797D");
+    }
     NCT679X_CHIP_IDS.iter().find(|(id, _)| *id == chip_id).map(|(_, name)| *name)
 }
 
@@ -507,6 +511,8 @@ mod tests {
         assert_eq!(nct679x_chip_name(0xd121), Some("NCT6793D"));
         assert_eq!(nct679x_chip_name(0xd127), Some("NCT6793D"));
         assert_eq!(nct679x_chip_name(0xd128), None);
+        assert_eq!(nct679x_chip_name(0xd451), Some("NCT6797D"));
+        assert_eq!(nct679x_chip_name(0xd458), None);
         assert_eq!(nct679x_chip_name(0xd42b), Some("NCT6798D"));
     }
 

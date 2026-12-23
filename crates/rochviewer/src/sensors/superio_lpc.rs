@@ -76,6 +76,9 @@ pub const CHIP_IDS: &[(u16, &str)] = &[
     (0xD592, "NCT6687D"),
     (0xD591, "NCT6687D"),
     (0xC732, "NCT6683D"),
+    // An NCT679x part a revision away from the entry below, which claimed it on
+    // the MSI X299 PRO: read as an NCT668x it gave a 4 °C processor.
+    (0xD451, "NCT6797D"),
     (0xD452, "NCT6686D"),
     (0xC562, "NCT6791D"),
     (0xC803, "NCT6796D"),

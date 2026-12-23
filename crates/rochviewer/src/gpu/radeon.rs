@@ -87,6 +87,10 @@ pub const GPU_SILICON: &[((u16, u8), Silicon)] = &[(
 /// is measured. The Z890 bench's Sapphire RX 7900 XT is the 0x744C entry.
 pub const GPU_FAMILY: &[(u16, (&str, &str))] = &[(0x744C, ("Navi 31", "5 nm"))];
 
+/// Navi 31's cuts answer one device and revision, and are told apart by what is
+/// fitted: only the RX 7900 XT carries 20 GB. `(device id, memory, shaders,
+/// ROPs, TMUs, bus width)`, for the cut measured on the X299 bench.
+const CUTS_BY_MEMORY: &[(u16, &str, u32, u32, u32, &str)] = &[(0x744C, "20 GB", 5376, 192, 336, "320 bit")];
 /// Below this the BAR is the 256 MB legacy window every card has had since
 /// PCI. Anything larger means the firmware sized it to the card's memory,
 /// which is what Resizable BAR being on means.
@@ -410,10 +414,22 @@ pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, 
         found.technology.get_or_insert_with(|| (*technology).into());
     }
 
+    if let Some(&(_, _, cores, rops, tmus, bus_width)) = CUTS_BY_MEMORY
+        .iter()
+        .find(|(id, memory, ..)| *id == identity.device_id && found.memory_size.as_deref() == Some(*memory))
+    {
+        found.cores = Some(cores);
+        found.rops = Some(rops);
+        found.tmus = Some(tmus);
+        found.bus_width = Some(bus_width.into());
+    }
+
     // The card the PNP id named, not the first AMD display function the walk
     // reaches: beside a Ryzen's integrated graphics those are two cards, and
     // the BAR, the link and ADL's memory below would describe the other one.
-    let path = find_display_path_for(AMD_VENDOR_ID, Some(identity.device_id), 0, 0);
+    let path = crate::intel::x299::root_buses()
+        .into_iter()
+        .find_map(|bus| find_display_path_for(AMD_VENDOR_ID, Some(identity.device_id), bus, 0));
     let location = path.as_ref().and_then(|path| path.last().copied());
     found.location = location;
     found.pci_address = location.map(|(bus, dev, func)| format!("0000:{bus:02x}:{dev:02x}.{func}"));

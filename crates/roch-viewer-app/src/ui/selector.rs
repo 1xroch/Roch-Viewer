@@ -121,7 +121,44 @@ impl ModuleChoices {
         self.sockets.get(choice?).map(String::as_str)
     }
 
+    /// A board with more than two channels. Its rows carry every channel in one
+    /// value rather than an A and a B side, so a choice here selects by slot and
+    /// has no [`Channel`].
+    fn many_channels(modules: &[DimmModule]) -> Self {
+        let mut kits: Vec<(String, usize)> = Vec::new();
+        let mut choices = vec![("All modules".to_string(), None)];
+        let mut sockets = std::collections::BTreeMap::new();
+        for module in modules {
+            // An unbranded module has only its size and ranks to go by.
+            let description = if module.part_number.is_empty() || module.part_number == "Unknown" {
+                format!("{} {}", module.capacity, rank_numeric(module.rank_count))
+            } else {
+                module_description(module)
+            };
+            match kits.iter_mut().find(|(known, _)| *known == description) {
+                Some((_, count)) => *count += 1,
+                None => kits.push((description.clone(), 1)),
+            }
+            if let Some(slot) = module.slot.as_ref().filter(|slot| !slot.is_empty()) {
+                let serial = module.serial_number.trim();
+                let serial = if matches!(serial, "" | "0" | "—") { String::new() } else { format!(", S/N {serial}") };
+                let name = format!("{slot}: {description}{serial}");
+                sockets.insert(name.clone(), slot.clone());
+                choices.push((name, None));
+            }
+        }
+        choices[1..].sort_by(|a, b| a.0.cmp(&b.0));
+        let kits: Vec<String> = kits.into_iter().map(|(description, count)| format!("{count} × {description}")).collect();
+        ModuleChoices {
+            choices,
+            all_display: format!("All modules: {}", kits.join(" | ")),
+            sockets,
+        }
+    }
     pub fn from_modules(modules: &[DimmModule]) -> Self {
+        if modules.iter().any(|module| channel_of(module.slot.as_deref()).is_some_and(|channel| channel.as_str() > "B")) {
+            return Self::many_channels(modules);
+        }
         let (a, b) = memory_part_numbers(modules);
         Self::new(&a, &b)
     }
@@ -204,6 +241,17 @@ fn menu_items(ui: &mut Ui, id: Id, menu: Rect, palette: &Palette, font: &egui::F
     chosen
 }
 
+/// Draw the menu inside the window instead of as a window of its own.
+///
+/// Set on X299, whose bench has a Radeon on its December 2022 driver. There a
+/// second OpenGL window could leave Windows showing the old picture of every
+/// OpenGL window until long after it closed, and this menu opened one each time.
+static MENU_INSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn draw_menus_inside(inside: bool) {
+    MENU_INSIDE.store(inside, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Draw a drop-down selector in `rect` (its brand-red border included) and
 /// return the choice clicked, if any.
 pub fn selector(ui: &mut Ui, id: Id, rect: Rect, palette: &Palette, display: &str, choices: &[String]) -> Option<usize> {
@@ -242,7 +290,7 @@ pub fn selector(ui: &mut Ui, id: Id, rect: Rect, palette: &Palette, display: &st
         // A window of its own needs a position it can choose, and Wayland gives it
         // none: the menu would open wherever the compositor pleased. So everywhere but
         // Windows it is drawn inside the window, as the fallback below does.
-        let origin = origin.filter(|_| cfg!(windows));
+        let origin = origin.filter(|_| cfg!(windows) && !MENU_INSIDE.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(origin) = origin {
             let position = menu_position(origin, rect, size, screen.map_or(f32::INFINITY, |s| s.y));
             let builder = egui::ViewportBuilder::default()
@@ -390,6 +438,28 @@ mod tests {
             "A1:First stick | B1:Second stick"
         );
         assert_eq!(all_modules_label(&[], &[]), "All modules");
+    }
+
+    #[test]
+    fn a_quad_channel_board_names_its_kit_without_dropping_channels_c_and_d() {
+        let mut modules: Vec<DimmModule> = ["A1", "A2", "B1", "B2", "C1", "C2", "D1", "D2"].map(|slot| module(slot, "KIT")).into();
+        let mut choices = ModuleChoices::from_modules(&modules);
+        assert_eq!(choices.names().len(), 9, "every stick, and all of them");
+        assert_eq!(choices.names()[5], "C1: KIT (16GB, 1R, SK hynix, A-die)");
+        assert_eq!(choices.shown(None), "All modules: 8 × KIT (16GB, 1R, SK hynix, A-die)");
+        assert_eq!(choices.select("All modules"), Some(None));
+
+        // Unbranded sticks have only their serials to tell them apart.
+        for (index, module) in modules.iter_mut().enumerate() {
+            module.part_number.clear();
+            module.serial_number = format!("00A1B2C{index}");
+        }
+        choices = ModuleChoices::from_modules(&modules);
+        let d2 = "D2: 16GB 1R, S/N 00A1B2C7";
+        assert_eq!(choices.names()[8], d2);
+        assert_eq!((choices.select(d2), choices.socket(Some(d2))), (Some(None), Some("D2")));
+        assert_eq!(choices.shown(Some(d2)), d2);
+        assert_eq!(choices.socket(Some("All modules")), None);
     }
 
     #[test]

@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased
+### 1.2.1
+
+- Added Intel X299 (LGA2066) with Skylake-X and Cascade Lake-X: quad-channel DDR4 timings from each channel's own registers, SPD through the processor's two SMBus controllers (Windows only), package and DRAM power, and the MSI X299 PRO's rails, temperatures and fans. A value the channels disagree on is shown for every channel. SPD slot names follow the controller and address order, which the firmware's saved training data confirms on the bench.
+- X299: every memory stick can be selected, named by slot, size and its own serial. Summary, Timings, IMC and SPD then show that stick: its channel, size, RTL and IOL. The menu is drawn inside the window there, because on that bench's December 2022 Radeon driver a second OpenGL window could leave the screen showing old pictures.
+- X299: added RTL and IOL per stick, checked against ASRock Timing Configurator 4.1.5, FSB:DRAM as CPU-Z writes it, CAS latency in ns, peak memory bandwidth, the processor's maximum power and its vector instructions.
+- X299: added RTT WR, NOM and PARK and the span of VREF DQ steps per stick. The memory controller does not keep them, so they come from the training data the firmware saves in its UEFI variables, which is only read. They are what the firmware last trained with, and are left out unless the serial of every module that answers is found there in slot order. Windows only, since they need those serials. VREF DQ is given in steps of 0.65 % because which of DDR4's two ranges they count in is not established.
+- X299: the IMC page is set out as on the desktop chipsets, by subject (VREF, Command, Refresh, Features, Modules, RTT and Round trip) with one row for each setting. A value the channels disagree on is shown for every channel, and selecting a stick narrows the page to it.
+- X299: DRAM power is counted in the package's energy unit, which is inferred from readings on one board rather than documented.
+- The MSI X299 PRO's NCT6797D (0xD451) is no longer taken for an NCT6686D, which read it with the wrong protocol and showed a 4 °C processor.
+- Radeon: the PCIe link, Resizable BAR and bus address are found on X299, where the graphics slots are not under bus 0; the RX 7900 XT's unit counts and bus width are named.
 
 ### 1.2.0
 

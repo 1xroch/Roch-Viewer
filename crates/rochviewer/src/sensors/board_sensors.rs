@@ -105,6 +105,9 @@ pub const INTEL_RAILS: &[(&str, (&str, f64, f64))] = &[
     ("vin3", ("VIN3", 0.00, 2.50)),
     ("vin7", ("VIN7", 0.00, 2.50)),
     ("plus3v3", ("+3.3V", 3.00, 3.60)),
+    // The processor's input rail, before its own regulators, on LGA2066.
+    ("vccin", ("VCCIN", 1.50, 2.40)),
+    ("cpu_uncore", ("CPU Uncore", 0.60, 1.70)),
 ];
 
 /// rail key -> (sensor address, volts per count).
@@ -325,6 +328,9 @@ pub const INTEL_TEMPERATURES: &[(&str, (&str, f64, f64))] = &[
     // them, which is only where one was confirmed connected.
     ("t0", ("T0", -20.0, 120.0)),
     ("t1", ("T1", -20.0, 120.0)),
+    ("pcie1", ("PCIE_1 Temp", -20.0, 120.0)),
+    ("m2_1", ("M2_1 Temp", -20.0, 120.0)),
+    ("m2_2", ("M2_2 Temp", -20.0, 120.0)),
 ];
 
 pub const CONFIRMED_TEMPERATURES: AddressMap = &[
@@ -684,6 +690,40 @@ pub(crate) const NCT6793D_RAILS: RailMap = &[
     ("bat_3v", (0x488, 0.016)),
 ];
 
+// --- MSI X299 PRO (MS-7B94), Nuvoton NCT6797D (chip 0xD451, config port 0x4E,
+// monitor base 0x0A20).
+//
+// Matched on the same boot against CPU-Z 3.01, which names these inputs on this
+// board and prints the raw count beside each:
+//
+//   VCCIN   0x480  0x7C  1.984 V  CPU-Z VCCIN  1.98
+//   +5V     0x481  0x7E  5.040 V  CPU-Z +5V    5.04
+//   +3.3V   0x483  0xD1  3.344 V  CPU-Z +3.3V  3.34
+//   +12V    0x484  0x7C  11.90 V  CPU-Z +12V   11.90
+//   DRAM    0x48C  0x4B  1.200 V  CPU-Z DRAM   1.20, and SMBIOS says 1.2 V
+//   Uncore  0x48D  0x81  1.032 V  CPU-Z Uncore 1.03
+//
+// VCCIN and +12V happened to share a count in that capture. An all-core load
+// tells them apart: 0x480 droops with the processor's input and 0x484 does not.
+//
+// 3VSB and VBAT are the chip's own internal inputs, the same on every NCT679x.
+pub(crate) const X299_PRO_RAILS: RailMap = &[
+    ("vccin", (0x480, 0.016)),
+    ("plus5v", (0x481, 0.040)),
+    ("plus3v3", (0x483, 0.016)),
+    ("plus12v", (0x484, 0.096)),
+    ("v3sb_atx", (0x487, 0.016)),
+    ("bat_3v", (0x488, 0.016)),
+    ("vdimm", (0x48C, 0.016)),
+    ("cpu_uncore", (0x48D, 0.008)),
+];
+
+/// CPU-Z's SYS, MOS, PCIE_1, M2_1 and M2_2, at the counts it printed.
+pub(crate) const X299_PRO_TEMPERATURES: AddressMap =
+    &[("system", 0x490), ("vrm", 0x491), ("pcie1", 0x492), ("m2_1", 0x493), ("m2_2", 0x494)];
+
+const NCT6797D_BOARD_RAILS: &[(&str, RailMap)] = &[("MS-7B94", X299_PRO_RAILS)];
+const NCT6797D_BOARD_TEMPERATURES: &[(&str, AddressMap)] = &[("MS-7B94", X299_PRO_TEMPERATURES)];
 // Detected readers, one per transport. A refusal is cached alongside a
 // success (as `None`).
 static DETECTED_NCT668X: Memo<Option<Arc<SuperIoReader>>> = Memo::new();
@@ -978,6 +1018,11 @@ fn nct679x_profile() -> Option<BoardSensorProfile> {
     let (temperatures, rails) = match reader.chip_name? {
         "NCT6793D" => (&[] as AddressMap, NCT6793D_RAILS),
         "NCT6798D" => (NCT6798D_TEMPERATURES, NCT6798D_RAILS),
+        // Named by board: what each input is wired to is the vendor's choice.
+        "NCT6797D" => (
+            board_map(NCT6797D_BOARD_TEMPERATURES).unwrap_or(&[]),
+            board_map(NCT6797D_BOARD_RAILS).unwrap_or(&[]),
+        ),
         _ => return None,
     };
     Some(BoardSensorProfile::Nct679x { reader, temperatures, rails })

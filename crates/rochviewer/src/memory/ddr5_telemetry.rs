@@ -543,7 +543,7 @@ pub fn default_smbus_backend() -> Option<SmbusBackend> {
             // Cached too: a machine this project does not support will not
             // become one, and re-asking WMI every poll is the cost this cache
             // exists for.
-            Platform::Unsupported | Platform::Z270Ddr4 => None,
+            Platform::Unsupported | Platform::Z270Ddr4 | Platform::X299Ddr4 => None,
         }
     })
 }

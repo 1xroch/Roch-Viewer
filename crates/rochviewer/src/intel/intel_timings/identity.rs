@@ -26,6 +26,8 @@ use crate::wmi_util::{WmiObject, WmiValue, static_class};
 // targets. Anything unlisted prints its family and model rather than a guess,
 // the same way an unlisted JEP106 vendor prints its raw ID.
 pub const INTEL_CODE_NAMES: &[(u32, (&str, &str))] = &[
+    // Cascade Lake-X shares the model number; see intel_silicon.
+    (0x55, ("Skylake-X", "14 nm")),
     (0x97, ("Alder Lake", "10 nm")),
     (0x9A, ("Alder Lake", "10 nm")),
     (0xBE, ("Alder Lake", "10 nm")),
@@ -45,7 +47,7 @@ pub const INTEL_CODE_NAMES: &[(u32, (&str, &str))] = &[
 
 // PCH LPC/eSPI controller device IDs at 00:1F.0. 0x7A04 is measured on this
 // board, where CPU-Z names it Z790. Unlisted parts print the device ID.
-pub const PCH_DEVICE_NAMES: &[(u16, &str)] = &[(0x7A04, "Z790"), (0xA2C5, "Z270")];
+pub const PCH_DEVICE_NAMES: &[(u16, &str)] = &[(0x7A04, "Z790"), (0xA2C5, "Z270"), (0xA2D2, "X299")];
 
 // SMBIOS Type 17 memory types (SMBIOSMemoryType), which is where the DDR
 // generation is stated. WMI's own MemoryType field reads 0 on this board.
@@ -140,6 +142,11 @@ fn cpu_family_model() -> Option<Result<(u32, u32), String>> {
     Some(system_identity::decode_wmi_processor_id(cpu.text("ProcessorId").as_deref()))
 }
 
+fn cpu_stepping() -> Option<u32> {
+    let cpu = first("Win32_Processor")?;
+    system_identity::decode_wmi_processor_signature(cpu.text("ProcessorId").as_deref()).ok().map(|(_, _, stepping)| stepping)
+}
+
 /// `(code name, process node)` for this CPU.
 ///
 /// The node is a property of the silicon with nothing on the machine to read
@@ -155,6 +162,9 @@ fn intel_silicon() -> Option<(Option<String>, Option<String>)> {
             Some(Ok(found)) => found,
         };
         let (family, model) = found;
+        if (family, model) == (0x06, 0x55) && cpu_stepping().is_some_and(|stepping| stepping >= 5) {
+            return Some((Some("Cascade Lake-X".into()), Some("14 nm".into())));
+        }
         if family == 0x06
             && let Some((_, (name, node))) = INTEL_CODE_NAMES.iter().find(|(m, _)| *m == model) {
                 return Some((Some(name.to_string()), Some(node.to_string())));
@@ -760,6 +770,7 @@ fn parse_float(text: &str) -> Option<f64> {
 // --- System Info identity and per-module rows.
 
 pub const PLATFORM_LABELS: &[(Platform, &str)] = &[
+    (Platform::X299Ddr4, "LGA2066 (DDR4)"),
     (Platform::Lga1700Ddr4, "LGA1700 (DDR4)"),
     (Platform::Lga1700Ddr5, "LGA1700 (DDR5)"),
     (Platform::Lga1851, "LGA1851 (DDR5)"),

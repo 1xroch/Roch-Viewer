@@ -119,11 +119,30 @@ pub fn decode_serial_number(values: &SpdBytes) -> String {
 /// upper one.
 pub fn decode_identity(values: &SpdBytes) -> Option<SpdIdentity> {
     let part_number = decode_part_number(values);
-    if part_number.chars().count() < MINIMUM_PART_NUMBER {
-        return None;
+    (part_number.chars().count() >= MINIMUM_PART_NUMBER).then(|| identity_fields(values, part_number))
+}
+
+/// A module with no part number programmed, as unbranded ones have.
+///
+/// Only for a transport that has itself confirmed which page it read: without a
+/// part number the block cannot prove that. The X299 bench's modules leave the
+/// part and both makers zero and still carry a build week and their own serials.
+fn decode_unbranded(values: &SpdBytes) -> Option<SpdIdentity> {
+    let blank = (SPD_PART_NUMBER..SPD_PART_NUMBER + SPD_PART_NUMBER_LENGTH)
+        .all(|register| matches!(values.get(&register), Some(0x00 | 0xFF)));
+    let mut identity = blank.then(|| identity_fields(values, EM_DASH.into()))?;
+    for maker in [&mut identity.module_manufacturer, &mut identity.dram_manufacturer] {
+        if matches!(maker.as_str(), "0x0000" | "0xFFFF") {
+            *maker = EM_DASH.into();
+        }
     }
+    identity.dram_stepping = identity.dram_stepping.filter(|&stepping| stepping != 0);
+    Some(identity)
+}
+
+fn identity_fields(values: &SpdBytes, part_number: String) -> SpdIdentity {
     let byte = |offset: u32| values.get(&offset).copied();
-    Some(SpdIdentity {
+    SpdIdentity {
         part_number,
         module_manufacturer: decode_jep106_id(byte(SPD_MODULE_MFG_ID), byte(SPD_MODULE_MFG_ID + 1)),
         serial_number: decode_serial_number(values),
@@ -133,7 +152,7 @@ pub fn decode_identity(values: &SpdBytes) -> Option<SpdIdentity> {
         dram_die: None,
         address: 0,
         controller: 0,
-    })
+    }
 }
 
 /// Registers needed from DDR4's upper manufacturing page. The transport reads
@@ -183,6 +202,15 @@ fn resolve_transport(
 ) -> Option<(ReaderFactoryOwned<'_>, &'static [u8], &'static [u8])> {
     use crate::intel::intel_pch_smbus::{CONTROLLER_OFFSETS, SPD_HUB_ADDRESSES, new_reader};
 
+    if active_platform() == Platform::X299Ddr4 {
+        // The modules are behind the processor, on two controllers.
+        use crate::intel::imc_smbus;
+        let factory = match reader_factory {
+            Some(factory) => ReaderFactoryOwned::Borrowed(factory),
+            None => ReaderFactoryOwned::Platform(imc_smbus::new_reader),
+        };
+        return Some((factory, &imc_smbus::CONTROLLERS, &SPD_HUB_ADDRESSES));
+    }
     let backend = if active_platform() == Platform::Z270Ddr4 {
         // Z270 exposes EE1004. Keep it confined to the DDR4 reader so no
         // DDR5 hub or PMIC transactions are selected for this platform.
@@ -228,6 +256,11 @@ impl ReaderFactoryOwned<'_> {
     }
 }
 
+/// Whether the installed modules are divided between SMBus controllers.
+fn spans_controllers() -> bool {
+    active_platform() == Platform::X299Ddr4
+}
+
 /// One identity per DDR4 module that answers, or none.
 ///
 /// Cached like its DDR5 counterpart: the System Info rows read it at startup
@@ -256,7 +289,7 @@ pub fn read_identity(reader_factory: Option<ReaderFactory>, refresh: bool) -> Ve
                 }
                 // Modules live on one controller; once it answered, stop
                 // probing the other, since probing an empty address blocks.
-                if !modules.is_empty() {
+                if !modules.is_empty() && !spans_controllers() {
                     break;
                 }
             }
@@ -287,7 +320,8 @@ fn read_one(reader: &dyn SmbusReader, address: u8, controller: u8) -> Result<Opt
         Err(error) => return Err(error.to_string()),
     };
     let values: SpdBytes = absolute.into_iter().map(|(position, value)| (position - 0x100, value)).collect();
-    let Some(mut identity) = decode_identity(&values) else {
+    let unbranded = || spans_controllers().then(|| decode_unbranded(&values)).flatten();
+    let Some(mut identity) = decode_identity(&values).or_else(unbranded) else {
         return Ok(None);
     };
     identity.address = address;
@@ -374,7 +408,7 @@ pub(crate) fn collect_modules(
                 modules.push(decoded);
             }
         }
-        if !modules.is_empty() {
+        if !modules.is_empty() && !spans_controllers() {
             break;
         }
     }
@@ -422,6 +456,24 @@ mod tests {
             };
         }
         values
+    }
+
+    #[test]
+    fn an_unbranded_module_keeps_its_serial_and_build_week() {
+        // A module like the X299 bench's, with a made-up serial.
+        let mut values: SpdBytes = IDENTITY_REGISTERS.iter().map(|&register| (register, 0u8)).collect();
+        for (register, value) in [(0x43, 0x23), (0x44, 0x24), (0x46, 0xa1), (0x47, 0xb2), (0x48, 0xc2)] {
+            values.insert(register, value);
+        }
+        assert!(decode_identity(&values).is_none());
+        let identity = decode_unbranded(&values).unwrap();
+        assert_eq!(identity.serial_number, "00A1B2C2");
+        assert_eq!(identity.manufacture_date, "24 / 2023");
+        assert_eq!(identity.part_number, EM_DASH);
+        assert_eq!(identity.module_manufacturer, EM_DASH);
+        assert_eq!(identity.dram_manufacturer, EM_DASH);
+        // The lower page, read by mistake, has bytes where the part would be.
+        assert!(decode_unbranded(&bench_values(&[])).is_none());
     }
 
     // --- PartNumberTest: the part number is what proves which half of the

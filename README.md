@@ -1,8 +1,16 @@
-# Roch Viewer 1.2.0
+# Roch Viewer 1.2.1
 
 A read-only tool for memory timings, hardware details and live telemetry on Intel and AMD, on Windows and Linux. Built in Rust, with customizable themes and Summary layouts.
 
 ![Roch Viewer 1.2.0 showing DDR4-2400 timings on a STRIX Z270E GAMING](assets/screenshots/z270-summary.png)
+
+## What's new in 1.2.1
+
+- **Intel X299 (LGA2066) support:** quad-channel DDR4 timings for Skylake-X and Cascade Lake-X, with SPD, package and DRAM power, and the MSI X299 PRO's voltages, temperatures and fans.
+- **Pick a memory stick:** Summary, Timings, IMC and SPD show the stick you select, with its own RTL and IOL.
+- **RTT and VREF on X299:** RTT WR, NOM and PARK and the VREF DQ steps your BIOS last trained with, plus FSB:DRAM and CAS latency in ns.
+- **Fixes:** the X299 PRO's sensor chip is read with the right protocol, and Radeon cards on X299 show their PCIe link, Resizable BAR and bus address.
+
 
 ## What's new in 1.2.0
 
@@ -19,6 +27,7 @@ A read-only tool for memory timings, hardware details and live telemetry on Inte
 | Intel LGA1851 (Z890) | DDR5 | Yes | Yes, tested on hardware |
 | Intel LGA1700 (Z690/Z790) | DDR5 and DDR4 | Yes | Yes, not yet tested on hardware |
 | [Intel Z270](docs/z270.md) with Skylake or Kaby Lake | DDR4 | Tested on STRIX Z270E with i5-7600K | Hardware validation pending |
+| Intel X299 (LGA2066) with Skylake-X or Cascade Lake-X | DDR4 | Tested on MSI X299 PRO with i9-10900X | Timings only, without SPD or RTT; not yet tested |
 | AMD AM5 (Ryzen 9000, with Ryzen 7000 experimental) | DDR5 | Yes | Yes, not yet tested on hardware |
 
 Linux hardware testing so far covers LGA1851.
