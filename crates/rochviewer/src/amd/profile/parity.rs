@@ -173,6 +173,8 @@ fn gpu_card() -> RadeonGpu {
         tmus: Some(256),
         memory_type: Some("GDDR6".into()),
         bus_width: Some("256 bit".into()),
+        tdp: None,
+        bandwidth: None,
         resizable_bar: Some("Enabled (16 GB)".into()),
         pcie_link: Some("PCIe 5.0 x16 @ 5.0 x2".into()),
         driver_version: Some("32.0.21001.9024".into()),

@@ -77,6 +77,25 @@ pub fn start() -> Result<Proxy, String> {
     }
 }
 
+/// The version the installed helper speaks, or `None` when it says none. It is
+/// started to be asked, and let go again.
+pub fn installed_version() -> Option<u32> {
+    let mut child = Command::new(INSTALLED_HELPER)
+        .arg(HELPER_ARG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let input = child.stdin.take();
+    let mut said = [0u8; protocol::HELLO.len() + 4];
+    let heard = child.stdout.take().is_some_and(|mut output| output.read_exact(&mut said).is_ok());
+    drop(input);
+    let _ = child.wait();
+    let (hello, version) = said.split_at(protocol::HELLO.len());
+    (heard && hello == protocol::HELLO).then(|| u32::from_le_bytes(version.try_into().expect("four bytes")))
+}
+
 fn attempt(mut command: Command, label: &str) -> Attempt {
     command.arg(HELPER_ARG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = match command.spawn() {
@@ -238,7 +257,8 @@ mod tests {
         attempt(command, "test helper")
     }
 
-    const HELLO: &str = r"printf 'ROCHHW\r\n\001\000\000\000'";
+    const HELLO: &str = r"printf 'ROCHHW\r\n\002\000\000\000'";
+    const _: () = assert!(protocol::VERSION == 2, "the hello above says so too");
     const READY: &str = r"printf '\001\000\000\000\000'";
 
     #[test]

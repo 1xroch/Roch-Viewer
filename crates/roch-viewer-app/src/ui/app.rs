@@ -144,8 +144,14 @@ const Z270_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
 /// X299: four channels share each value, so no page is long. Summary has room for its
 /// widest terminations: growing to fit them just after opening could leave the window
 /// white on the bench's Radeon driver.
-const X299_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] =
-    &[("Summary", (690.0, 660.0)), ("Timings", (750.0, 650.0)), ("IMC", (750.0, 650.0)), ("Voltages", (600.0, 650.0))];
+const X299_TAB_WINDOW_SIZES: &[(&str, (f32, f32))] = &[
+    ("Summary", (690.0, 660.0)),
+    // Its processor and board names with a Radeon's identity need 788 on Linux.
+    ("System Info", (795.0, 910.0)),
+    ("Timings", (750.0, 650.0)),
+    ("IMC", (750.0, 650.0)),
+    ("Voltages", (600.0, 650.0)),
+];
 
 /// LGA1851, measured on the Z890 bench: the pages whose base size does not
 /// hold their content there.
@@ -287,6 +293,20 @@ pub fn driver_notice_text(problem: Option<&str>, _missing: bool) -> Option<Strin
     Some(format!("{problem} The readings below come from the memory controller and are unavailable without it."))
 }
 
+/// Why the board's sensors are missing while a kernel driver has the Super I/O,
+/// or `None` when it does not, or when the rows are that driver's own readings.
+#[cfg(not(windows))]
+fn kernel_driver_notice(rows: &[rochviewer::row::Row]) -> Option<String> {
+    if rows.iter().any(|row| row.extra_bool("kernel_reading")) {
+        return None;
+    }
+    hardware::lowlevel_io::superio_owned_by_kernel().map(|driver| {
+        format!(
+            "The kernel's {driver} driver is using the Super I/O, so the board's sensors are not read: sharing it could wedge the chip."
+        )
+    })
+}
+
 /// The notice for a driver problem, or `None` when there is not one.
 /// Separate from the widget so it can be checked without a display.
 #[cfg(windows)]
@@ -366,6 +386,9 @@ pub struct TimingApp {
     logo: Option<TextureHandle>,
     driver_notice: Option<String>,
     sized_for: Option<usize>,
+    /// The pass a new scale was last set in. egui takes it up from the next one,
+    /// and would convert a size given before then with the scale it replaces.
+    rescaled_in: Option<u64>,
     positioned: bool,
     popouts: Popouts,
     started: bool,
@@ -513,13 +536,7 @@ impl PreBoot {
                     hardware::driver_path::find_driver().is_none(),
                 );
                 #[cfg(not(windows))]
-                let driver_notice = driver_notice.or_else(|| {
-                    hardware::lowlevel_io::superio_owned_by_kernel().map(|driver| {
-                        format!(
-                            "The kernel's {driver} driver is using the Super I/O, so the board's sensors are not read: sharing it could wedge the chip."
-                        )
-                    })
-                });
+                let driver_notice = driver_notice.or_else(|| kernel_driver_notice(&backend.rows));
                 (backend, summary, reader, driver_notice)
             })
             .ok();
@@ -593,13 +610,7 @@ impl TimingApp {
                     hardware::driver_path::find_driver().is_none(),
                 );
                 #[cfg(not(windows))]
-                let driver_notice = driver_notice.or_else(|| {
-                    hardware::lowlevel_io::superio_owned_by_kernel().map(|driver| {
-                        format!(
-                            "The kernel's {driver} driver is using the Super I/O, so the board's sensors are not read: sharing it could wedge the chip."
-                        )
-                    })
-                });
+                let driver_notice = driver_notice.or_else(|| kernel_driver_notice(&backend.rows));
                 (backend, summary, reader, driver_notice)
             });
         let tab_names = tab_names_for(&backend.rows);
@@ -628,6 +639,7 @@ impl TimingApp {
             logo,
             driver_notice,
             sized_for: already_sized.then_some(current),
+            rescaled_in: None,
             // A remembered place replaces the opening position.
             #[cfg(windows)]
             positioned: restore_main.is_some(),
@@ -723,6 +735,7 @@ impl TimingApp {
         }
         if previous.ui_scale != prefs.ui_scale {
             ctx.set_zoom_factor(prefs.ui_scale);
+            self.rescaled_in = Some(ctx.cumulative_pass_nr());
         }
         if previous.always_on_top != prefs.always_on_top {
             let level = if prefs.always_on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -877,6 +890,10 @@ impl TimingApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(startup_position(self.backend.platform, screen)));
         }
         if self.sized_for == Some(self.current) {
+            return;
+        }
+        if self.rescaled_in == Some(ctx.cumulative_pass_nr()) {
+            ctx.request_repaint();
             return;
         }
         self.sized_for = Some(self.current);

@@ -185,7 +185,7 @@ pub fn installed_families() -> Vec<Family> {
     CACHE
         .get_or_init(|| {
             let listing = std::process::Command::new("fc-list")
-                .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n"])
+                .args(["--format", "%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\t%{lang}\n"])
                 .output()
                 .ok()
                 .filter(|out| out.status.success())
@@ -196,7 +196,7 @@ pub fn installed_families() -> Vec<Family> {
         .clone()
 }
 
-/// Group `fc-list --format '%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\n'` into
+/// Group `fc-list --format '%{family[0]}\t%{style[0]}\t%{spacing}\t%{file}\t%{lang}\n'` into
 /// families. Pure, so it can be tested. A file can answer to several names; the
 /// first is the one to show.
 #[cfg(any(not(windows), test))]
@@ -215,8 +215,10 @@ pub fn families_from_fc_list(listing: &str) -> Vec<Family> {
         }
         let entry = found.entry(family.to_string()).or_default();
         // fontconfig's spacing: 90 is dual width, 100 mono, 110 charcell.
-        // Proportional prints nothing.
-        entry.2 |= spacing.parse::<i32>().is_ok_and(|spacing| spacing >= 90);
+        // Proportional prints nothing. An emoji font is fixed width too, and
+        // has no letters to set a table in.
+        let has_letters = fields.next().is_some_and(|languages| languages.split('|').any(|language| language == "en"));
+        entry.2 |= has_letters && spacing.parse::<i32>().is_ok_and(|spacing| spacing >= 90);
         if style.eq_ignore_ascii_case("Regular") || style.eq_ignore_ascii_case("Book") {
             entry.0.get_or_insert(path);
         } else if style.eq_ignore_ascii_case("Bold") {
@@ -297,21 +299,23 @@ mod tests {
 
     #[test]
     fn fc_list_lines_become_families() {
-        let listing = "JetBrains Mono\tRegular\t100\t/fonts/jb.ttf\n\
-                       JetBrains Mono\tBold\t100\t/fonts/jbb.ttf\n\
-                       JetBrains Mono\tItalic\t100\t/fonts/jbi.ttf\n\
-                       Noto Sans\tRegular\t\t/fonts/noto.otf\n\
+        let listing = "JetBrains Mono\tRegular\t100\t/fonts/jb.ttf\taa|en|fr\n\
+                       JetBrains Mono\tBold\t100\t/fonts/jbb.ttf\taa|en|fr\n\
+                       JetBrains Mono\tItalic\t100\t/fonts/jbi.ttf\taa|en|fr\n\
+                       Noto Sans\tRegular\t\t/fonts/noto.otf\ten\n\
+                       Noto Color Emoji\tRegular\t90\t/fonts/emoji.ttf\tund-zsye\n\
                        Icons\tSolid\t\t/fonts/icons.woff2\n\
                        No Regular Face\tBold\t\t/fonts/bold.ttf\n\
                        truncated line\n";
         let families = families_from_fc_list(listing);
         let names: Vec<&str> = families.iter().map(|family| family.name.as_str()).collect();
-        assert_eq!(names, vec!["JetBrains Mono", "Noto Sans"], "fixed width first, and only what can be drawn");
+        assert_eq!(names, vec!["JetBrains Mono", "Noto Color Emoji", "Noto Sans"], "fixed width first, and only what can be drawn");
         assert!(families[0].monospace);
         assert_eq!(families[0].regular, PathBuf::from("/fonts/jb.ttf"));
         assert_eq!(families[0].bold.as_deref(), Some(Path::new("/fonts/jbb.ttf")));
-        assert!(!families[1].monospace);
-        assert_eq!(families[1].bold, None);
+        assert!(!families[1].monospace, "no letters to set a table in");
+        assert!(!families[2].monospace);
+        assert_eq!(families[2].bold, None);
     }
 
     #[cfg(windows)]

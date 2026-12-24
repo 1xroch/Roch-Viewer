@@ -185,10 +185,7 @@ impl WindowKind {
                     .is_some_and(|name| superio_lpc::EC_WINDOW_CHIPS.contains(&name))
                 {
                     Some(WindowKind::NuvotonEc)
-                } else if nct679x::NCT679X_CHIP_IDS
-                    .iter()
-                    .any(|(id, _)| *id == chip_id)
-                {
+                } else if nct679x::chip_name(chip_id).is_some() {
                     Some(WindowKind::NuvotonBanked)
                 } else {
                     None
@@ -1002,6 +999,19 @@ mod tests {
         );
         // The client's index is put back where it left it.
         assert_eq!(ports.latched[&0x2E], 0x61);
+        // Every other chip that reader knows, by its ID range: the MSI X299 PRO's
+        // NCT6797D and the NCT6793D of the Z270 boards.
+        for (chip_id, base) in [(0xD451, 0x0A20), (0xD121, 0x0290)] {
+            let (mut writes, mut ports) = chip(0x0B, chip_id, base);
+            for (offset, value) in [(5, BANK_SELECT_REGISTER), (6, 0x04), (5, 0x80)] {
+                assert_eq!(
+                    writes.write(&mut ports, base + offset, value),
+                    Ok(()),
+                    "{chip_id:#x}"
+                );
+            }
+            assert!(writes.write(&mut ports, base + 6, 0x04).is_err());
+        }
         // ITE: the index only.
         let (mut writes, mut ports) = chip(0x04, 0x8696, 0x0A40);
         assert_eq!(writes.write(&mut ports, 0x0A45, 0x20), Ok(()));

@@ -11,7 +11,9 @@
 //!   anyway; this refuses it on the ones that are not, since nothing here has any
 //!   business in it and the helper may be runnable without a password.
 //! * A PCI configuration write can reach exactly those two registers, on the
-//!   host bridge, and nothing else.
+//!   host bridge, and the command register of X299's memory-module bus, with
+//!   nothing but a read of an SPD or its page selector. See
+//!   [`imc_smbus::command_is_allowed`].
 //! * The legacy ports below 0x200 are refused except the Super I/O and EC index
 //!   pairs, and 0xCF8-0xCFF always are. 0xCF9 is the reset control register: one
 //!   byte there restarts the machine.
@@ -50,6 +52,7 @@ use super::super::pci_mcfg::{McfgAllocation, parse_mcfg};
 pub use super::super::port_policy::smbus_is_allowed;
 use super::super::port_policy::{HostKind, PortWrites, RawPorts, SmbusHost, io_bar};
 use super::super::{Hardware, HwError, HwResult, KernelSmbus};
+use crate::intel::imc_smbus;
 use crate::hardware::lowlevel_io::{CF8_PORT, CFC_PORT, PCI_CONFIG_ENABLE, SMN_DATA_REG, SMN_INDEX_REG};
 
 const PAGE_SIZE: u64 = 4096;
@@ -183,6 +186,16 @@ fn smbus_hosts() -> (Vec<SmbusHost>, bool) {
 pub fn firmware_file_is_allowed(path: &str) -> bool {
     !path.split('/').any(|part| part == "..")
         && FIRMWARE_FILE_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+}
+
+/// Which of X299's memory-module controllers a configuration write commands,
+/// or `None` for any other register. Its function is only told from its place
+/// here; [`Direct::command_memory_bus`] asks it what it is.
+pub fn memory_bus_controller(location: PciFunction, register: u32) -> Option<u8> {
+    if (location.segment, location.device, location.function) != (0, imc_smbus::DEVICE, imc_smbus::FUNCTION) {
+        return None;
+    }
+    imc_smbus::CONTROLLERS.into_iter().find(|index| register == u32::from(imc_smbus::COMMAND) + 4 * u32::from(*index))
 }
 
 /// Whether a PCI configuration write is one of the two the SMN reads need.
@@ -364,8 +377,11 @@ pub struct Direct {
     ecam: Vec<McfgAllocation>,
     system_ram: Vec<(u64, u64)>,
     configuration: Mutex<HashMap<PciFunction, Option<File>>>,
-    /// Cached writable config handles (only host bridge SMN writes pass policy).
+    /// Cached writable config handles, for the functions a write may reach.
     configuration_write: Mutex<HashMap<PciFunction, File>>,
+    /// What each memory-module controller's command register held before the
+    /// first command given here. Held across each check and its write.
+    memory_bus_idle: Mutex<HashMap<(PciFunction, u8), u32>>,
     /// Which port writes go out: see [`crate::hardware::port_policy`].
     port_writes: Mutex<PortWrites>,
     /// [`REGISTER_LOCK_PATH`], held while this exists.
@@ -382,6 +398,13 @@ pub struct Direct {
 
 impl Drop for Direct {
     fn drop(&mut self) {
+        // A window that went away in the middle of a transfer cannot resume the
+        // firmware's polling of the modules' temperatures.
+        let idle = std::mem::take(&mut *self.memory_bus_idle.lock().unwrap_or_else(|e| e.into_inner()));
+        for ((location, controller), found) in idle {
+            let register = u32::from(imc_smbus::COMMAND) + 4 * u32::from(controller);
+            let _ = self.write_configuration_dword(location, register, imc_smbus::resting_command(found));
+        }
         if let Ok(mut pages) = self.pages.lock() {
             for (_, addr) in pages.drain() {
                 // SAFETY: each entry came from a successful `PAGE_SIZE` mmap
@@ -423,6 +446,7 @@ impl Direct {
             system_ram,
             configuration: Mutex::new(HashMap::new()),
             configuration_write: Mutex::new(HashMap::new()),
+            memory_bus_idle: Mutex::new(HashMap::new()),
             port_writes: Mutex::new(PortWrites::new(hosts, amd_fch)),
             _exclusive: exclusive,
             i2c: Mutex::new(HashMap::new()),
@@ -523,9 +547,37 @@ impl Direct {
     }
 
     fn write_configuration(&self, location: PciFunction, register: u32, value: u32) -> HwResult<()> {
-        if !pci_write_is_allowed(location, register) {
-            return Err(HwError(format!("Refused a configuration write to {location:?} register 0x{register:02X}")));
+        if let Some(controller) = memory_bus_controller(location, register) {
+            return self.command_memory_bus(location, controller, register, value);
         }
+        if !pci_write_is_allowed(location, register) {
+            return Err(refused_write(location, register));
+        }
+        self.write_configuration_dword(location, register, value)
+    }
+
+    /// Give X299's memory-module bus a command, if it is one of its own and
+    /// the function really is that controller.
+    fn command_memory_bus(&self, location: PciFunction, controller: u8, register: u32, value: u32) -> HwResult<()> {
+        let mut idle = self.memory_bus_idle.lock().unwrap_or_else(|e| e.into_inner());
+        let found = match idle.get(&(location, controller)) {
+            Some(found) => *found,
+            None => {
+                if self.read_configuration(location, 0)? != imc_smbus::PCI_ID {
+                    return Err(refused_write(location, register));
+                }
+                self.read_configuration(location, register)?
+            }
+        };
+        if found == u32::MAX || !imc_smbus::command_is_allowed(value, found) {
+            return Err(refused_write(location, register));
+        }
+        idle.insert((location, controller), found);
+        self.write_configuration_dword(location, register, value)
+    }
+
+    /// The write itself. Whoever calls this has checked it.
+    fn write_configuration_dword(&self, location: PciFunction, register: u32, value: u32) -> HwResult<()> {
         let mut files = self.configuration_write.lock().unwrap_or_else(|e| e.into_inner());
         let file = match files.entry(location) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -533,12 +585,12 @@ impl Direct {
                 let opened = std::fs::OpenOptions::new()
                     .write(true)
                     .open(location.sysfs("config"))
-                    .map_err(|error| HwError(format!("Could not open the host bridge's configuration: {error}")))?;
+                    .map_err(|error| HwError(format!("Could not open the configuration of {location:?}: {error}")))?;
                 entry.insert(opened)
             }
         };
         file.write_all_at(&value.to_le_bytes(), register as u64)
-            .map_err(|error| HwError(format!("Could not write the SMN selector: {error}")))
+            .map_err(|error| HwError(format!("Could not write the configuration of {location:?}: {error}")))
     }
 
     /// The adapter's device, opened the first time it is asked for.
@@ -557,6 +609,10 @@ impl Direct {
         devices.insert(adapter, file);
         Ok(descriptor)
     }
+}
+
+fn refused_write(location: PciFunction, register: u32) -> HwError {
+    HwError(format!("Refused a configuration write to {location:?} register 0x{register:02X}"))
 }
 
 /// What to say when the access itself is refused. Lockdown gets its own answer,
@@ -892,6 +948,24 @@ fedc0000-fedcffff : pnp 00:04
         assert!(!pci_write_is_allowed(host, 0x68));
         assert!(!pci_write_is_allowed(PciFunction { function: 1, ..host }, 0x60));
         assert!(!pci_write_is_allowed(PciFunction { bus: 1, ..host }, 0x60));
+    }
+
+    #[test]
+    fn the_memory_bus_is_commanded_only_where_it_is() {
+        let bus = PciFunction { segment: 0, bus: 0x16, device: 30, function: 5 };
+        assert_eq!(memory_bus_controller(bus, 0x9c), Some(0));
+        assert_eq!(memory_bus_controller(bus, 0xa0), Some(1));
+        // The other uncore root bus some boards number differently.
+        assert_eq!(memory_bus_controller(PciFunction { bus: 0x64, ..bus }, 0x9c), Some(0));
+        for register in (0..0x1000).step_by(4).filter(|register| !matches!(register, 0x9c | 0xa0)) {
+            assert_eq!(memory_bus_controller(bus, register), None, "0x{register:02X}");
+        }
+        assert_eq!(memory_bus_controller(bus, 0x9d), None, "part of the register");
+        assert_eq!(memory_bus_controller(PciFunction { function: 4, ..bus }, 0x9c), None);
+        assert_eq!(memory_bus_controller(PciFunction { device: 31, ..bus }, 0x9c), None);
+        assert_eq!(memory_bus_controller(PciFunction { segment: 1, ..bus }, 0x9c), None);
+        // The rule for everything else does not let it through either.
+        assert!(!pci_write_is_allowed(bus, 0x9c));
     }
 
     #[test]

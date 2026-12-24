@@ -587,9 +587,12 @@ impl AdvancedWindow {
         let viewport = ctx.viewport_id();
         let _ = std::thread::Builder::new().name("advanced-dump".into()).stack_size(256 * 1024).spawn(move || {
             let path = desktop_directory().join(DUMP_NAME);
-            // The file is written with Windows line endings, as the Python
-            // opened it with newline="\r\n".
-            let text = format_dump(&entries).replace('\n', "\r\n");
+            let mut text = format_dump(&entries);
+            // Windows line endings there, as the Python opened the file with
+            // newline="\r\n".
+            if cfg!(windows) {
+                text = text.replace('\n', "\r\n");
+            }
             let message = match std::fs::write(&path, text) {
                 Ok(()) => format!("Wrote {} rows to {}", entries.len(), path.display()),
                 Err(error) => format!("Could not write {}: {}", path.display(), python_os_error(&error, &path)),

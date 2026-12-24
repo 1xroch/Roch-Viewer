@@ -14,7 +14,11 @@ use std::io::{self, Read, Write};
 
 use super::super::KernelSmbus;
 
-pub const VERSION: u32 = 1;
+///
+/// What a request looks like is not all of it: an older helper that refuses what
+/// this viewer asks for leaves rows blank without a word, so the version goes up
+/// with what the helper permits as well. 2 lets X299's memory-module bus be read.
+pub const VERSION: u32 = 2;
 
 /// What the helper says first: this, then its [`VERSION`], then a response
 /// frame saying whether it could get access.

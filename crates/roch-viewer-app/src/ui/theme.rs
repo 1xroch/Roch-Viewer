@@ -495,15 +495,26 @@ fn desktop_prefers_dark() -> bool {
     false
 }
 
+/// Every widget's text in the palette's own colour, and a picked choice's in
+/// the one that reads on the accent. An override would paint both the same.
+pub fn text_colors(visuals: &mut egui::Visuals, palette: &Palette) {
+    let widgets = &mut visuals.widgets;
+    for state in
+        [&mut widgets.noninteractive, &mut widgets.inactive, &mut widgets.hovered, &mut widgets.active, &mut widgets.open]
+    {
+        state.fg_stroke.color = palette.text;
+    }
+    visuals.selection.bg_fill = palette.tab_selected;
+    visuals.selection.stroke.color = palette.tab_selected_text;
+}
+
 /// Apply the palette to egui's own visuals.
 pub fn apply(ctx: &egui::Context, palette: &Palette) {
     let mut visuals = if palette.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     visuals.panel_fill = palette.bg;
     visuals.window_fill = palette.bg;
     visuals.extreme_bg_color = palette.bg;
-    visuals.override_text_color = Some(palette.text);
-    visuals.selection.bg_fill = palette.tab_selected;
-    visuals.selection.stroke.color = palette.tab_selected_text;
+    text_colors(&mut visuals, palette);
     visuals.widgets.noninteractive.bg_stroke.color = palette.border;
     visuals.widgets.hovered.weak_bg_fill = palette.tab_unselected_hover;
     visuals.widgets.inactive.weak_bg_fill = palette.bg;

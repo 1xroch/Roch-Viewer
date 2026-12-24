@@ -724,6 +724,16 @@ pub(crate) const X299_PRO_TEMPERATURES: AddressMap =
 
 const NCT6797D_BOARD_RAILS: &[(&str, RailMap)] = &[("MS-7B94", X299_PRO_RAILS)];
 const NCT6797D_BOARD_TEMPERATURES: &[(&str, AddressMap)] = &[("MS-7B94", X299_PRO_TEMPERATURES)];
+
+/// This board's NCT6797D maps, for the kernel's readings of the same inputs.
+#[cfg(target_os = "linux")]
+pub(crate) fn nct6797d_maps() -> (AddressMap, RailMap) {
+    (
+        board_map(NCT6797D_BOARD_TEMPERATURES).unwrap_or(&[]),
+        board_map(NCT6797D_BOARD_RAILS).unwrap_or(&[]),
+    )
+}
+
 // Detected readers, one per transport. A refusal is cached alongside a
 // success (as `None`).
 static DETECTED_NCT668X: Memo<Option<Arc<SuperIoReader>>> = Memo::new();

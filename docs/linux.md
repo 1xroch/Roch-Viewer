@@ -4,7 +4,7 @@ The same window and the same readings as on Windows. Wayland and X11 both work.
 
 > It reads hardware registers directly, and needs root-level access to do that. It writes nothing but the selectors a read cannot happen without, listed under [What it can touch](#what-it-can-touch).
 
-Verified on a Gigabyte Z890 AORUS TACHYON ICE with a Core Ultra 7 270K Plus, DDR5-6000 and two RX 7900 XTs, on kernel 7.2 and Hyprland 0.56, with its readings checked against the kernel's own and against what the Windows build records for that board. **Nothing else has been run on real hardware yet.** LGA1700, AM5 and NVIDIA share the decoders and pass their tests, but their paths through the kernel have not been tried on those machines.
+Verified on a Gigabyte Z890 AORUS TACHYON ICE with a Core Ultra 7 270K Plus, DDR5-6000 and two RX 7900 XTs, on kernel 7.2 and Hyprland 0.56, with its readings checked against the kernel's own and against what the Windows build records for that board. It has also read an MSI X299 PRO with a Core i9-10900X and eight DDR4 sticks, both run as root and through the helper: timings, SPD, module serials, RTT, VREF DQ and power, and the board's own sensors, which matched the kernel's `nct6775` driver. **Nothing else has been run on real hardware yet.** LGA1700, AM5 and NVIDIA share the decoders and pass their tests, but their paths through the kernel have not been tried on those machines.
 
 ## Install
 
@@ -114,7 +114,7 @@ rochviewer setup --undo    (as root) remove it
 The Windows build's rule, that there is no general write API, is enforced in the helper, so it holds however it is asked:
 
 - **`/dev/mem` is opened read-only**, so a physical write has nowhere to go. **RAM cannot be read:** the helper refuses the ranges the kernel calls System RAM, whatever the kernel's own settings would allow.
-- **PCI configuration space goes through sysfs**, not the CF8/CFC ports, which the kernel uses under a lock nothing else can take. A write can reach two registers on one device: the AMD SMN selector and data window. That leaves out X299's memory-module bus, whose controller is commanded through configuration space, so on Linux X299 shows timings but no SPD, serials, RTT or VREF DQ.
+- **PCI configuration space goes through sysfs**, not the CF8/CFC ports, which the kernel uses under a lock nothing else can take. A write can reach the AMD SMN selector and data window, and the command registers of X299's memory-module bus. On that bus the helper checks the command itself: a read of one byte from a module's SPD, a DDR4 page select, or the firmware's own temperature polling stopped or resumed. Anything else is refused, and the helper resumes the polling itself if the window goes away in the middle.
 - **The legacy ports below 0x200 are refused** for reads (except the Super I/O and EC index pairs), and 0xCF8-0xCFF always are. **Port writes are restricted by policy** to the Super I/O index/bank selectors, the SMBus host controllers' allowlisted transfers, and nothing else; EC port writes (`0x62`/`0x66`) and arbitrary writes above `0x200` are refused. 0xCF9 restarts the machine.
 - **SMBus transfers go through the same allowlists** as on Windows: reads from the thermal sensors, PMICs and SPD hubs, and writes only to a PMIC's ADC selector and a hub's page selector.
 - **A card powered down to D3cold is left alone.** Reading it would wake it, and on some machines a card that fails to come back hangs everything that touches it.
@@ -127,7 +127,7 @@ On Linux the kernel is using much of this hardware itself, and there is no lock 
 
 Without `i2c-dev` loaded there is no `/dev/i2c-*`. The helper loads it if it is running as root; with `rochviewer setup` the setup arranges it. If it still is not there, the raw transport is used for everything.
 
-**Super I/O.** If the `it87` or `nct6775` driver is bound, the viewer does not touch the chip, and the board's voltage, temperature and fan rows stay blank. Interleaving with those drivers can read the wrong bank and can wedge the embedded controller on the chips that have one. Unload the driver to get those rows back.
+**Super I/O.** If the `it87` or `nct6775` driver is bound, the viewer does not touch the chip. On the MSI X299 PRO and the Z270 boards the rows are then the driver's own readings; on any other board its voltage, temperature and fan rows stay blank. Interleaving with those drivers can read the wrong bank and can wedge the embedded controller on the chips that have one. Unload the driver to get those rows back.
 
 **SMN (AMD).** The index and data registers on the host bridge are one pair, and the kernel's `k10temp` and others use it under a lock that cannot be shared from here. The reads and the SMU's query messages go through it regardless, as they do beside other tools on Windows, and this path has not been run on AM5 hardware under Linux. Treat readings there as unverified.
 

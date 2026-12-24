@@ -43,6 +43,12 @@ pub fn text_width(painter: &Painter, text: &str, font: &FontId) -> f32 {
     galley(painter, text, font, Color32::WHITE).size().x.round()
 }
 
+/// Tk centres a label's text on its line box, which for Consolas puts it two
+/// pixels lower than centring the glyph row does. Elsewhere there is no Tk
+/// window to match, and the faces that stand in for Consolas sit lower in their
+/// own line boxes already: two more pixels set the text on the row's edge.
+const LABEL_DROP: f32 = if cfg!(windows) { 2.0 } else { 0.0 };
+
 /// Which edge of its cell a text is drawn against.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
@@ -59,9 +65,7 @@ pub fn galley_in_row(painter: &Painter, row: Rect, x: f32, edge: Edge, galley: A
         Edge::Right => x - size.x,
         Edge::Center => x - size.x / 2.0,
     };
-    // Tk centres a label's text on its line box, which for Consolas puts it
-    // two pixels lower than centring the glyph row does.
-    let top = row.top() + ((row.height() - size.y) / 2.0).round() + 2.0;
+    let top = row.top() + ((row.height() - size.y) / 2.0).round() + LABEL_DROP;
     let pos = Pos2::new(left.round(), top);
     painter.galley(pos, galley, color);
     Rect::from_min_size(pos, size)

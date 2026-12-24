@@ -206,7 +206,8 @@ fn status() -> i32 {
     // Saying what would happen rather than trying it: a question about the setup
     // must not put a password prompt on the screen.
     let direct = rochviewer::hardware::linux::direct::Direct::open().is_ok();
-    println!("Access: {}", access_line(direct, helper.exists(), has_capabilities(helper)));
+    let current = rochviewer::hardware::linux::proxy::installed_version() == Some(rochviewer::hardware::linux::protocol::VERSION);
+    println!("Access: {}", access_line(direct, helper.exists(), has_capabilities(helper), current));
     0
 }
 
@@ -217,14 +218,26 @@ fn status() -> i32 {
 /// refuses, and the viewer takes that refusal as the answer rather than
 /// asking through pkexec. The line above said "WITHOUT its capabilities"
 /// while this one said the helper would serve without asking.
-fn access_line(direct: bool, helper_exists: bool, helper_has_capabilities: bool) -> &'static str {
-    match (direct, helper_exists, helper_has_capabilities) {
-        (true, _, _) => "this process has it directly.",
-        (false, true, true) => "through the helper, without asking.",
-        (false, true, false) => {
+///
+/// One from another version is passed over, and one this user may not run is no
+/// better: the viewer asks as if there were none.
+fn access_line(
+    direct: bool,
+    helper_exists: bool,
+    helper_has_capabilities: bool,
+    helper_is_current: bool,
+) -> &'static str {
+    match (direct, helper_exists, helper_has_capabilities, helper_is_current) {
+        (true, ..) => "this process has it directly.",
+        (false, true, true, true) => "through the helper, without asking.",
+        (false, true, true, false) => {
+            "the viewer will ask for it when it opens: the installed helper is from another version, or not for this \
+             user. Run the setup again."
+        }
+        (false, true, false, _) => {
             "none: the installed helper has lost its capabilities and will refuse. Run the setup again."
         }
-        (false, false, _) => "the viewer will ask for it when it opens, through pkexec.",
+        (false, false, ..) => "the viewer will ask for it when it opens, through pkexec.",
     }
 }
 
@@ -252,10 +265,11 @@ mod tests {
 
     #[test]
     fn the_status_does_not_promise_access_a_bare_helper_cannot_give() {
-        assert_eq!(access_line(false, true, true), "through the helper, without asking.");
-        assert!(access_line(false, true, false).starts_with("none"));
-        assert!(access_line(false, false, false).contains("pkexec"));
-        assert_eq!(access_line(true, true, false), "this process has it directly.");
+        assert_eq!(access_line(false, true, true, true), "through the helper, without asking.");
+        assert!(access_line(false, true, true, false).contains("another version"));
+        assert!(access_line(false, true, false, true).starts_with("none"));
+        assert!(access_line(false, false, false, false).contains("pkexec"));
+        assert_eq!(access_line(true, true, false, false), "this process has it directly.");
     }
 
     #[test]

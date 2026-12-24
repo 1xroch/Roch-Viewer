@@ -372,9 +372,12 @@ pub fn find_display_path_for(
     find_display_path_matching(vendor_id, device_id, None, bus, depth)
 }
 
-/// Find the bridge path to a display adapter whose PCI location is known.
+/// Find the bridge path to a display adapter whose PCI location is known, from
+/// whichever root bus leads to it.
 pub(crate) fn find_display_path_at(vendor_id: u16, location: PciLocation) -> Option<Vec<PciLocation>> {
-    find_display_path_matching(vendor_id, None, Some(location), 0, 0)
+    crate::intel::x299::root_buses()
+        .into_iter()
+        .find_map(|bus| find_display_path_matching(vendor_id, None, Some(location), bus, 0))
 }
 
 fn find_display_path_matching(
@@ -707,7 +710,23 @@ pub fn microcode() -> Option<String> {
 /// cannot change. The vendor comes from the reader that answered rather than
 /// from the chip name, which carries no vendor of its own.
 pub fn lpcio_name() -> Option<String> {
-    lpcio_from(detected_lpcio_chip())
+    let found = lpcio_from(detected_lpcio_chip());
+    // The kernel's driver keeps the reader off the chip, and names it instead.
+    #[cfg(target_os = "linux")]
+    let found = found.or_else(|| lpcio_from_driver(crate::hardware::lowlevel_io::superio_owned_by_kernel()?));
+    found
+}
+
+/// The chip a kernel sensor driver's name stands for: "nct6797" is the
+/// NCT6797D. The older NCT6775 and NCT6776 are the F parts.
+#[cfg(any(target_os = "linux", test))]
+fn lpcio_from_driver(driver: &str) -> Option<String> {
+    let digits = driver.strip_prefix("nct")?;
+    if digits.len() != 4 || !digits.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let part = if matches!(digits, "6775" | "6776") { 'F' } else { 'D' };
+    Some(format!("Nuvoton NCT{digits}{part}"))
 }
 
 fn lpcio_from(chip: Option<(&str, String)>) -> Option<String> {
@@ -1181,6 +1200,9 @@ mod tests {
     #[test]
     fn no_profile_reads_as_nothing() {
         assert_eq!(lpcio_from(None), None);
+        assert_eq!(lpcio_from_driver("nct6797").as_deref(), Some("Nuvoton NCT6797D"));
+        assert_eq!(lpcio_from_driver("nct6776").as_deref(), Some("Nuvoton NCT6776F"));
+        assert_eq!(lpcio_from_driver("it8696"), None);
     }
 
     #[test]
@@ -1300,6 +1322,26 @@ mod tests {
         assert_eq!(find_display_path_at(0x10de, second), Some(vec![lower, intermediate, second]));
         assert_eq!(find_display_path_at(0x10de, (3, 0, 1)), None);
         assert_eq!(find_display_path_at(0x1002, second), None);
+        set_thread_config_space(None);
+    }
+
+    #[test]
+    fn identical_cards_under_their_own_root_buses_are_told_apart() {
+        // The X299 bench: its graphics slots hang off root buses 0x16 and 0x64,
+        // which the UBOX lists beside bus 0.
+        let display = BTreeMap::from([(0x00, 0x744c_1002), (0x08, 0x0300_0000)]);
+        let bridge = |primary: u32, secondary: u32| BTreeMap::from([
+            (0x00, 0x2030_8086), (0x08, 0x0604_0000), (0x0c, 1 << 16),
+            (0x18, primary | (secondary << 8) | (secondary << 16)),
+        ]);
+        let ubox = BTreeMap::from([(0x00, 0x2016_8086), (0xcc, 0x64_16_16_00)]);
+        config_space(BTreeMap::from([
+            ((0, 8, 2), ubox),
+            ((0x16, 0, 0), bridge(0x16, 0x19)), ((0x19, 0, 0), display.clone()),
+            ((0x64, 0, 0), bridge(0x64, 0x67)), ((0x67, 0, 0), display),
+        ]));
+        assert_eq!(find_display_path_at(0x1002, (0x19, 0, 0)), Some(vec![(0x16, 0, 0), (0x19, 0, 0)]));
+        assert_eq!(find_display_path_at(0x1002, (0x67, 0, 0)), Some(vec![(0x64, 0, 0), (0x67, 0, 0)]));
         set_thread_config_space(None);
     }
 

@@ -199,7 +199,9 @@ fn isa_mutex() -> HwResult<NamedMutex> {
     NamedMutex::acquire(&bus_mutex_name(ISA_MUTEX_NAME), DEFAULT_MUTEX_TIMEOUT_MS)
 }
 
-fn nct679x_chip_name(chip_id: u16) -> Option<&'static str> {
+/// The name of the NCT679x an ID belongs to, if the readers know it. The Linux
+/// port rule opens a monitor window by the same answer.
+pub(crate) fn chip_name(chip_id: u16) -> Option<&'static str> {
     // NCT6793D's low three bits are the chip revision, as in Linux nct6775.
     if chip_id & 0xfff8 == 0xd120 {
         return Some("NCT6793D");
@@ -304,7 +306,7 @@ impl Nct679xReader {
             if base == 0x0000 || base == 0xFFFF {
                 continue;
             }
-            let Some(name) = nct679x_chip_name(chip_id) else {
+            let Some(name) = chip_name(chip_id) else {
                 declined.push((port, chip_id));
                 continue;
             };
@@ -507,13 +509,13 @@ mod tests {
 
     #[test]
     fn recognizes_only_the_nct6793_revision_range() {
-        assert_eq!(nct679x_chip_name(0xd120), Some("NCT6793D"));
-        assert_eq!(nct679x_chip_name(0xd121), Some("NCT6793D"));
-        assert_eq!(nct679x_chip_name(0xd127), Some("NCT6793D"));
-        assert_eq!(nct679x_chip_name(0xd128), None);
-        assert_eq!(nct679x_chip_name(0xd451), Some("NCT6797D"));
-        assert_eq!(nct679x_chip_name(0xd458), None);
-        assert_eq!(nct679x_chip_name(0xd42b), Some("NCT6798D"));
+        assert_eq!(chip_name(0xd120), Some("NCT6793D"));
+        assert_eq!(chip_name(0xd121), Some("NCT6793D"));
+        assert_eq!(chip_name(0xd127), Some("NCT6793D"));
+        assert_eq!(chip_name(0xd128), None);
+        assert_eq!(chip_name(0xd451), Some("NCT6797D"));
+        assert_eq!(chip_name(0xd458), None);
+        assert_eq!(chip_name(0xd42b), Some("NCT6798D"));
     }
 
     struct State {

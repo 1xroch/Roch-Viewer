@@ -38,6 +38,13 @@ pub fn target_opacity() -> u8 {
 /// see-through it is. The settings that depend on it are hidden where it does not.
 pub const NATIVE_PLACEMENT: bool = cfg!(windows);
 
+/// Whether a window may put itself above the others. Wayland gives a client no
+/// way to ask.
+pub fn can_stay_on_top() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    cfg!(windows) || !(set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"))
+}
+
 /// Whether a corner at `at` would sit on some monitor. Off Windows no position is
 /// ever saved, so there is nothing to put back.
 #[cfg(not(windows))]

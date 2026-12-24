@@ -1,13 +1,82 @@
 //! Per-user settings, in the same file and keys the Python build used, so an
 //! upgrade keeps the chosen appearance.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
 use serde_json::{Map, Value};
 
 /// What a first run opens in, and what an unreadable setting falls back to.
 #[cfg(test)]
 pub const DEFAULT_APPEARANCE_MODE: &str = "Light";
+
+static SAVER: LazyLock<Saver> = LazyLock::new(|| Saver::new(Settings::path()));
+
+/// Finish every save started in the background. For when the program is about
+/// to end, which would otherwise end the threads writing them.
+pub fn finish_saving() {
+    SAVER.flush();
+}
+
+/// The way into the settings file.
+///
+/// Changes are queued by whoever makes them, in order, and written by whichever
+/// thread gets to the file next, all of them at once. Each thread carrying its
+/// own change could write the older one last.
+struct Saver {
+    path: PathBuf,
+    queued: Mutex<Map<String, Value>>,
+    /// Held from reading the file to having replaced it.
+    file: Mutex<()>,
+}
+
+impl Saver {
+    fn new(path: PathBuf) -> Self {
+        Saver { path, queued: Mutex::default(), file: Mutex::default() }
+    }
+
+    fn queue(&self, entries: &[(&str, Value)]) {
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        for (key, value) in entries {
+            queued.insert((*key).to_string(), value.clone());
+        }
+    }
+
+    /// Merge what is queued into the file and return all it then holds, or
+    /// `None` when nothing was queued.
+    fn flush(&self) -> Option<Map<String, Value>> {
+        let _file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let queued = std::mem::take(&mut *self.queued.lock().unwrap_or_else(|e| e.into_inner()));
+        if queued.is_empty() {
+            return None;
+        }
+        // Re-read first: another window of this program may have saved since.
+        let mut values = Settings::load_from(&self.path).values;
+        values.extend(queued);
+        if let Err(error) = replace_file(&self.path, &Value::Object(values.clone()).to_string()) {
+            eprintln!("Could not save settings: {error}");
+        }
+        Some(values)
+    }
+}
+
+/// Put `text` at `path` whole or not at all: a full disk or a lost process
+/// halfway through the file would take every setting with it.
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    // Through a symlink, as a dotfiles folder leaves one, to the file itself.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let temporary = target.with_file_name(name);
+    let written = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &target));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct Settings {
@@ -41,7 +110,7 @@ impl Settings {
         Self::load_from(&Self::path())
     }
 
-    pub fn load_from(path: &std::path::Path) -> Self {
+    pub fn load_from(path: &Path) -> Self {
         let values = std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -69,62 +138,44 @@ impl Settings {
 
     /// Merge one setting into the file, leaving the others alone.
     pub fn save(&mut self, key: &str, value: Value) {
-        self.save_to(&Self::path(), key, value);
-    }
-
-    pub fn save_to(&mut self, path: &std::path::Path, key: &str, value: Value) {
-        self.save_many_to(path, &[(key, value)]);
+        self.save_many(&[(key, value)]);
     }
 
     /// Merge several settings into the file in a single read-modify-write.
     pub fn save_many(&mut self, entries: &[(&str, Value)]) {
-        self.save_many_to(&Self::path(), entries);
+        self.remember(entries);
+        SAVER.queue(entries);
+        // The file as it is now: another window of this program may have saved.
+        if let Some(values) = SAVER.flush() {
+            self.values = values;
+        }
     }
 
     /// Update in-memory settings immediately and write the file on a background
     /// thread so tab clicks and preference saves never stall the UI thread.
     pub fn save_many_async(&mut self, entries: &[(&str, Value)]) {
+        self.remember(entries);
+        SAVER.queue(entries);
+        let spawned = std::thread::Builder::new()
+            .name("settings-save".into())
+            .stack_size(128 * 1024)
+            .spawn(|| drop(SAVER.flush()));
+        if spawned.is_err() {
+            SAVER.flush();
+        }
+    }
+
+    fn remember(&mut self, entries: &[(&str, Value)]) {
         for (key, value) in entries {
             self.values.insert((*key).to_string(), value.clone());
         }
-        let path = Self::path();
-        let owned: Vec<(String, Value)> = entries.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect();
-        let _ = std::thread::Builder::new()
-            .name("settings-save".into())
-            .stack_size(128 * 1024)
-            .spawn(move || {
-                static FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-                let _guard = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-                let mut current = Self::load_from(&path);
-                for (key, value) in owned {
-                    current.values.insert(key, value);
-                }
-                let result = path
-                    .parent()
-                    .map(std::fs::create_dir_all)
-                    .unwrap_or(Ok(()))
-                    .and_then(|_| std::fs::write(&path, Value::Object(current.values).to_string()));
-                if let Err(error) = result {
-                    eprintln!("Could not save settings: {error}");
-                }
-            });
     }
 
-    pub fn save_many_to(&mut self, path: &std::path::Path, entries: &[(&str, Value)]) {
-        // Re-read first: another window of this program may have saved since.
-        let mut current = Self::load_from(path);
-        for (key, value) in entries {
-            current.values.insert((*key).to_string(), value.clone());
-        }
-        self.values = current.values.clone();
-        let result = path
-            .parent()
-            .map(std::fs::create_dir_all)
-            .unwrap_or(Ok(()))
-            .and_then(|_| std::fs::write(path, Value::Object(current.values).to_string()));
-        if let Err(error) = result {
-            eprintln!("Could not save settings: {error}");
-        }
+    #[cfg(test)]
+    pub fn save_to(&mut self, path: &Path, key: &str, value: Value) {
+        let saver = Saver::new(path.to_path_buf());
+        saver.queue(&[(key, value)]);
+        self.values = saver.flush().unwrap_or_default();
     }
 
     /// "Light" or "Dark".
@@ -170,6 +221,50 @@ mod tests {
         assert!(reloaded.get_bool("telemetry_auto_open"));
         assert_eq!(reloaded.appearance_mode(), "Dark");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_newest_value_is_the_one_kept() {
+        let path = temp_path("order");
+        let saver = Saver::new(path.clone());
+        std::thread::scope(|scope| {
+            for round in 0..200 {
+                saver.queue(&[("tab", Value::from(round)), ("other", Value::from(true))]);
+                scope.spawn(|| saver.flush());
+            }
+        });
+        assert_eq!(saver.flush(), None, "nothing left behind");
+        let reloaded = Settings::load_from(&path);
+        assert_eq!(reloaded.get("tab"), Some(&Value::from(199)));
+        assert!(reloaded.get_bool("other"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_replaces_the_file_and_leaves_nothing_beside_it() {
+        let path = temp_path("replace");
+        let mut settings = Settings::default();
+        settings.save_to(&path, "appearance_mode", Value::from("Dark"));
+        settings.save_to(&path, "appearance_mode", Value::from("Light"));
+        let folder = path.parent().unwrap();
+        let names: Vec<_> = std::fs::read_dir(folder).unwrap().flatten().map(|entry| entry.file_name()).collect();
+        assert_eq!(names, ["settings.json"]);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_settings_file_stays_a_link() {
+        let path = temp_path("link");
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        let real = folder.join("dotfiles.json");
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        Settings::default().save_to(&path, "appearance_mode", Value::from("Dark"));
+        assert!(path.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(Settings::load_from(&real).appearance_mode(), "Dark");
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

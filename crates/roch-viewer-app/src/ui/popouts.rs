@@ -163,9 +163,7 @@ fn popout_visuals(palette: &Palette) -> egui::Visuals {
     visuals.panel_fill = palette.bg;
     visuals.window_fill = palette.bg;
     visuals.extreme_bg_color = palette.bg;
-    visuals.override_text_color = Some(palette.text);
-    visuals.selection.bg_fill = palette.tab_selected;
-    visuals.selection.stroke.color = palette.tab_selected_text;
+    theme::text_colors(&mut visuals, palette);
     visuals.text_cursor.stroke.color = palette.text;
     visuals
 }

@@ -54,6 +54,35 @@ const TIMEOUT: Duration = Duration::from_millis(50);
 
 const PAGE_SELECT: [u8; 2] = [0x36, 0x37];
 
+/// What the last transfer leaves behind in the command register: its register,
+/// its address and the write bit.
+const COMMAND_TRANSFER: u32 = 0xffff;
+
+/// Whether `value` may be written to a command register that held `idle` before
+/// anything was asked of it here.
+///
+/// For Linux, where the write is made by a privileged helper that must not take
+/// the window's word for what it is: a transfer [`Transfer`] can describe, or
+/// nothing but the firmware's polling stopped or resumed. The bits this module
+/// does not know -- one of them drives the bus clock -- stay as they were found.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn command_is_allowed(value: u32, idle: u32) -> bool {
+    if value & COMMAND_START == 0 {
+        let known = COMMAND_TRANSFER | COMMAND_START | COMMAND_SENSOR_POLLING;
+        return value & COMMAND_WRITE == 0 && (value ^ idle) & !known == 0;
+    }
+    let read = Transfer::ReadByte { address: (value >> 8) as u8, register: value as u8 };
+    [read, Transfer::SelectPage { upper: false }, Transfer::SelectPage { upper: true }]
+        .into_iter()
+        .any(|transfer| transfer.command().is_ok_and(|command| command == value))
+}
+
+/// What to leave in a command register that held `idle`: that, without a
+/// transfer to replay.
+pub(crate) fn resting_command(idle: u32) -> u32 {
+    idle & !(COMMAND_START | COMMAND_WRITE)
+}
+
 /// The transfers this transport can issue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Transfer {
@@ -183,7 +212,7 @@ impl ImcSmbusReader {
         let _in_use = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
         let _bus = self.mutex.acquire()?;
         // Never replay a start bit, nor a write, found in the register.
-        let found = self.read(COMMAND, controller)? & !(COMMAND_START | COMMAND_WRITE);
+        let found = resting_command(self.read(COMMAND, controller)?);
         let _polling = Polling { reader: self, controller, found };
         if found & COMMAND_SENSOR_POLLING != 0 {
             self.write_command(found & !COMMAND_SENSOR_POLLING, controller)?;
@@ -292,6 +321,36 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(command(), idle, "after a panic");
+    }
+
+    /// The privileged side's own check, against everything that could be asked.
+    #[test]
+    fn a_command_from_outside_is_held_to_the_same_transfers() {
+        let idle = COMMAND_BASE | COMMAND_SENSOR_POLLING | 0x1234;
+        // Seven bits: an eighth would be the write bit.
+        for address in 0..=0x7fu8 {
+            for register in [0u8, 0x42, 0xff] {
+                let read = COMMAND_BASE | COMMAND_START | u32::from(address) << 8 | u32::from(register);
+                assert_eq!(command_is_allowed(read, idle), (0x50..=0x57).contains(&address), "read 0x{address:02X}");
+                let write = read | COMMAND_WRITE;
+                let selector = matches!(address, 0x36 | 0x37) && register == 0;
+                assert_eq!(command_is_allowed(write, idle), selector, "write 0x{address:02X} 0x{register:02X}");
+            }
+        }
+        for bit in 0..32 {
+            let read = Transfer::ReadByte { address: 0x50, register: 2 }.command().unwrap();
+            let changed = read ^ (1 << bit);
+            // The register, the module, and the start bit; nothing else.
+            let harmless = matches!(bit, 0..=10 | 19);
+            assert_eq!(command_is_allowed(changed, idle), harmless, "bit {bit}");
+        }
+        // Polling stopped, and resumed as it was found.
+        assert!(command_is_allowed(idle & !COMMAND_SENSOR_POLLING, idle));
+        assert!(command_is_allowed(resting_command(idle), idle));
+        assert!(command_is_allowed(resting_command(idle | COMMAND_START | COMMAND_WRITE), idle | COMMAND_START));
+        assert!(!command_is_allowed(idle & !COMMAND_BASE, idle), "the bus clock");
+        assert!(!command_is_allowed(idle | 1 << 24, idle), "a bit this does not know");
+        assert!(!command_is_allowed(idle | COMMAND_WRITE, idle));
     }
 
     #[test]

@@ -395,8 +395,8 @@ pub(crate) fn z270_live_rows(include_generic_graphics: bool) -> Vec<Row> {
 /// Live rows for X299: the performance-counter clocks, the board monitor, the
 /// card and the error count, with a Voltages copy of each rail.
 pub(crate) fn x299_live_rows() -> Vec<Row> {
-    use crate::sensors::board_sensors::{BoardSensorProfile, INTEL_RAILS, INTEL_TEMPERATURES, board_sensor_profile};
-    use crate::sensors::nct679x::{NCT6793D_FANS, nct6793d_duty, nct6793d_rpm};
+    use crate::sensors::board_sensors::{BoardSensorProfile, board_sensor_profile};
+    use crate::sensors::nct679x::{nct6793d_duty, nct6793d_rpm};
 
     let mut rows = Vec::new();
     for sensor in core_clock_sensor_rows().into_iter().chain(graphics_sensor_rows()).chain(error_sensor_rows()) {
@@ -407,21 +407,57 @@ pub(crate) fn x299_live_rows() -> Vec<Row> {
             rows.extend(per_core_clock_rows(sensor.category, sensor.column).iter().map(super::build::convert));
         }
     }
+    // With its driver loaded the kernel has the chip to itself, and its readings.
+    #[cfg(target_os = "linux")]
+    {
+        let (temperatures, rails) = crate::sensors::board_sensors::nct6797d_maps();
+        let root = std::path::Path::new("/sys/class/hwmon");
+        if let Some(board_rows) = x299_hwmon_rows(root, temperatures, rails) {
+            rows.extend(board_rows);
+            return rows;
+        }
+    }
     let Some(profile) = board_sensor_profile() else { return rows };
-    for key in profile.temperature_keys() {
+    rows.extend(x299_board_rows(&profile.temperature_keys(), &profile.rail_keys(), board_temperature, board_rail));
+    if let BoardSensorProfile::Nct679x { reader, rails, .. } = &*profile
+        && !rails.is_empty()
+    {
+        let duty_reader = reader.clone();
+        let speed_reader = reader.clone();
+        rows.extend(x299_fan_rows(
+            move |channel| nct6793d_rpm(&speed_reader, 0x4c0 + channel as u16 * 2),
+            move |channel| nct6793d_duty(&duty_reader, channel),
+        ));
+    }
+    rows
+}
+
+/// The board's temperatures and rails, and a Voltages copy of each rail.
+fn x299_board_rows(
+    temperature_keys: &[&'static str],
+    rail_keys: &[&'static str],
+    temperature: impl Fn(&'static str) -> Option<String> + Clone + Send + Sync + 'static,
+    rail: impl Fn(&'static str) -> Option<String> + Clone + Send + Sync + 'static,
+) -> Vec<Row> {
+    use crate::sensors::board_sensors::{INTEL_RAILS, INTEL_TEMPERATURES};
+
+    let mut rows = Vec::new();
+    for &key in temperature_keys {
         let Some(&(_, (label, ..))) = INTEL_TEMPERATURES.iter().find(|(name, _)| *name == key) else { continue };
+        let temperature = temperature.clone();
         rows.push(
             Row::new(label, "Thermal & Power", SENSOR_TAB, "Right")
-                .with_lazy(move || board_temperature(key))
+                .with_lazy(move || temperature(key))
                 .with_extra("hide_when_blank", Extra::Bool(true))
                 .live(),
         );
     }
-    for key in profile.rail_keys() {
+    for &key in rail_keys {
         let Some(&(_, (label, ..))) = INTEL_RAILS.iter().find(|(name, _)| *name == key) else { continue };
+        let (live, snapshot) = (rail.clone(), rail.clone());
         rows.push(
             Row::new(label, "Voltages", SENSOR_TAB, "Left")
-                .with_lazy(move || board_rail(key))
+                .with_lazy(move || live(key))
                 .with_extra("hide_when_blank", Extra::Bool(true))
                 .live(),
         );
@@ -430,40 +466,119 @@ pub(crate) fn x299_live_rows() -> Vec<Row> {
         rows.push(
             Row::new(format!("{label} snapshot"), "CPU and motherboard", "Voltages", "Left")
                 .with_display_name(label)
-                .with_lazy(move || board_rail(key))
+                .with_lazy(move || snapshot(key))
                 .with_extra("show_on_summary", Extra::Bool(on_summary)),
         );
     }
-    if let BoardSensorProfile::Nct679x { reader, rails, .. } = &*profile
-        && !rails.is_empty()
-    {
-        for (channel, (input, duty)) in NCT6793D_FANS.into_iter().enumerate() {
-            let speed_reader = reader.clone();
-            let duty_reader = reader.clone();
-            let rpm = move |reader: &crate::sensors::nct679x::Nct679xReader| {
-                nct6793d_rpm(reader, 0x4c0 + channel as u16 * 2).filter(|&rpm| rpm > 0)
-            };
-            // A header with nothing turning on it is left out, with its duty.
-            rows.push(
-                Row::new(input, "Fans", SENSOR_TAB, "Right")
-                    .with_lazy(move || rpm(&speed_reader).map(|rpm| format!("{rpm} RPM")))
-                    .with_extra("hide_when_blank", Extra::Bool(true))
-                    .live(),
-            );
-            rows.push(
-                Row::new(duty, "Fans", SENSOR_TAB, "Right")
-                    .with_lazy(move || {
-                        rpm(&duty_reader)?;
-                        let raw = nct6793d_duty(&duty_reader, channel)?;
-                        Some(format!("{} %", crate::sensors::board_sensors::decode_fan_duty(u32::from(raw))))
-                    })
-                    .with_extra("hide_when_blank", Extra::Bool(true))
-                    .live(),
-            );
-        }
+    rows
+}
+
+/// Each fan header's speed and duty. One with nothing turning on it is left
+/// out, with its duty.
+fn x299_fan_rows(
+    rpm: impl Fn(usize) -> Option<u16> + Clone + Send + Sync + 'static,
+    duty: impl Fn(usize) -> Option<u8> + Clone + Send + Sync + 'static,
+) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for (channel, (input, output)) in crate::sensors::nct679x::NCT6793D_FANS.into_iter().enumerate() {
+        let speed = rpm.clone();
+        rows.push(
+            Row::new(input, "Fans", SENSOR_TAB, "Right")
+                .with_lazy(move || speed(channel).filter(|&rpm| rpm > 0).map(|rpm| format!("{rpm} RPM")))
+                .with_extra("hide_when_blank", Extra::Bool(true))
+                .live(),
+        );
+        let (speed, duty) = (rpm.clone(), duty.clone());
+        rows.push(
+            Row::new(output, "Fans", SENSOR_TAB, "Right")
+                .with_lazy(move || {
+                    speed(channel).filter(|&rpm| rpm > 0)?;
+                    let raw = duty(channel)?;
+                    Some(format!("{} %", crate::sensors::board_sensors::decode_fan_duty(u32::from(raw))))
+                })
+                .with_extra("hide_when_blank", Extra::Bool(true))
+                .live(),
+        );
     }
     rows
 }
+
+/// The one hwmon device under `root` with this name.
+#[cfg(any(target_os = "linux", test))]
+fn hwmon_device(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut monitors = std::fs::read_dir(root).ok()?.filter_map(|entry| {
+        let path = entry.ok()?.path();
+        (std::fs::read_to_string(path.join("name")).ok()?.trim() == name).then_some(path)
+    });
+    let path = monitors.next()?.canonicalize().ok()?;
+    monitors.next().is_none().then_some(path)
+}
+
+/// What the kernel's scaled reading of an NCT679x voltage input is multiplied
+/// by for `scale` volts a count: it undoes four internal dividers itself, and
+/// knows nothing of the board's.
+#[cfg(any(target_os = "linux", test))]
+fn hwmon_divider(register: u16, scale: f64) -> f64 {
+    let internal = if matches!(register - 0x480, 2 | 3 | 7 | 8) { 2.0 } else { 1.0 };
+    scale / (crate::sensors::nct679x::VOLTAGE_STEP_VOLTS * internal)
+}
+
+/// The X299 board rows from the kernel's nct6775 driver, or `None` when it is
+/// not loaded or this board's wiring is not known.
+#[cfg(any(target_os = "linux", test))]
+fn x299_hwmon_rows(
+    root: &std::path::Path,
+    temperatures: crate::sensors::board_sensors::AddressMap,
+    rails: crate::sensors::board_sensors::RailMap,
+) -> Option<Vec<Row>> {
+    use crate::sensors::board_sensors::{validate_rail, validate_temperature};
+    use std::fs;
+
+    // The thermistor inputs at 0x490 and up, as the driver labels them.
+    const INPUTS: [&str; 5] = ["SYSTIN", "CPUTIN", "AUXTIN0", "AUXTIN1", "AUXTIN2"];
+
+    if rails.is_empty() {
+        return None;
+    }
+    let path = hwmon_device(root, "nct6797")?;
+    // Which temperature is which input is the driver's choice, and told by label.
+    let inputs: BTreeMap<&'static str, String> = (1..=32)
+        .filter_map(|index| {
+            let label = fs::read_to_string(path.join(format!("temp{index}_label"))).ok()?;
+            let input = INPUTS.iter().position(|input| *input == label.trim())?;
+            let &(key, _) = temperatures.iter().find(|(_, address)| usize::from(address - 0x490) == input)?;
+            Some((key, format!("temp{index}_input")))
+        })
+        .collect();
+    let read =
+        move |attribute: &str| -> Option<i32> { fs::read_to_string(path.join(attribute)).ok()?.trim().parse().ok() };
+    let (thermistor, input, fan) = (read.clone(), read.clone(), read.clone());
+    let mut rows = x299_board_rows(
+        &temperatures.iter().map(|&(key, _)| key).collect::<Vec<_>>(),
+        &rails.iter().map(|&(key, _)| key).collect::<Vec<_>>(),
+        move |key| {
+            let celsius = f64::from(thermistor(inputs.get(key)?)?) / 1000.0;
+            validate_temperature(key, celsius).map(|celsius| format!("{celsius:.1} °C"))
+        },
+        move |key| {
+            let &(_, (register, scale)) = rails.iter().find(|(name, _)| *name == key)?;
+            let volts = f64::from(input(&format!("in{}_input", register - 0x480))?) / 1000.0;
+            validate_rail(key, volts * hwmon_divider(register, scale)).map(|volts| format!("{volts:.3} V"))
+        },
+    );
+    rows.extend(x299_fan_rows(
+        move |channel| fan(&format!("fan{}_input", channel + 1)).and_then(|rpm| u16::try_from(rpm).ok()),
+        move |channel| read(&format!("pwm{}", channel + 1)).and_then(|duty| u8::try_from(duty).ok()),
+    ));
+    Some(kernel_readings(rows))
+}
+
+/// Mark rows as the kernel driver's readings, for the window's notice about it.
+#[cfg(any(target_os = "linux", test))]
+fn kernel_readings(rows: Vec<Row>) -> Vec<Row> {
+    rows.into_iter().map(|row| row.with_extra("kernel_reading", Extra::Bool(true))).collect()
+}
+
 pub(crate) const Z270_ADC_CATEGORY: &str = "Board ADC Inputs";
 
 fn z270_monitor_rows(
@@ -562,17 +677,9 @@ fn z270_monitor_rows(
 
 #[cfg(any(target_os = "linux", test))]
 fn z270_hwmon_rows(root: &std::path::Path, strix_z270e: bool) -> Option<Vec<Row>> {
-    use crate::sensors::nct679x::VOLTAGE_STEP_VOLTS;
     use std::fs;
 
-    let mut monitors = fs::read_dir(root).ok()?.filter_map(|entry| {
-        let path = entry.ok()?.path();
-        (fs::read_to_string(path.join("name")).ok()?.trim() == "nct6793").then_some(path)
-    });
-    let path = monitors.next()?.canonicalize().ok()?;
-    if monitors.next().is_some() {
-        return None;
-    }
+    let path = hwmon_device(root, "nct6793")?;
     // Linux publishes the scaled voltages in mV and tachometers in RPM.
     // The nct6793 driver's indices follow the corresponding ADC and fan
     // register order used by our direct reader.
@@ -581,16 +688,12 @@ fn z270_hwmon_rows(root: &std::path::Path, strix_z270e: bool) -> Option<Vec<Row>
     };
     let voltage = read.clone();
     let fan = read.clone();
-    Some(z270_monitor_rows(
+    Some(kernel_readings(z270_monitor_rows(
         "Linux hwmon (nct6793)",
         strix_z270e,
         move |register, scale| {
-            let channel = register - 0x480;
-            let mv = voltage(&format!("in{channel}_input"))?;
-            // The kernel already scales the four internal dividers. Apply
-            // any external divider only where the selected board confirms it.
-            let internal = if matches!(channel, 2 | 3 | 7 | 8) { 2.0 } else { 1.0 };
-            Some(f64::from(mv) / 1000.0 * (scale / (VOLTAGE_STEP_VOLTS * internal)))
+            let mv = voltage(&format!("in{}_input", register - 0x480))?;
+            Some(f64::from(mv) / 1000.0 * hwmon_divider(register, scale))
         },
         move |register| {
             let channel = (register - 0x4c0) / 2 + 1;
@@ -606,7 +709,7 @@ fn z270_hwmon_rows(root: &std::path::Path, strix_z270e: bool) -> Option<Vec<Row>
             }
             u8::try_from(read(&format!("pwm{index}"))?).ok()
         },
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -614,6 +717,41 @@ mod hwmon_tests {
     use super::*;
     use crate::display_values::{EM_DASH, NOT_AVAILABLE, read_value};
     use std::fs;
+
+    /// The kernel's own readings of the MSI X299 PRO, with nct6775 loaded.
+    #[test]
+    fn x299_reads_the_kernels_inputs_as_this_board_wires_them() {
+        use crate::sensors::board_sensors::{X299_PRO_RAILS, X299_PRO_TEMPERATURES};
+        let root = std::env::temp_dir().join(format!("rochviewer-x299-hwmon-{}", std::process::id()));
+        let monitor = root.join("hwmon4");
+        fs::create_dir_all(&monitor).unwrap();
+        assert!(x299_hwmon_rows(&root, X299_PRO_TEMPERATURES, X299_PRO_RAILS).is_none(), "no driver");
+        for (key, value) in [
+            ("name", "nct6797"), ("in0_input", "1000"), ("in1_input", "1008"), ("in3_input", "3344"),
+            ("in4_input", "992"), ("in7_input", "3344"), ("in8_input", "0"), ("in12_input", "600"),
+            ("in13_input", "1032"), ("temp1_label", "SYSTIN"), ("temp1_input", "39000"),
+            ("temp2_label", "CPUTIN"), ("temp2_input", "56500"), ("temp3_label", "AUXTIN2"),
+            ("temp3_input", "36000"), ("temp7_label", "PECI Agent 0"), ("temp7_input", "40500"),
+            ("fan1_input", "0"), ("fan2_input", "413"), ("pwm1", "255"), ("pwm2", "41"),
+        ] {
+            fs::write(monitor.join(key), format!("{value}\n")).unwrap();
+        }
+        let rows = x299_hwmon_rows(&root, X299_PRO_TEMPERATURES, X299_PRO_RAILS).unwrap();
+        for (name, expected) in [
+            ("VCCIN", "2.000 V"), ("+5V", "5.040 V"), ("+3.3V", "3.344 V"), ("+12V", "11.904 V"),
+            ("DRAM", "1.200 V"), ("CPU Uncore", "1.032 V"), ("CPU Uncore snapshot", "1.032 V"),
+            // The battery input takes a moment to convert after the driver loads.
+            ("BAT_3V", EM_DASH), ("System Temp", "39.0 °C"), ("VRM Temp", "56.5 °C"), ("M2_2 Temp", "36.0 °C"),
+            ("PCIE_1 Temp", EM_DASH), ("CPU Fan Input", "413 RPM"), ("CPU Fan Duty", "16 %"),
+            ("System Fan Input", EM_DASH), ("System Fan Duty", EM_DASH),
+        ] {
+            let row = rows.iter().find(|row| row.name == name).unwrap_or_else(|| panic!("no {name}"));
+            assert_eq!(read_value(row, None, NOT_AVAILABLE), expected, "{name}");
+        }
+        assert!(rows.iter().all(|row| row.extra_bool("kernel_reading")));
+        assert!(x299_hwmon_rows(&root, &[], &[]).is_none(), "another board");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn z270_reads_kernel_scaled_rails_adc_inputs_fan_speed_and_duty() {

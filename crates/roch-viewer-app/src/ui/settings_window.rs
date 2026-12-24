@@ -654,7 +654,11 @@ impl SettingsWindow {
         }
 
         section(ui, &palette, "On screen");
-        ui.checkbox(&mut prefs.always_on_top, "Keep the windows above other programs");
+        let can_stay_on_top = super::window_tools::can_stay_on_top();
+        ui.add_enabled(can_stay_on_top, egui::Checkbox::new(&mut prefs.always_on_top, "Keep the windows above other programs"));
+        if !can_stay_on_top {
+            hint(ui, &palette, "On Wayland only your compositor can do this.");
+        }
         if super::window_tools::NATIVE_PLACEMENT {
             ui.horizontal(|ui| {
                 ui.label("Opacity");

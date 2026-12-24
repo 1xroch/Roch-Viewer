@@ -101,5 +101,6 @@ pub fn run() {
     if let Err(error) = result {
         eprintln!("Could not open the window: {error}");
     }
+    settings::finish_saving();
     rochviewer::intel::x299::finish_transfers();
 }

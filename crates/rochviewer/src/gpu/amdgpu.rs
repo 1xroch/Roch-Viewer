@@ -110,6 +110,61 @@ pub fn vram_vendor_name(word: &str) -> Option<String> {
     })
 }
 
+/// Where a device's sysfs directory says it sits.
+fn path_location(device: &Path) -> Option<PciLocation> {
+    let (segment, rest) = device.file_name()?.to_str()?.split_once(':')?;
+    let (bus, rest) = rest.split_once(':')?;
+    let (slot, function) = rest.split_once('.')?;
+    let hex = |text: &str| u8::from_str_radix(text, 16).ok();
+    (segment == "0000").then_some((hex(bus)?, hex(slot)?, hex(function)?))
+}
+
+/// Where [`device_path_for`]'s card sits. Two of the same card differ in
+/// nothing else, so what is read by location must start from the one its name
+/// and VBIOS were read from.
+pub fn location_for(device: u16, revision: u8) -> Option<PciLocation> {
+    path_location(&device_path_for(device, revision)?)
+}
+
+/// The highest clock in a `pp_dpm_*` table, in MHz: `3: 1249Mhz *`.
+fn highest_clock(table: &str) -> Option<u32> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let clock = line.split_once(':')?.1.trim().trim_end_matches('*').trim();
+            clock.to_ascii_lowercase().strip_suffix("mhz")?.trim().parse().ok()
+        })
+        .max()
+}
+
+/// Transfers a pin makes for each cycle of the memory clock the driver reports,
+/// for the types whose reported clock has been seen against the sold speed.
+fn transfers_per_clock(vram_type: u32) -> Option<u32> {
+    // The bench's 20 Gbps modules report 1249 MHz.
+    (vram_type_name(vram_type) == Some("GDDR6")).then_some(16)
+}
+
+/// The most the memory can move, as the NVIDIA row writes it.
+fn bandwidth_text(info: DeviceInfo, memory_mhz: u32) -> Option<String> {
+    let megabits = f64::from(memory_mhz * transfers_per_clock(info.vram_type)?);
+    (info.vram_bit_width != 0 && memory_mhz != 0)
+        .then(|| format!("{:.1} GB/s", megabits * f64::from(info.vram_bit_width) / 8.0 / 1000.0))
+}
+
+/// What the card is sold with: its board power limit before anyone moved it,
+/// and its memory bandwidth at the full memory clock.
+pub fn read_stock(location: Option<PciLocation>) -> (Option<String>, Option<String>) {
+    let Some(paths) = cached_hwmon(location) else { return (None, None) };
+    if !is_awake(&paths.device) {
+        return (None, None);
+    }
+    let watts = read_number::<i64>(paths.hwmon.join("power1_cap_default")).map(|microwatts| microwatts / 1_000_000);
+    let bandwidth = device_info(&paths.device).and_then(|info| {
+        bandwidth_text(info, highest_clock(&read(paths.device.join("pp_dpm_mclk"))?)?)
+    });
+    (watts.filter(|watts| *watts > 0).map(|watts| format!("{watts} W")), bandwidth)
+}
+
 fn read(path: impl AsRef<Path>) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
     let text = text.trim();
@@ -400,6 +455,18 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_is_the_full_memory_clock_over_the_whole_bus() {
+        // The X299 bench's RX 7900 XT, sold as 20 Gbps and 800 GB/s.
+        let table = "0: 96Mhz *\n1: 456Mhz \n2: 772Mhz \n3: 1249Mhz \n";
+        assert_eq!(highest_clock(table), Some(1249));
+        assert_eq!(highest_clock(""), None);
+        let info = DeviceInfo { compute_units: 84, vram_type: 9, vram_bit_width: 320 };
+        assert_eq!(bandwidth_text(info, 1249).as_deref(), Some("799.4 GB/s"));
+        assert_eq!(bandwidth_text(DeviceInfo { vram_type: 6, ..info }, 1249), None, "HBM's clock is not known here");
+        assert_eq!(bandwidth_text(DeviceInfo { vram_bit_width: 0, ..info }, 1249), None);
+    }
+
+    #[test]
     fn an_empty_answer_is_no_reading() {
         let info = parse_device_info(&[0u8; DEVICE_INFO_SIZE]);
         assert_eq!(info.shaders(), None);
@@ -409,6 +476,9 @@ mod tests {
     #[test]
     fn a_location_becomes_its_sysfs_path() {
         assert_eq!(location_path((0x04, 0, 0)), Path::new("/sys/bus/pci/devices/0000:04:00.0"));
+        assert_eq!(path_location(&location_path((0x67, 0x1f, 3))), Some((0x67, 0x1f, 3)));
+        assert_eq!(path_location(Path::new("/sys/bus/pci/devices/0001:04:00.0")), None, "another segment");
+        assert_eq!(path_location(Path::new("/sys/bus/pci/devices")), None);
     }
 
     #[test]

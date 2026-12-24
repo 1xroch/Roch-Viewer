@@ -27,10 +27,10 @@ A read-only tool for memory timings, hardware details and live telemetry on Inte
 | Intel LGA1851 (Z890) | DDR5 | Yes | Yes, tested on hardware |
 | Intel LGA1700 (Z690/Z790) | DDR5 and DDR4 | Yes | Yes, not yet tested on hardware |
 | [Intel Z270](docs/z270.md) with Skylake or Kaby Lake | DDR4 | Tested on STRIX Z270E with i5-7600K | Hardware validation pending |
-| Intel X299 (LGA2066) with Skylake-X or Cascade Lake-X | DDR4 | Tested on MSI X299 PRO with i9-10900X | Timings only, without SPD or RTT; not yet tested |
+| Intel X299 (LGA2066) with Skylake-X or Cascade Lake-X | DDR4 | Tested on MSI X299 PRO with i9-10900X | Tested on the same machine, except the board's sensors read directly from the chip |
 | AMD AM5 (Ryzen 9000, with Ryzen 7000 experimental) | DDR5 | Yes | Yes, not yet tested on hardware |
 
-Linux hardware testing so far covers LGA1851.
+Linux hardware testing so far covers LGA1851 and X299.
 
 ## Z270 on Windows
 

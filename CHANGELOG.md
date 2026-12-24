@@ -1,5 +1,19 @@
 # Changelog
 
+### Unreleased
+
+- Linux: the board's voltages, temperatures and fans are read on the chips of the X299 and Z270 boards. The helper only knew the Z790 one, and refused the others without a word, so every such row was blank.
+- Linux, X299: with the kernel's `nct6775` driver loaded, the board's rows are its readings instead of missing, LPCIO names the chip, and the notice about the driver is only shown where rows really are missing.
+- Linux, X299: SPD, serials, RTT and VREF DQ are read as on Windows. The helper now allows the memory-module bus the few commands a read takes, and nothing else. Tried on the MSI X299 PRO, as root and through the helper: the serials of all eight sticks matched the firmware's training data. Run `sudo rochviewer setup` again: a helper from before is passed over, and `setup --status` says so.
+- X299: System Info opens wide enough for its contents instead of growing just after it is shown.
+- Linux, Radeon: with two of the same card, every row describes the same one. The name and VBIOS came from the card driving the screen, and the link, Resizable BAR, address and live readings from the other.
+- Linux, Radeon: added the default board power limit and the memory bandwidth.
+- Settings are written in the order they were made, whole or not at all, and are no longer lost by closing the window right after a change.
+- Dragging Scale no longer leaves the window at the size of the step before.
+- A picked colour scheme, mode or column is written in a colour that reads on the accent.
+- Linux, Wayland: the window no longer closes when the mouse is unplugged, or switched away by a KVM, while it is over the window. The fault is in winit, which is now built from a copy with the fix (`vendor/README.md`).
+- Linux: row text is centred in its row, emoji fonts are no longer offered as fixed width, the Advanced dump has Unix line endings, and "Keep the windows above other programs" is greyed out on Wayland, where it did nothing.
+
 ### 1.2.1
 
 - Added Intel X299 (LGA2066) with Skylake-X and Cascade Lake-X: quad-channel DDR4 timings from each channel's own registers, SPD through the processor's two SMBus controllers (Windows only), package and DRAM power, and the MSI X299 PRO's rails, temperatures and fans. A value the channels disagree on is shown for every channel. SPD slot names follow the controller and address order, which the firmware's saved training data confirms on the bench.

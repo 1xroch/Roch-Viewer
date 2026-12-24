@@ -29,8 +29,8 @@ use crate::numfmt;
 #[cfg(windows)]
 use crate::system_identity::registry::RegKey;
 use crate::system_identity::{
-    AdapterIdentity, PcieLink, RegValue, adapter_identities, adapter_identity, board_vendor, find_display_path_for,
-    pcie_link, parse_int, trim_spaces, resizable_bar_megabytes,
+    AdapterIdentity, PcieLink, RegValue, adapter_identities, adapter_identity, board_vendor, find_display_path_at,
+    find_display_path_for, pcie_link, parse_int, trim_spaces, resizable_bar_megabytes,
 };
 use crate::wmi_util;
 
@@ -116,6 +116,10 @@ pub struct RadeonGpu {
     pub tmus: Option<u32>,
     pub memory_type: Option<String>,
     pub bus_width: Option<String>,
+    /// The board power limit the card ships with, and what its memory can move.
+    /// Linux only: the driver states both.
+    pub tdp: Option<String>,
+    pub bandwidth: Option<String>,
     pub resizable_bar: Option<String>,
     pub pcie_link: Option<String>,
     pub driver_version: Option<String>,
@@ -151,6 +155,8 @@ impl RadeonGpu {
             "tmus" => number(self.tmus.map(i64::from)),
             "memory_type" => text(&self.memory_type),
             "bus_width" => text(&self.bus_width),
+            "tdp" => text(&self.tdp),
+            "bandwidth" => text(&self.bandwidth),
             "resizable_bar" => text(&self.resizable_bar),
             "pcie_link" => text(&self.pcie_link),
             "driver_version" => text(&self.driver_version),
@@ -259,6 +265,18 @@ fn driver_silicon(location: Option<crate::system_identity::PciLocation>) -> (Opt
 #[cfg(not(all(target_os = "linux", not(test))))]
 fn driver_silicon(_location: Option<crate::system_identity::PciLocation>) -> (Option<u32>, Option<String>) {
     (None, None)
+}
+
+/// Where the card the driver's own answers above came from sits, where that can
+/// be told before the walk.
+#[cfg(target_os = "linux")]
+fn driver_location(identity: &AdapterIdentity) -> Option<crate::system_identity::PciLocation> {
+    crate::gpu::amdgpu::location_for(identity.device_id, identity.revision)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn driver_location(_identity: &AdapterIdentity) -> Option<crate::system_identity::PciLocation> {
+    None
 }
 
 /// Render the adapter's memory the way a card is sold.
@@ -427,10 +445,17 @@ pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, 
     // The card the PNP id named, not the first AMD display function the walk
     // reaches: beside a Ryzen's integrated graphics those are two cards, and
     // the BAR, the link and ADL's memory below would describe the other one.
-    let path = crate::intel::x299::root_buses()
-        .into_iter()
-        .find_map(|bus| find_display_path_for(AMD_VENDOR_ID, Some(identity.device_id), bus, 0));
-    let location = path.as_ref().and_then(|path| path.last().copied());
+    //
+    // Nor the first with its device ID, where the driver can say which one the
+    // name and the VBIOS were read from: two of the same card share that ID.
+    let known = driver_location(&identity);
+    let path = match known {
+        Some(location) => find_display_path_at(AMD_VENDOR_ID, location),
+        None => crate::intel::x299::root_buses()
+            .into_iter()
+            .find_map(|bus| find_display_path_for(AMD_VENDOR_ID, Some(identity.device_id), bus, 0)),
+    };
+    let location = known.or_else(|| path.as_ref().and_then(|path| path.last().copied()));
     found.location = location;
     found.pci_address = location.map(|(bus, dev, func)| format!("0000:{bus:02x}:{dev:02x}.{func}"));
     if let Some(bar) = resizable_bar_text(resizable_bar_megabytes(location)) {
@@ -468,6 +493,10 @@ pub fn read_gpu(pnp_device_ids: Option<&[String]>) -> Result<Option<RadeonGpu>, 
     }
     if bus_width.is_some() {
         found.bus_width = bus_width;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        (found.tdp, found.bandwidth) = crate::gpu::amdgpu::read_stock(location);
     }
     Ok(Some(found))
 }

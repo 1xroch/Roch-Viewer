@@ -104,6 +104,8 @@ fn gpu_card(json: &Json) -> Option<RadeonGpu> {
         tmus: number("tmus").map(|value| value as u32),
         memory_type: text("memory_type"),
         bus_width: text("bus_width"),
+        tdp: None,
+        bandwidth: None,
         resizable_bar: text("resizable_bar"),
         pcie_link: text("pcie_link"),
         driver_version: text("driver_version"),
