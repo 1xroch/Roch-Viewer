@@ -1,8 +1,18 @@
-# Roch Viewer 1.2.1
+# Roch Viewer 1.2.2
 
 A read-only tool for memory timings, hardware details and live telemetry on Intel and AMD, on Windows and Linux. Built in Rust, with customizable themes and Summary layouts.
 
 ![Roch Viewer 1.2.0 showing DDR4-2400 timings on a STRIX Z270E GAMING](assets/screenshots/z270-summary.png)
+
+## What's new in 1.2.2
+
+- **AMD AM5 on Linux:** run on real hardware for the first time, a Ryzen 7 9850X3D on an X870 AORUS TACHYON ICE. AGESA is read, and the rows that need a boot option say so.
+- **NVIDIA cards on Linux:** code name, unit counts, clocks, memory maker and bandwidth, and core voltage.
+- **Intel X299 on Linux:** SPD, serials, RTT, VREF DQ and the board's sensors, as on Windows.
+- **DDR5 voltages stay right** while another tool, such as Roch CPU, reads the same module.
+- **Fixes:** on Wayland the window no longer closes when the mouse is unplugged or switched away by a KVM, settings are no longer lost by closing the window right after a change, and the Scale slider no longer runs away from the mouse.
+
+The full list is in the [changelog](CHANGELOG.md).
 
 ## What's new in 1.2.1
 
@@ -11,15 +21,6 @@ A read-only tool for memory timings, hardware details and live telemetry on Inte
 - **RTT and VREF on X299:** RTT WR, NOM and PARK and the VREF DQ steps your BIOS last trained with, plus FSB:DRAM and CAS latency in ns.
 - **Fixes:** the X299 PRO's sensor chip is read with the right protocol, and Radeon cards on X299 show their PCIe link, Resizable BAR and bus address.
 
-
-## What's new in 1.2.0
-
-- **Intel Z270 DDR4 support:** controller timings, SPD comparison, rank/byte training, DDR4 MR2/MR6 comparisons, board voltages, rail history, and multi-GPU NVIDIA readings.
-- **Per-tab window sizes & tighter defaults:** set custom width and height per tab in Settings, with more compact default layouts for Summary, Training, RTL, and Voltages.
-- **Configurable screenshot folder:** choose, open, or reset the screenshot save directory in Settings.
-- **Motherboard-focused Telemetry & titlebar fix:** Telemetry cleanly shows all motherboard sensors (leaving full GPU/system monitoring to Roch Monitor), and fixed the dark/light titlebar flash when opening Telemetry or Advanced windows.
-- **GPU Info parity & performance:** aligned GPU System Info rows with Roch GPU, made startup and tab switching significantly faster (instant same-frame resize/repaint, lock-free snapshots, CPUID+SMBIOS detection), and trimmed idle CPU/RAM usage and binary size.
-
 ## Supported platforms
 
 | Platform | Memory | Windows | Linux |
@@ -27,10 +28,10 @@ A read-only tool for memory timings, hardware details and live telemetry on Inte
 | Intel LGA1851 (Z890) | DDR5 | Yes | Yes, tested on hardware |
 | Intel LGA1700 (Z690/Z790) | DDR5 and DDR4 | Yes | Yes, not yet tested on hardware |
 | [Intel Z270](docs/z270.md) with Skylake or Kaby Lake | DDR4 | Tested on STRIX Z270E with i5-7600K | Hardware validation pending |
-| Intel X299 (LGA2066) with Skylake-X or Cascade Lake-X | DDR4 | Tested on MSI X299 PRO with i9-10900X | Tested on the same machine, except the board's sensors read directly from the chip |
-| AMD AM5 (Ryzen 9000, with Ryzen 7000 experimental) | DDR5 | Yes | Yes, not yet tested on hardware |
+| Intel X299 (LGA2066) with Skylake-X or Cascade Lake-X | DDR4 | Tested on MSI X299 PRO with i9-10900X | Tested on the same machine, with the board's sensors read through the kernel's `nct6775` driver |
+| AMD AM5 (Ryzen 9000, with Ryzen 7000 experimental) | DDR5 | Yes | Yes, tested on hardware; [some rows need a boot option](docs/linux.md#am5-rows-that-stay-blank) |
 
-Linux hardware testing so far covers LGA1851 and X299.
+Linux hardware testing so far covers LGA1851, X299 and AM5 (a Ryzen 7 9850X3D on an X870 board).
 
 ## Z270 on Windows
 

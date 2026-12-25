@@ -75,7 +75,7 @@ use crate::hardware::pci_mcfg::{McfgAllocation, default_allocation, ecam_address
 use crate::hardware::{self, Hardware, KernelSmbus};
 use crate::memo::Memo;
 use crate::memory::ddr5_telemetry::{
-    BusMutex, NamedBusMutex, SmbusError, SmbusOptions, SmbusReader, SpdBytes, monotonic, sleep_seconds,
+    BusGuard, BusMutex, NamedBusMutex, SmbusError, SmbusOptions, SmbusReader, SpdBytes, monotonic, sleep_seconds,
 };
 
 // Mutex the mainstream monitoring tools take before driving SMBus.
@@ -508,6 +508,9 @@ impl PchSmbusReader {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = message;
     }
 
+    /// This reader's own lock. Always taken after the bus mutex: a thread keeping the bus over several
+    /// transfers ([`SmbusReader::exclusive`]) has that one already, so taking this first would leave it
+    /// and another thread waiting for each other.
     fn hold(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -565,8 +568,8 @@ impl PchSmbusReader {
                 "SMBus address 0x{address:02X} is outside the thermal-sensor range"
             )));
         }
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         self.read_word_locked(address, register)
     }
 
@@ -583,8 +586,8 @@ impl PchSmbusReader {
             )));
         }
         check_controller(controller_offset)?;
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         self.read_byte_locked(address, register)
     }
 
@@ -613,8 +616,8 @@ impl PchSmbusReader {
         }
         check_controller(controller_offset)?;
         let mut values = SpdBytes::new();
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         let original_page = self.read_byte_locked(address, SPD_HUB_PAGE_REGISTER)?;
         let mut current_page: Option<i64> = None;
         let result = (|| -> Result<(), SmbusError> {
@@ -671,8 +674,8 @@ impl PchSmbusReader {
         }
 
         let mut values = SpdBytes::new();
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         let mut current_page: Option<i64> = None;
         let result = (|| -> Result<(), SmbusError> {
             for position in offset..offset + length {
@@ -721,8 +724,8 @@ impl PchSmbusReader {
             )));
         }
         check_controller(controller_offset)?;
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         self.write_byte_locked(address, register, value)
     }
 
@@ -784,8 +787,8 @@ impl PchSmbusReader {
         if !SPD_HUB_ADDRESSES.contains(&address) {
             return Err(SmbusError::Refused(format!("0x{address:02X} is not an SPD hub address")));
         }
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         self.select_page_locked(address, page)
     }
 
@@ -795,8 +798,8 @@ impl PchSmbusReader {
         if !(0 <= page && page < DDR4_SPD_PAGE_SELECT_ADDRESSES.len() as i64) {
             return Err(SmbusError::Refused("DDR4 SPD page must be 0 or 1".into()));
         }
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         self.select_ddr4_spd_page_locked(page)
     }
 
@@ -879,6 +882,10 @@ impl PchSmbusReader {
 impl SmbusReader for PchSmbusReader {
     fn is_driver_open(&self) -> bool {
         self.io.is_driver_open()
+    }
+
+    fn exclusive(&self) -> Result<Option<BusGuard>, SmbusError> {
+        self.mutex.acquire().map(Some)
     }
 
     fn read_byte(&self, address: u8, register: u8, controller: u8) -> Result<u8, SmbusError> {

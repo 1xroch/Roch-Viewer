@@ -47,7 +47,7 @@ use crate::sensors::voltage_rails::{rail_by_key, validate_voltage};
 
 use super::smu_clocks::{
     ADDRESS_REQUEST_ARGUMENTS, EXPECTED_TABLE_VERSION, PM_TABLE_LENGTH, RSMU_PBO_SCALAR_COMMAND,
-    RSMU_TABLE_ADDRESS_COMMAND, RSMU_TABLE_TRANSFER_COMMAND, RsmuAccess, RsmuClockReader, RsmuOptions,
+    RSMU_TABLE_ADDRESS_COMMAND, RsmuAccess, RsmuClockReader, RsmuOptions,
     check_cpu_gate, decode_table_float, shared_rsmu_access,
 };
 use super::smn::RSMU_TABLE_VERSION_COMMAND;
@@ -177,6 +177,9 @@ pub struct SmuVoltages {
     pub values: BTreeMap<&'static str, f64>,
 }
 
+/// How often a table that came without one of the rails is asked for again.
+const MISSING_RAIL_TRANSFERS: u32 = 2;
+
 /// Decode one PM-table dword as a little-endian float in volts.
 pub fn decode_voltage_float(raw_dword: u32) -> Result<f64, String> {
     decode_table_float(raw_dword, "voltage", true)
@@ -261,7 +264,7 @@ impl RsmuVoltageReader {
                 )));
             }
             let base = self.request_table_base()?;
-            self.command(RSMU_TABLE_TRANSFER_COMMAND, &ZERO_ARGUMENTS)?;
+            self.transfer_table()?;
             let read_dword = |address: u64| self.access.read_phys_dword(address);
             Ok((version, base, decode(&read_dword, base)?))
         };
@@ -287,7 +290,21 @@ impl RsmuVoltageReader {
         }
 
         let decode = |read_dword: &dyn Fn(u64) -> HwResult<u32>, base: u64| {
-            let values = decode_voltages(read_dword, base, Some(offsets));
+            let mut values = decode_voltages(read_dword, base, Some(offsets));
+            // Every confirmed rail is in every table, so one that is missing
+            // was not filled in yet: the first table read after a restart came
+            // without the VDDG pair, and the Summary and the Voltages tab kept
+            // the two dashes. Ask again, and keep what is there either way.
+            for _ in 0..MISSING_RAIL_TRANSFERS {
+                if values.len() == offsets.len() {
+                    break;
+                }
+                self.pause(0.003);
+                if self.transfer_table().is_err() {
+                    break;
+                }
+                values.extend(decode_voltages(read_dword, base, Some(offsets)));
+            }
             if values.is_empty() {
                 return Err(HwError::new("no rail decoded inside its valid range"));
             }
@@ -667,18 +684,44 @@ mod tests {
         RsmuVoltageReader::with_options(mailbox, options).unwrap()
     }
 
+    /// Every confirmed rail, as one table holds them.
+    fn full_table() -> Vec<(u64, u32)> {
+        [(0x0D8, 1.02f32), (0x0C4, 1.36), (0x434, 0.7992), (0x40C, 0.9031), (0x414, 0.9029), (0x0E8, 1.1)]
+            .map(|(offset, volts)| (offset, as_dword(volts)))
+            .to_vec()
+    }
+
     #[test]
     fn a_full_run_decodes_the_confirmed_rails() {
-        let mailbox = Arc::new(FakeMailbox::new(
-            EXPECTED_TABLE_VERSION,
-            0x2000_0000,
-            &[(0x0D8, 0x3F99_F7C5), (0x434, 0x3F86_1D28)],
-        ));
+        let mailbox = Arc::new(FakeMailbox::new(EXPECTED_TABLE_VERSION, 0x2000_0000, &full_table()));
         let result = voltage_reader(mailbox.clone()).read_voltages(None).unwrap();
         assert_eq!(result.version, EXPECTED_TABLE_VERSION);
         assert_eq!(result.table_base, 0x2000_0000);
-        assert_eq!(result.values.keys().copied().collect::<Vec<_>>(), vec!["cldo_vddq", "vddcr_soc"]);
+        assert_eq!(
+            result.values.keys().copied().collect::<Vec<_>>(),
+            vec!["cdd_misc", "cldo_vddq", "vddcr_soc", "vddcr_vdd", "vddg_ccd", "vddg_iod"]
+        );
         assert_eq!(mailbox.commands(), vec![0x05, 0x04, 0x03]);
+    }
+
+    /// The first table read after a restart came without the VDDG pair, on a 9850X3D.
+    #[test]
+    fn a_rail_the_firmware_has_not_filled_in_yet_is_asked_for_again() {
+        let mailbox = Arc::new(FakeMailbox::new(EXPECTED_TABLE_VERSION, 0x2000_0000, &full_table()));
+        *mailbox.late.lock().unwrap() = (vec![0x40C, 0x414], 2);
+        let values = voltage_reader(mailbox.clone()).read_voltages(None).unwrap().values;
+        assert_eq!(format_volts(values["vddg_iod"]), "0.903 V");
+        assert_eq!(values.len(), CONFIRMED_VOLTAGE_OFFSETS.len());
+        assert_eq!(mailbox.commands(), vec![0x05, 0x04, 0x03, 0x03]);
+    }
+
+    #[test]
+    fn a_rail_that_never_comes_costs_two_more_transfers_and_keeps_the_others() {
+        let mailbox =
+            Arc::new(FakeMailbox::new(EXPECTED_TABLE_VERSION, 0x2000_0000, &[(0x0D8, 0x3F99_F7C5), (0x434, 0x3F86_1D28)]));
+        let result = voltage_reader(mailbox.clone()).read_voltages(None).unwrap();
+        assert_eq!(result.values.keys().copied().collect::<Vec<_>>(), vec!["cldo_vddq", "vddcr_soc"]);
+        assert_eq!(mailbox.commands(), vec![0x05, 0x04, 0x03, 0x03, 0x03]);
     }
 
     #[test]

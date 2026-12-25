@@ -196,10 +196,11 @@ pub fn find_agesa_version(
 /// Live helper using the driver's MapPhysToLin path, over the default window.
 pub fn read_agesa_version_inpout() -> String {
     // On Linux `/dev/mem` refuses all System RAM ranges, so scanning 16 MiB
-    // would only produce 64 refused IPC round-trips and stderr lines.
+    // would only produce 64 refused IPC round-trips and stderr lines. The
+    // SMBIOS table carries the same marked string.
     #[cfg(target_os = "linux")]
     if !cfg!(test) {
-        return String::new();
+        return crate::wmi_util::real::smbios_bytes().map(|table| parse_marked_version(&table)).unwrap_or_default();
     }
     find_agesa_version(
         crate::hardware::read::read_physical_memory,
@@ -214,6 +215,13 @@ mod tests {
     use super::*;
 
     // -- AgesaParseTest (test_am5_clocks_agesa.py) ---------------------------
+
+    /// As the X870 AORUS TACHYON ICE has it, in a type 40 structure of its SMBIOS table.
+    #[test]
+    fn the_smbios_table_carries_the_marked_version() {
+        let table = b"\x28\x0e\x28\x00\x01\x0a\x00\x00\x00\x00\x01\x00\x00\x00AGESA!V9 ComboAm5PI 1.2.0.3e Patch A\x00\x00";
+        assert_eq!(parse_marked_version(table), "ComboAm5PI 1.2.0.3e Patch A");
+    }
 
     #[test]
     fn parse_agesa_v9_marker() {

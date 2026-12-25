@@ -1,17 +1,28 @@
 # Changelog
 
-### Unreleased
+### 1.2.2
 
+- Linux, NVIDIA: the code name, unit counts, clocks, memory maker and bandwidth, and core voltage are read, through the NVAPI library in NVIDIA's own driver. They were blank, as only NVML was asked. Tried on an RTX 5070 Ti.
+- AM5, NVIDIA: added the fan's speed in RPM, and the memory temperature and hot spot where the driver gives them. An RTX 50 card has no hot spot row.
+- NVIDIA: with more than one card, the rows NVAPI answers describe the same card as the rest. The two libraries order the cards differently.
+- Linux, AM5: the window and `dump` say why FCLK, UCLK, the SMU's readings and the training data are blank, and what fills them in, when the kernel keeps the firmware's memory closed. Tried on an X870 AORUS TACHYON ICE with a Ryzen 7 9850X3D.
+- Linux, AM5: AGESA is read from the firmware's SMBIOS table. It was always blank, as it was only looked for in RAM, which Linux keeps closed.
+- AM5: a table read the SMU refuses for a moment, as it does while another tool changes a limit or reads the same table, is asked for again at once. A table that comes without one of the rails, as the first after a restart did with VDDG CCD and VDDG IOD, is too: the Summary and Voltages kept their dashes.
+- DDR5: a module's VDD, VDDQ and VPP are no longer mixed up while another tool, such as Roch CPU, reads the same module. Its converter is shared, and the bus is now held from choosing a rail to reading it.
 - Linux: the board's voltages, temperatures and fans are read on the chips of the X299 and Z270 boards. The helper only knew the Z790 one, and refused the others without a word, so every such row was blank.
 - Linux, X299: with the kernel's `nct6775` driver loaded, the board's rows are its readings instead of missing, LPCIO names the chip, and the notice about the driver is only shown where rows really are missing.
 - Linux, X299: SPD, serials, RTT and VREF DQ are read as on Windows. The helper now allows the memory-module bus the few commands a read takes, and nothing else. Tried on the MSI X299 PRO, as root and through the helper: the serials of all eight sticks matched the firmware's training data. Run `sudo rochviewer setup` again: a helper from before is passed over, and `setup --status` says so.
 - X299: System Info opens wide enough for its contents instead of growing just after it is shown.
 - Linux, Radeon: with two of the same card, every row describes the same one. The name and VBIOS came from the card driving the screen, and the link, Resizable BAR, address and live readings from the other.
 - Linux, Radeon: added the default board power limit and the memory bandwidth.
-- Settings are written in the order they were made, whole or not at all, and are no longer lost by closing the window right after a change.
-- Dragging Scale no longer leaves the window at the size of the step before.
+- Settings are written in the order they were made, whole or not at all, and are no longer lost by closing the window right after a change. A save that fails is tried again with the next one.
+- Scale is applied when its slider is let go. Each step resized the window under the mouse, so the slider ran away from it.
+- Escape closes an open colour picker before the Settings window, and "Reset all" also turns off opening Telemetry at start.
+- Telemetry: rows that fold open, such as the processor's cores, sit right below the row they belong to.
+- `dump` refuses an option it does not know instead of writing a file with that name.
 - A picked colour scheme, mode or column is written in a colour that reads on the accent.
 - Linux, Wayland: the window no longer closes when the mouse is unplugged, or switched away by a KVM, while it is over the window. The fault is in winit, which is now built from a copy with the fix (`vendor/README.md`).
+- Linux: the helper no longer ends on Ctrl+C or a closing session before the window does, which on X299 could leave the firmware's polling of the modules' temperatures stopped.
 - Linux: row text is centred in its row, emoji fonts are no longer offered as fixed width, the Advanced dump has Unix line endings, and "Keep the windows above other programs" is greyed out on Wayland, where it did nothing.
 
 ### 1.2.1

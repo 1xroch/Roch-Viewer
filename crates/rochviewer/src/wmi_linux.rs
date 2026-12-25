@@ -75,11 +75,16 @@ fn with_text(object: WmiObject, field: &str, value: Option<String>) -> WmiObject
     }
 }
 
-fn smbios_table() -> Option<Vec<SmbiosStructure>> {
+/// The raw SMBIOS table, which only root may read.
+pub fn smbios_bytes() -> Option<Vec<u8>> {
     if cfg!(test) {
         return None;
     }
-    hw().read_firmware_file(DMI_TABLE).ok().map(|table| parse_smbios(&table))
+    hw().read_firmware_file(DMI_TABLE).ok()
+}
+
+fn smbios_table() -> Option<Vec<SmbiosStructure>> {
+    smbios_bytes().map(|table| parse_smbios(&table))
 }
 
 /// The generation, from the SPD drivers the kernel bound: all there is without

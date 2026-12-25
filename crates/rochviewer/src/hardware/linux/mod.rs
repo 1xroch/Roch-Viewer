@@ -93,6 +93,18 @@ fn open_uncached() -> Result<Arc<dyn Hardware>, String> {
     proxy::start().map(|proxy| Arc::new(proxy) as Arc<dyn Hardware>)
 }
 
+/// Whether the kernel keeps the firmware's own memory at `address` closed, to
+/// root too.
+///
+/// A kernel built with CONFIG_IO_STRICT_DEVMEM, as most are, refuses `/dev/mem`
+/// for every range something has claimed, and it claims the gaps beside its own
+/// memory itself. On AM5 the SMU's power table and the firmware's training
+/// record are in those. `iomem=relaxed` on the kernel command line opens them.
+pub fn keeps_firmware_memory_closed(address: u64) -> bool {
+    let closed = std::io::Error::from_raw_os_error(libc::EPERM).to_string();
+    super::hw().read_phys(address, 4).is_err_and(|error| error.0.contains(&closed))
+}
+
 pub fn is_root() -> bool {
     // SAFETY: geteuid takes nothing and cannot fail.
     unsafe { libc::geteuid() == 0 }

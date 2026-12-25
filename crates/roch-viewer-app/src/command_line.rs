@@ -31,6 +31,11 @@ pub fn run() -> Option<i32> {
     let first = arguments.first()?.as_str();
     Some(match first {
         HELPER_ARG => helper::serve(),
+        // A mistyped option is not a file to write.
+        "dump" if arguments.get(1).is_some_and(|file| file.starts_with('-')) => {
+            eprint!("dump takes a file name, not {}\n\n{USAGE}", arguments[1]);
+            2
+        }
         "dump" => dump(arguments.get(1).map(String::as_str)),
         "install" => crate::linux_install::install(&arguments[1..]),
         "uninstall" => crate::linux_install::uninstall(&arguments[1..]),
@@ -57,6 +62,9 @@ fn dump(path: Option<&str>) -> i32 {
         eprintln!("{problem}");
     }
     let backend = rochviewer::timings::load_active_backend();
+    if let Some(notice) = rochviewer::hardware::closed_memory_notice(backend.platform) {
+        eprintln!("{notice}");
+    }
     // Everything once, with the answers thrown away: clocks and power are rates
     // against an earlier reading, and read only once they would all come back blank.
     for row in &backend.rows {

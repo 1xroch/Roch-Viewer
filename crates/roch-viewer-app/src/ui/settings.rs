@@ -52,9 +52,14 @@ impl Saver {
         }
         // Re-read first: another window of this program may have saved since.
         let mut values = Settings::load_from(&self.path).values;
-        values.extend(queued);
+        values.extend(queued.clone());
         if let Err(error) = replace_file(&self.path, &Value::Object(values.clone()).to_string()) {
             eprintln!("Could not save settings: {error}");
+            // For the next save to take along, where nothing newer is waiting.
+            let mut waiting = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+            for (key, value) in queued {
+                waiting.entry(key).or_insert(value);
+            }
         }
         Some(values)
     }
@@ -72,10 +77,14 @@ fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
     name.push(format!(".{}.tmp", std::process::id()));
     let temporary = target.with_file_name(name);
     let written = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &target));
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+    let Err(error) = written else { return Ok(()) };
+    let _ = std::fs::remove_file(&temporary);
+    // A folder that takes no new file, or a file mounted on its own, can still
+    // be written the plain way.
+    if matches!(error.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ResourceBusy) {
+        return std::fs::write(&target, text);
     }
-    written
+    Err(error)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -238,6 +247,39 @@ mod tests {
         assert_eq!(reloaded.get("tab"), Some(&Value::from(199)));
         assert!(reloaded.get_bool("other"));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_save_that_failed_goes_with_the_next_one() {
+        let path = temp_path("failed");
+        let folder = path.parent().unwrap();
+        // A file where the folder belongs.
+        std::fs::write(folder, "").unwrap();
+        let saver = Saver::new(path.clone());
+        saver.queue(&[("tab", Value::from(1)), ("other", Value::from(true))]);
+        saver.flush();
+        std::fs::remove_file(folder).unwrap();
+        saver.queue(&[("tab", Value::from(2))]);
+        saver.flush();
+        let reloaded = Settings::load_from(&path);
+        assert_eq!(reloaded.get("tab"), Some(&Value::from(2)));
+        assert!(reloaded.get_bool("other"));
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_takes_no_new_file_still_saves() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_path("closed");
+        let folder = path.parent().unwrap();
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o500)).unwrap();
+        Settings::default().save_to(&path, "appearance_mode", Value::from("Dark"));
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(Settings::load_from(&path).appearance_mode(), "Dark");
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

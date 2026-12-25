@@ -126,6 +126,9 @@ pub const NVAPI_QUERIES: &[(&str, u32)] = &[
     // Core voltage. Undocumented, like the four above it, and confirmed the
     // same way: it returns 960000 uV where HWiNFO reads 0.960 V on this card.
     ("core_voltage", 0x465F9BCF),
+    // The temperature sensors behind the public one, as LibreHardwareMonitor
+    // and Roch GPU read them.
+    ("thermal_sensors", 0x65FE3AAD),
     // Published in NVIDIA's nvapi_interface.h.
     ("pci_bus", 0x1BE0B8E5),
     ("pci_ids", 0x2DDFB66E),
@@ -172,6 +175,18 @@ struct NvapiVoltStatus {
 
 // 76 bytes, as ctypes sized it; the version word below is built from this.
 const _: () = assert!(std::mem::size_of::<NvapiVoltStatus>() == 76);
+
+/// The temperature sensors: 32 slots in 1/256 C, the ones asked for in `mask`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvapiThermalSensors {
+    version: u32,
+    mask: u32,
+    reserved: [i32; 8],
+    temperatures: [i32; 32],
+}
+
+const _: () = assert!(std::mem::size_of::<NvapiThermalSensors>() == 168);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -334,9 +349,12 @@ impl Nvapi {
         }
         #[cfg(not(test))]
         {
-            let library = load_library("nvapi64.dll")?;
+            // The Linux driver ships the same interface under its own name, from release 525 on. It
+            // leaves out a few entry points Windows has, which read as not answering.
+            const NAME: &str = if cfg!(windows) { "nvapi64.dll" } else { "libnvidia-api.so.1" };
+            let library = load_library(NAME)?;
             let query: QueryInterfaceFn = symbol(library, "nvapi_QueryInterface")
-                .ok_or_else(|| "nvapi64.dll has no nvapi_QueryInterface".to_string())?;
+                .ok_or_else(|| format!("{NAME} has no nvapi_QueryInterface"))?;
             Nvapi::resolve(query)
         }
     }
@@ -408,6 +426,20 @@ impl Nvapi {
         (status == 0).then_some(NvapiPciDevice { key, handle, revision })
     }
 
+    /// The card NVML's first one is, in NVAPI's own order. The two order cards
+    /// differently, so with more than one the PCI identity decides, and a card
+    /// not found by it goes without rather than showing another's readings.
+    fn device_for(&self, nvml_card: Option<NvidiaPciKey>) -> Option<usize> {
+        let devices: Vec<_> = self.gpus.iter().filter_map(|&handle| self.pci_device(handle)).collect();
+        match nvml_card {
+            Some(key) if !devices.is_empty() => {
+                matching_nvapi_device(key, std::iter::once(key), &devices).map(|device| device.handle)
+            }
+            // Nothing to compare: the only card there is, or none.
+            _ => (self.gpus.len() == 1).then(|| self.gpus[0]),
+        }
+    }
+
     /// The core rail in microvolts, or `None`.
     ///
     /// Shaped (handle, struct*) rather than the uint-out shape above, so it
@@ -430,6 +462,43 @@ impl Nvapi {
             return None;
         }
         if status.value_uv == 0 { None } else { Some(status.value_uv) }
+    }
+
+    /// The hot spot and the memory junction in Celsius, each `None` where the
+    /// card has no such sensor or this driver keeps it back.
+    ///
+    /// Which slot is which depends on the generation, NVML's `architecture`
+    /// (LibreHardwareMonitor's table, checked by Roch GPU on Ada and
+    /// Blackwell). Blackwell answers with two slots and no hot spot among them.
+    fn hidden_temperatures(&self, gpu: usize, architecture: Option<u32>) -> (Option<f64>, Option<f64>) {
+        let (hot_spot, memory) = match architecture {
+            Some(10) => (None, Some(2)),
+            Some(8) => (Some(1), Some(7)),
+            Some(6 | 7) => (Some(1), Some(9)),
+            _ => return (None, None),
+        };
+        let read = |slot: usize| {
+            let pointer = *self.resolved.get("thermal_sensors")?;
+            let mut sensors = NvapiThermalSensors {
+                version: std::mem::size_of::<NvapiThermalSensors>() as u32 | (2 << 16),
+                // The driver refuses a mask with a bit past its last sensor, so
+                // no more is asked for than the slot itself needs.
+                mask: (1 << (slot + 1)) - 1,
+                ..NvapiThermalSensors::default()
+            };
+            // SAFETY: resolved for the thermal-sensor entry point, of the
+            // (handle, struct*) shape.
+            let call: StructOutFn = unsafe { std::mem::transmute(pointer) };
+            // SAFETY: the handle came from NvAPI_EnumPhysicalGPUs and `sensors`
+            // is a live, versioned block of the size its version word states.
+            if unsafe { call(gpu as *mut c_void, (&mut sensors as *mut NvapiThermalSensors).cast()) } != 0 {
+                return None;
+            }
+            let celsius = f64::from(sensors.temperatures[slot]) / 256.0;
+            // 255 is an absent sensor's answer.
+            (celsius > 0.0 && celsius < 200.0).then_some(celsius)
+        };
+        (hot_spot.and_then(read), memory.and_then(read))
     }
 
     /// Call an entry point shaped (handle, char*), or return `None`.
@@ -485,6 +554,17 @@ struct NvmlUtilization {
 }
 
 const _: () = assert!(std::mem::size_of::<NvmlUtilization>() == 8);
+
+/// nvmlFanSpeedInfo_v1_t.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NvmlFanSpeed {
+    version: u32,
+    fan: u32,
+    rpm: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<NvmlFanSpeed>() == 12);
 
 const NVML_PCIE_UTIL_TX_BYTES: i32 = 0;
 const NVML_PCIE_UTIL_RX_BYTES: i32 = 1;
@@ -579,6 +659,7 @@ type NvmlDeviceKindUintFn = unsafe extern "C" fn(*mut c_void, i32, *mut u32) -> 
 type NvmlDeviceTextFn = unsafe extern "C" fn(*mut c_void, *mut c_char, u32) -> i32;
 type NvmlDeviceMemoryFn = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
 type NvmlDeviceUtilizationFn = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+type NvmlFanSpeedFn = unsafe extern "C" fn(*mut c_void, *mut NvmlFanSpeed) -> i32;
 type NvmlDevicePciFn = unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfo) -> i32;
 type NvmlDeviceFieldValuesFn = unsafe extern "C" fn(*mut c_void, i32, *mut NvmlCounterField) -> i32;
 
@@ -653,6 +734,17 @@ impl Nvml {
         (unsafe { read(device as *mut c_void, selector, &mut value) } == 0).then_some(value)
     }
 
+    /// The first fan's speed, from driver 565 on.
+    fn fan_rpm(&self, device: usize) -> Option<u32> {
+        let read: NvmlFanSpeedFn = self.function("nvmlDeviceGetFanSpeedRPM").ok()?;
+        let mut speed = NvmlFanSpeed {
+            version: std::mem::size_of::<NvmlFanSpeed>() as u32 | (1 << 24),
+            ..NvmlFanSpeed::default()
+        };
+        // SAFETY: the device came from NVML and `speed` is a live v1 block.
+        (unsafe { read(device as *mut c_void, &mut speed) } == 0).then_some(speed.rpm)
+    }
+
     fn max_operating_temperature(&self, device: usize) -> Option<u32> {
         const NVML_TEMPERATURE_THRESHOLD_GPU_MAX: i32 = 3;
         self.device_kind_uint(device, "nvmlDeviceGetTemperatureThreshold", NVML_TEMPERATURE_THRESHOLD_GPU_MAX)
@@ -709,9 +801,7 @@ fn load_nvml() -> Option<Nvml> {
         // Unit tests never load a vendor library.
         return None;
     }
-    // NVML is the same interface on Linux, with the driver. NVAPI is not there,
-    // so the rows only it can answer -- the code name, the core voltage -- are
-    // blank, which is what `Nvapi::open` failing already means.
+    // NVML is the same interface on Linux, with the driver.
     #[cfg(windows)]
     const NAMES: [&str; 2] = ["nvml.dll", "C:\\Program Files\\NVIDIA Corporation\\NVSMI\\nvml.dll"];
     #[cfg(not(windows))]
@@ -741,6 +831,13 @@ pub struct NvmlFacts {
     pub num_cores: Option<u32>,
     pub memory_bus_width: Option<u32>,
     pub model_name: Option<String>,
+}
+
+impl NvmlFacts {
+    fn pci_key(&self) -> Option<NvidiaPciKey> {
+        let bus = u32::from_str_radix(self.pci_address.as_deref()?.rsplit(':').nth(1)?, 16).ok()?;
+        Some(NvidiaPciKey { bus, device_id: self.pci_device_id?, subsystem_id: self.pci_subsystem_id.unwrap_or(0) })
+    }
 }
 
 pub const NVML_VBIOS_LENGTH: usize = 32;
@@ -1015,6 +1112,7 @@ fn read_gpu_uncached(pnp_device_ids: Option<&[String]>) -> Result<GpuInfo, Strin
     }
 
     let nvml = nvml_query()?;
+    let nvml_card = nvml.pci_key();
     if let Some(version) = nvml.driver_version.filter(|text| !text.is_empty()) {
         found.insert("driver_version", version);
     }
@@ -1062,7 +1160,9 @@ fn read_gpu_uncached(pnp_device_ids: Option<&[String]>) -> Result<GpuInfo, Strin
         return Ok(found);
     };
     let dev_id = pci.map(|p| p.device_id).or_else(|| nvml.pci_device_id.map(|w| (w >> 16) as u16));
-    gather_nvapi(&nvapi, nvapi.gpus[0], dev_id, &mut found);
+    if let Some(gpu) = nvapi.device_for(nvml_card) {
+        gather_nvapi(&nvapi, gpu, dev_id, &mut found);
+    }
     Ok(found)
 }
 
@@ -1172,6 +1272,8 @@ struct SensorSession {
     nvml: Nvml,
     /// The nvmlDevice_t, kept as an address.
     handle: Option<usize>,
+    /// The same card to NVAPI, looked up once.
+    nvapi_device: std::sync::OnceLock<Option<usize>>,
 }
 
 /// One live session: unset before the first attempt, `None` once it has
@@ -1192,7 +1294,7 @@ fn open_sensor_session() -> Option<Arc<SensorSession>> {
         return None;
     }
     let handle = nvml.device(0);
-    Some(Arc::new(SensorSession { nvml, handle }))
+    Some(Arc::new(SensorSession { nvml, handle, nvapi_device: Default::default() }))
 }
 
 pub(crate) struct NvidiaAdapter {
@@ -1272,10 +1374,7 @@ impl NvidiaAdapter {
             return AdapterSample { sampled_at: Instant::now(), readings: GpuSensors::new(), pcie_replays: None };
         };
         let nvml = &session.nvml;
-        let mut found = read_device_sensors(nvml, self.device, "MiB", || {
-            let handle = self.nvapi_device?;
-            nvapi_session()?.core_voltage_uv(handle)
-        });
+        let mut found = read_device_sensors(nvml, self.device, "MiB", || Some((nvapi_session()?, self.nvapi_device?)));
         if let Some(state) = nvml.device_uint(self.device, "nvmlDeviceGetPerformanceState").and_then(performance_state_text) {
             found.insert("GPU Performance State", state);
         }
@@ -1623,14 +1722,20 @@ pub fn read_gpu_sensors() -> GpuSensors {
     let Some(handle) = session.handle else {
         return GpuSensors::new();
     };
-    read_device_sensors(&session.nvml, handle, "MB", voltage_session_read)
+    read_device_sensors(&session.nvml, handle, "MB", || {
+        let nvapi = nvapi_session()?;
+        let card = session.nvapi_device.get_or_init(|| {
+            nvapi.device_for(session.nvml.device_pci_info(handle).as_ref().map(NvmlPciInfo::key))
+        });
+        Some((nvapi, (*card)?))
+    })
 }
 
 fn read_device_sensors(
     nvml: &Nvml,
     handle: usize,
     memory_unit: &str,
-    voltage: impl FnOnce() -> Option<u32>,
+    nvapi: impl FnOnce() -> Option<(Arc<Nvapi>, usize)>,
 ) -> GpuSensors {
     let mut found = GpuSensors::new();
     if read_session_sensors(nvml, handle, memory_unit, &mut found).is_err() {
@@ -1638,11 +1743,24 @@ fn read_device_sensors(
         return found;
     }
 
-    // Core voltage is NVAPI's, not NVML's. Its own session, opened once
-    // and kept: a card whose driver has NVML but not NVAPI still gets
-    // everything above.
-    if let Some(microvolts) = voltage().filter(|uv| *uv != 0) {
-        found.insert("GPU Core Voltage", format!("{:.3} V", microvolts as f64 / 1e6));
+    if let Some(rpm) = nvml.fan_rpm(handle) {
+        found.insert("GPU Fan", format!("{rpm} RPM"));
+    }
+
+    // Core voltage and the two hidden temperatures are NVAPI's, not NVML's. Its
+    // own session, opened once and kept: a card whose driver has NVML but not
+    // NVAPI still gets everything above.
+    if let Some((nvapi, gpu)) = nvapi() {
+        if let Some(microvolts) = nvapi.core_voltage_uv(gpu) {
+            found.insert("GPU Core Voltage", format!("{:.3} V", microvolts as f64 / 1e6));
+        }
+        let (hot_spot, memory) =
+            nvapi.hidden_temperatures(gpu, nvml.device_uint(handle, "nvmlDeviceGetArchitecture"));
+        for (label, celsius) in [("GPU Hot Spot", hot_spot), ("GPU Memory Junction", memory)] {
+            if let Some(celsius) = celsius {
+                found.insert(label, format!("{celsius:.0} °C"));
+            }
+        }
     }
     found
 }
@@ -1711,18 +1829,13 @@ fn read_session_sensors(nvml: &Nvml, handle: usize, memory_unit: &str, found: &m
     Ok(())
 }
 
-/// The NVAPI session the voltage row uses: unset before the first attempt,
+/// The NVAPI session those rows use: unset before the first attempt,
 /// `None` once it has failed, so a card without it is asked once rather than
 /// every tick.
 static NVAPI_SESSION: Memo<Option<Arc<Nvapi>>> = Memo::new();
 
 fn nvapi_session() -> Option<Arc<Nvapi>> {
     NVAPI_SESSION.get_or_init(|| Nvapi::open().ok().map(Arc::new))
-}
-
-fn voltage_session_read() -> Option<u32> {
-    let session = nvapi_session()?;
-    session.core_voltage_uv(session.gpus[0])
 }
 
 #[cfg(test)]

@@ -14,6 +14,13 @@ use super::protocol::{self, Request};
 /// Stdout is the protocol, so nothing else may be written to it; the parent
 /// closing its end is the normal way this stops.
 pub fn serve() -> i32 {
+    // Ctrl+C in the terminal the window was started from, and a session ending,
+    // reach the helper too. The window goes away of either, which ends this the
+    // way it always ends, with `Direct` putting back what it had stopped.
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: ignoring a signal installs no handler.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut input = stdin.lock();

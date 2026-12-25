@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::hardware::{self, Hardware, KernelSmbus};
 use crate::memory::ddr5_telemetry::{
-    BusMutex, NamedBusMutex, SmbusError, SmbusOptions, SmbusReader, SpdBytes, monotonic, sleep_seconds,
+    BusGuard, BusMutex, NamedBusMutex, SmbusError, SmbusOptions, SmbusReader, SpdBytes, monotonic, sleep_seconds,
 };
 
 // The mutex every mainstream monitoring tool takes before touching SMBus.
@@ -270,6 +270,9 @@ impl FchSmbusReader {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = message;
     }
 
+    /// This reader's own lock. Always taken after the bus mutex: a thread keeping the bus over several
+    /// transfers ([`SmbusReader::exclusive`]) has that one already, so taking this first would leave it
+    /// and another thread waiting for each other.
     fn hold(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -325,8 +328,8 @@ impl FchSmbusReader {
         if !CONTROLLER_OFFSETS.contains(&controller_offset) {
             return Err(SmbusError::Refused(format!("Unknown SMBus controller offset 0x{controller_offset:02X}")));
         }
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         self.read_byte_locked(address, register, controller_offset)
     }
 
@@ -409,8 +412,8 @@ impl FchSmbusReader {
             return Err(SmbusError::Refused(format!("Unknown SMBus controller offset 0x{controller_offset:02X}")));
         }
         check_page_value(address, register, value)?;
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         self.write_byte_locked(address, register, value, controller_offset)
     }
 
@@ -439,8 +442,8 @@ impl FchSmbusReader {
         if !CONTROLLER_OFFSETS.contains(&controller_offset) {
             return Err(SmbusError::Refused(format!("Unknown SMBus controller offset 0x{controller_offset:02X}")));
         }
-        let _lock = self.hold();
         let _bus = self.mutex.acquire()?;
+        let _lock = self.hold();
         let original_page = self.read_byte_locked(address, SPD_HUB_PAGE_REGISTER, controller_offset)?;
         let mut values = SpdBytes::new();
         let mut current_page: Option<i64> = None;
@@ -506,6 +509,10 @@ impl FchSmbusReader {
 impl SmbusReader for FchSmbusReader {
     fn is_driver_open(&self) -> bool {
         self.io.is_driver_open()
+    }
+
+    fn exclusive(&self) -> Result<Option<BusGuard>, SmbusError> {
+        self.mutex.acquire().map(Some)
     }
 
     fn read_byte(&self, address: u8, register: u8, controller: u8) -> Result<u8, SmbusError> {

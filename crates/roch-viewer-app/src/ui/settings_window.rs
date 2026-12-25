@@ -107,6 +107,8 @@ pub struct SettingsWindow {
     /// the other is picked.
     editing_dark: Option<bool>,
     hex: HashMap<String, String>,
+    /// The scale picked while its slider is still held.
+    scale: Option<f32>,
     confirm_reset: bool,
     summary: Arc<SummaryContext>,
     tab_defaults: Vec<(String, (f32, f32))>,
@@ -136,6 +138,7 @@ impl SettingsWindow {
             font_filter: String::new(),
             editing_dark: None,
             hex: HashMap::new(),
+            scale: None,
             confirm_reset: false,
             summary,
             tab_defaults,
@@ -150,7 +153,9 @@ impl SettingsWindow {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        if ui.ctx().input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+        // Escape first closes a colour picker left open, which looks after itself.
+        let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ui.ctx());
+        if escape || ui.ctx().input(|i| i.viewport().close_requested()) {
             self.open = false;
         }
         let palette = self.palette;
@@ -253,6 +258,10 @@ impl SettingsWindow {
                     let positions = prefs.positions.clone();
                     let summary_layouts = prefs.summary_layouts.clone();
                     *prefs = Prefs { positions, summary_layouts, ..Prefs::default() };
+                    // Kept beside the preferences rather than in them.
+                    if std::mem::take(&mut self.auto_open) {
+                        self.requests.auto_open = Some(false);
+                    }
                     self.hex.clear();
                     self.confirm_reset = false;
                 }
@@ -420,12 +429,17 @@ impl SettingsWindow {
     fn layout(&mut self, ui: &mut Ui, prefs: &mut Prefs) {
         let palette = self.palette;
         section(ui, &palette, "Scale");
-        let mut percent = (prefs.ui_scale * 100.0).round();
-        if ui
-            .add(egui::Slider::new(&mut percent, SCALE_RANGE.0 * 100.0..=SCALE_RANGE.1 * 100.0).step_by(5.0).fixed_decimals(0).suffix("%"))
-            .changed()
+        let mut percent = (self.scale.unwrap_or(prefs.ui_scale) * 100.0).round();
+        let slider =
+            ui.add(egui::Slider::new(&mut percent, SCALE_RANGE.0 * 100.0..=SCALE_RANGE.1 * 100.0).step_by(5.0).fixed_decimals(0).suffix("%"));
+        if slider.changed() {
+            self.scale = Some(percent / 100.0);
+        }
+        // Taken up when the slider is let go: scaling the window mid-drag moves the slider under the pointer.
+        if !slider.dragged()
+            && let Some(scale) = self.scale.take()
         {
-            prefs.ui_scale = percent / 100.0;
+            prefs.ui_scale = scale;
         }
         hint(ui, &palette, "Everything at once: text, buttons, spacing and the window itself.");
 

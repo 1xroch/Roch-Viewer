@@ -787,12 +787,28 @@ pub fn sensor_groups(backend: &Arc<Backend>, read: RowRead) -> Vec<SensorGroup> 
             });
         }
     }
+    for (_, readings) in &mut groups {
+        under_their_parents(readings);
+    }
     let rank = |title: &str| {
         let title = if title.starts_with("GPU ") { "Graphics" } else { title };
         SENSOR_GROUP_ORDER.iter().position(|t| *t == title).unwrap_or(SENSOR_GROUP_ORDER.len())
     };
     groups.sort_by_key(|(title, _)| rank(title));
     groups
+}
+
+/// Puts each row that folds into another right below it, wherever the profile
+/// listed it: opened, it would otherwise sit under some other row.
+fn under_their_parents(readings: &mut Vec<SensorReading>) {
+    let labels: HashSet<String> = readings.iter().map(|r| r.label.clone()).collect();
+    let (children, mut ordered): (Vec<_>, Vec<_>) =
+        readings.drain(..).partition(|r| r.parent.as_ref().is_some_and(|parent| labels.contains(parent)));
+    for child in children.into_iter().rev() {
+        let below = ordered.iter().position(|r| Some(&r.label) == child.parent.as_ref()).map_or(ordered.len(), |at| at + 1);
+        ordered.insert(below, child);
+    }
+    *readings = ordered;
 }
 
 /// The sensor rows the window holds back until they read.
@@ -2279,6 +2295,27 @@ mod tests {
         assert_eq!(titles, ["Clocks", "Voltages", "Errors", "Board"]);
         assert_eq!(groups[0].1[1].parent.as_deref(), Some("Core Effective Clock"));
         assert_eq!((groups[0].1[0].read)(), "<Bus Clock>");
+    }
+
+    #[test]
+    fn a_row_that_folds_sits_under_its_parent() {
+        let child = |name| sensor(name, "Clocks").with_extra(PARENT_ROW_KEY, Extra::Str("Core Effective Clock".into()));
+        let groups = sensor_groups(
+            &backend(vec![
+                sensor("Bus Clock", "Clocks"),
+                sensor("Core Effective Clock", "Clocks"),
+                sensor("Infinity Fabric Clock (FCLK)", "Clocks"),
+                child("CPU 0"),
+                child("CPU 1"),
+                sensor("Orphan", "Clocks").with_extra(PARENT_ROW_KEY, Extra::Str("Not Listed".into())),
+            ]),
+            named(),
+        );
+        let labels: Vec<&str> = groups[0].1.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            ["Bus Clock", "Core Effective Clock", "CPU 0", "CPU 1", "Infinity Fabric Clock (FCLK)", "Orphan"]
+        );
     }
 
     fn fan_rows() -> Vec<Row> {

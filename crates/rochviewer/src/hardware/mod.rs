@@ -219,6 +219,25 @@ pub fn driver_error() -> Option<String> {
     return Some("Register access is not available on this operating system.".into());
 }
 
+/// Why AM5's fabric clock, power, SMU voltage and training rows are blank while
+/// the rest reads, or `None` when they are not: on Linux the kernel can keep the
+/// memory they are in closed. Asks the hardware, so once, off the window's thread.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn closed_memory_notice(platform: crate::platform_profiles::Platform) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    if platform == crate::platform_profiles::Platform::Am5
+        && driver_error().is_none()
+        && linux::keeps_firmware_memory_closed(crate::amd::apob::DEFAULT_APOB_ADDRESSES[0])
+    {
+        return Some(
+            "This kernel keeps the memory with FCLK, UCLK, CPU power, SMU voltages and training closed, so those rows \
+             are blank. The boot option iomem=relaxed opens it."
+                .into(),
+        );
+    }
+    None
+}
+
 #[cfg(test)]
 mod error_text_tests {
     use super::*;

@@ -61,6 +61,18 @@ use super::smn::{
 pub const RSMU_TABLE_ADDRESS_COMMAND: u32 = 0x04;
 pub const RSMU_TABLE_TRANSFER_COMMAND: u32 = 0x03;
 
+/// What the mailbox answers: done, a prerequisite not met, busy.
+const RESPONSE_OK: u32 = 0x01;
+const RESPONSE_NOT_NOW: u32 = 0xFD;
+const RESPONSE_BUSY: u32 = 0xFC;
+
+/// How often a table transfer refused for the moment is asked for, 2 ms apart.
+const TRANSFER_ATTEMPTS: u32 = 25;
+
+fn refusal(command: u32, response: u32) -> HwError {
+    HwError(format!("RSMU command 0x{command:02X} returned 0x{response:08X}"))
+}
+
 // GetPBOScalar. The fourth and last permitted command, and the only one that
 // is not part of the PM-table sequence.
 //
@@ -559,15 +571,44 @@ impl RsmuClockReader {
     }
 
     pub(crate) fn command(&self, command: u32, arguments: &[u32; 6]) -> HwResult<()> {
+        match self.command_response(command, arguments)? {
+            RESPONSE_OK => Ok(()),
+            response => Err(refusal(command, response)),
+        }
+    }
+
+    /// One mailbox command, and what the firmware answered it with.
+    fn command_response(&self, command: u32, arguments: &[u32; 6]) -> HwResult<u32> {
         self.wait_for_response()?;
         self.access.clear_response()?;
         self.access.write_arguments(arguments)?;
         self.access.issue_command(command)?;
-        let response = self.wait_for_response()?;
-        if response != 1 {
-            return Err(HwError(format!("RSMU command 0x{command:02X} returned 0x{response:08X}")));
+        self.wait_for_response()
+    }
+
+    /// The reader's own clock, so a test does not wait.
+    pub(crate) fn pause(&self, seconds: f64) {
+        (self.sleep)(seconds);
+    }
+
+    /// Have the firmware fill the PM table.
+    ///
+    /// It refuses for a few milliseconds after another transfer or after a
+    /// limit was written (up to 6 ms on a 9850X3D), which is what another tool
+    /// at work looks like from here, so a refusal is asked again before it
+    /// fails the read.
+    pub(crate) fn transfer_table(&self) -> HwResult<()> {
+        let mut attempt = 1;
+        loop {
+            match self.command_response(RSMU_TABLE_TRANSFER_COMMAND, &ZERO_ARGUMENTS)? {
+                RESPONSE_OK => return Ok(()),
+                RESPONSE_NOT_NOW | RESPONSE_BUSY if attempt < TRANSFER_ATTEMPTS => {
+                    attempt += 1;
+                    self.pause(0.002);
+                }
+                response => return Err(refusal(RSMU_TABLE_TRANSFER_COMMAND, response)),
+            }
         }
-        Ok(())
     }
 
     /// Vendor check and selector capture, then `run`, then the guaranteed
@@ -622,7 +663,7 @@ impl RsmuClockReader {
         if base + layout.length > (1 << 48) {
             return Err(HwError::new("PM-table range is not mappable"));
         }
-        self.command(RSMU_TABLE_TRANSFER_COMMAND, &ZERO_ARGUMENTS)?;
+        self.transfer_table()?;
         let fclk = decode_clock_float(self.access.read_phys_dword(base + layout.fclk)?).map_err(HwError)?;
         let uclk = decode_clock_float(self.access.read_phys_dword(base + layout.uclk)?).map_err(HwError)?;
         let mclk = decode_clock_float(self.access.read_phys_dword(base + layout.mclk)?).map_err(HwError)?;
@@ -763,6 +804,10 @@ pub(crate) mod tests {
         base: u64,
         dwords: BTreeMap<u64, u32>,
         state: Mutex<MailboxState>,
+        /// Transfers still to be refused with 0xFD.
+        pub(crate) refusals: AtomicU32,
+        /// These offsets read zero until this many transfers were done.
+        pub(crate) late: Mutex<(Vec<u64>, usize)>,
     }
 
     use std::collections::BTreeMap;
@@ -774,6 +819,8 @@ pub(crate) mod tests {
                 base,
                 dwords: dwords.iter().copied().collect(),
                 state: Mutex::new(MailboxState { arg0: 0, arg1: 0, response: 1, commands: Vec::new(), selector: None }),
+                refusals: AtomicU32::new(0),
+                late: Mutex::default(),
             }
         }
 
@@ -815,7 +862,11 @@ pub(crate) mod tests {
                 state.arg0 = (self.base & 0xFFFF_FFFF) as u32;
                 state.arg1 = (self.base >> 32) as u32;
             }
-            state.response = 1;
+            let refused = command == RSMU_TABLE_TRANSFER_COMMAND && self.refusals.load(Ordering::SeqCst) > 0;
+            if refused {
+                self.refusals.fetch_sub(1, Ordering::SeqCst);
+            }
+            state.response = if refused { 0xFD } else { 1 };
             Ok(())
         }
         fn read_arg0(&self) -> HwResult<u32> {
@@ -828,7 +879,13 @@ pub(crate) mod tests {
             Ok(())
         }
         fn read_phys_dword(&self, address: u64) -> HwResult<u32> {
-            Ok(self.dwords.get(&(address - self.base)).copied().unwrap_or(0))
+            let offset = address - self.base;
+            let late = self.late.lock().unwrap();
+            let transfers = self.commands().iter().filter(|command| **command == RSMU_TABLE_TRANSFER_COMMAND).count();
+            if late.0.contains(&offset) && transfers < late.1 {
+                return Ok(0);
+            }
+            Ok(self.dwords.get(&offset).copied().unwrap_or(0))
         }
     }
 
@@ -838,6 +895,23 @@ pub(crate) mod tests {
             0x1000_0000,
             &[(offsets.0, as_dword(fclk)), (offsets.1, as_dword(uclk)), (offsets.2, as_dword(mclk))],
         ))
+    }
+
+    /// The firmware answers 0xFD to a transfer for a few milliseconds after another tool's, or after
+    /// a limit was written.
+    #[test]
+    fn a_transfer_refused_for_the_moment_is_asked_again() {
+        let mailbox = raphael_mailbox();
+        mailbox.refusals.store(3, Ordering::SeqCst);
+        let clocks = reader(mailbox.clone(), RAPHAEL_CLOCK_TABLES, Some(3000.0)).read_clocks().expect("the fourth transfer is taken");
+        assert_eq!(clocks.fclk_mhz, 2000.0);
+        assert_eq!(mailbox.commands(), [0x05, 0x04, 0x03, 0x03, 0x03, 0x03]);
+
+        // A lasting refusal still fails the read, and says with what.
+        mailbox.refusals.store(u32::MAX, Ordering::SeqCst);
+        let refused = reader(mailbox, RAPHAEL_CLOCK_TABLES, Some(3000.0));
+        assert_eq!(refused.read_clocks(), None);
+        assert!(refused.last_error().contains("0x000000FD"), "{}", refused.last_error());
     }
 
     fn raphael_mailbox() -> Arc<FakeMailbox> {

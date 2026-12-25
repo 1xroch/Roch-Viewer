@@ -536,7 +536,9 @@ impl PreBoot {
                     hardware::driver_path::find_driver().is_none(),
                 );
                 #[cfg(not(windows))]
-                let driver_notice = driver_notice.or_else(|| kernel_driver_notice(&backend.rows));
+                let driver_notice = driver_notice
+                    .or_else(|| kernel_driver_notice(&backend.rows))
+                    .or_else(|| hardware::closed_memory_notice(backend.platform));
                 (backend, summary, reader, driver_notice)
             })
             .ok();
@@ -610,7 +612,9 @@ impl TimingApp {
                     hardware::driver_path::find_driver().is_none(),
                 );
                 #[cfg(not(windows))]
-                let driver_notice = driver_notice.or_else(|| kernel_driver_notice(&backend.rows));
+                let driver_notice = driver_notice
+                    .or_else(|| kernel_driver_notice(&backend.rows))
+                    .or_else(|| hardware::closed_memory_notice(backend.platform));
                 (backend, summary, reader, driver_notice)
             });
         let tab_names = tab_names_for(&backend.rows);

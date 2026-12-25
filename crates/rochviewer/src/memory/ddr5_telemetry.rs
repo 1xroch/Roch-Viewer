@@ -114,6 +114,13 @@ fn missing(method: &str) -> SmbusError {
 pub trait SmbusReader: Send + Sync {
     fn is_driver_open(&self) -> bool;
 
+    /// Keep other tools off the bus until the result is dropped, for transfers
+    /// that only mean something together. This thread's own go on. `None` from
+    /// a transport with nothing to hold.
+    fn exclusive(&self) -> Result<Option<BusGuard>, SmbusError> {
+        Ok(None)
+    }
+
     /// Read one DDR5 device register with the Read Byte Data protocol.
     fn read_byte(&self, _address: u8, _register: u8, _controller: u8) -> Result<u8, SmbusError> {
         Err(missing("read_byte"))
@@ -455,6 +462,9 @@ pub fn read_adc_millivolts(
 ) -> Result<Option<u32>, SmbusError> {
     let sleep: &dyn Fn(f64) = sleep.unwrap_or(&sleep_seconds);
     let sample = || -> Result<u8, SmbusError> {
+        // One converter behind a selector: another tool selecting its own
+        // channel before the read makes this read that one.
+        let _bus = reader.exclusive()?;
         reader.write_byte(address, TELEMETRY_SELECT_REGISTER, select_byte(channel), controller)?;
         sleep(TELEMETRY_SETTLE_SECONDS);
         // First read is discarded; see TELEMETRY_SETTLE_SECONDS.
@@ -723,6 +733,14 @@ fn sample_slots_adc(
         let mut selected = vec![false; slots.len()];
         let mut any_selected = false;
         let selector = select_byte(channel);
+        // Held from the select to the read, and let go between channels. The
+        // converter is shared: with Roch CPU reading the same module, VPP came
+        // back as that tool's VDD.
+        let _bus = match reader.exclusive() {
+            Ok(held) => held,
+            Err(error) if error.is_transfer() => continue,
+            Err(error) => return Err(error),
+        };
         for (i, slot) in slots.iter().enumerate() {
             match reader.write_byte(slot.pmic, TELEMETRY_SELECT_REGISTER, selector, slot.controller) {
                 Ok(()) => {
@@ -1108,6 +1126,66 @@ mod tests {
                 hub_temperatures: BTreeMap::new(),
             }
         }
+    }
+
+    /// A bus other tools use: the converter may only be touched while it is held.
+    struct SharedBus {
+        reader: FakeReader,
+        held: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    struct Held(Arc<std::sync::atomic::AtomicU32>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.fetch_and(!1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl SharedBus {
+        fn assert_held(&self) {
+            assert_eq!(self.held.load(std::sync::atomic::Ordering::SeqCst) & 1, 1, "the converter was used with the bus let go");
+        }
+    }
+
+    impl SmbusReader for SharedBus {
+        fn is_driver_open(&self) -> bool {
+            true
+        }
+
+        /// Bit 0 says held; the rest counts how often it was taken.
+        fn exclusive(&self) -> Result<Option<BusGuard>, SmbusError> {
+            let before = self.held.fetch_add(3, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(before & 1, 0, "taken twice");
+            Ok(Some(Box::new(Held(self.held.clone()))))
+        }
+
+        fn write_byte(&self, address: u8, register: u8, value: u8, controller: u8) -> Result<(), SmbusError> {
+            self.assert_held();
+            self.reader.write_byte(address, register, value, controller)
+        }
+
+        fn read_byte(&self, address: u8, register: u8, controller: u8) -> Result<u8, SmbusError> {
+            self.assert_held();
+            self.reader.read_byte(address, register, controller)
+        }
+    }
+
+    #[test]
+    fn the_bus_is_held_from_selecting_a_channel_to_reading_it() {
+        let bus = SharedBus {
+            reader: FakeReader::new(BTreeMap::new(), ADC_CHANNELS.iter().map(|(_, channel)| (*channel, 100)).collect()),
+            held: Arc::default(),
+        };
+        let slot = DiscoveredSlot { channel: "A", hub: 0x51, pmic: 0x49, controller: 0, vendor: None, revision: None };
+        let still_held = bus.held.clone();
+        let settle = move |_: f64| assert_eq!(still_held.load(std::sync::atomic::Ordering::SeqCst) & 1, 1);
+        let sampled = sample_slots_adc(&bus, &[slot], Some(&settle)).unwrap();
+        assert!(sampled[0].vdd.is_some() && sampled[0].vpp.is_some());
+        // Once a channel, and let go in between so another tool gets its turn.
+        assert_eq!(bus.held.load(std::sync::atomic::Ordering::SeqCst), 2 * ADC_CHANNELS.len() as u32);
+        assert!(read_adc_millivolts(&bus, 0x49, ADC_CHANNELS[0].1, 0, Some(&settle)).unwrap().is_some());
+        assert_eq!(bus.held.load(std::sync::atomic::Ordering::SeqCst) & 1, 0);
     }
 
     impl SmbusReader for FakeReader {
