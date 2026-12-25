@@ -1,6 +1,6 @@
 pkgbase = roch-viewer-bin
 	pkgdesc = Memory timings, hardware details and live telemetry, read from the memory controller
-	pkgver = 1.2.1
+	pkgver = 1.2.2
 	pkgrel = 1
 	url = https://github.com/1xroch/Roch-Viewer
 	install = roch-viewer.install
@@ -23,7 +23,7 @@ pkgbase = roch-viewer-bin
 	conflicts = roch-viewer
 	options = !debug
 	options = !strip
-	source = RochViewer-1.2.1-linux-x86_64.tar.gz::https://github.com/1xroch/Roch-Viewer/releases/download/v1.2.1/RochViewer-1.2.1-linux-x86_64.tar.gz
-	sha256sums = 7b585a6c87c820dab1d69185d313aeec65bbd8a3cb027aa125fab45767e0e1eb
+	source = RochViewer-1.2.2-linux-x86_64.tar.gz::https://github.com/1xroch/Roch-Viewer/releases/download/v1.2.2/RochViewer-1.2.2-linux-x86_64.tar.gz
+	sha256sums = 4482c24035d1fdf07366ae68e76957ce125d84b5b1e8f60653383222f5a6405d
 
 pkgname = roch-viewer-bin
